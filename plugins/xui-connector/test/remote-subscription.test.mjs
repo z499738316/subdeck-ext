@@ -583,6 +583,11 @@ test('MC-063 转换失败保持原态：local 转换时内容拉取失败 → �
   assert.equal(failed.data.mapping.subscriptionMode, 'remote', '保持原模式');
   assert.equal(failed.data.contentSynced, false);
   assert.equal(failed.data.contentError.code, 'fetch_status');
+  // D-1：失败态 note 与状态一致——绝不显示「已同步」，带固定原因与「未更新」语义
+  assert.ok(failed.data.note, '响应应带 note');
+  assert.equal(failed.data.note.includes('已同步'), false, `失败态 note 不得显示已同步：${failed.data.note}`);
+  assert.ok(failed.data.note.startsWith('远程订阅未更新：'), `note 应为远程未更新语义：${failed.data.note}`);
+  assert.ok(failed.data.note.includes('面板返回错误状态'), `note 应含固定原因：${failed.data.note}`);
   assert.equal(ctx.fake.state.subscriptions[0].source, 'remote', '宿主来源未变');
   assert.equal(ctx.fake.state.subscriptions[0].url, `${SUB_BASE}/sub/${SUB_ID_A}`, '地址未变');
   assert.equal(ctx.fake.state.subscriptions[0].content, '', '转换失败不复活内容（远程化时已按裁决清空）');
@@ -708,6 +713,8 @@ test('G-101 url 负例矩阵：宿主 invalid_params 且插件如实标注固定
     ['IPv6 回环', 'https://[::1]:2096/sub'],
     ['IPv6 ULA', 'https://[fd00::5]:2096/sub'],
     ['超 2048 单行', `https://www.example.com/${'a'.repeat(2048)}`],
+    ['控制字符（U+0001，Node new URL 会百分号编码，须在解析前拒绝）', 'https://www.example.com/sub/a\u0001b'],
+    ['制表符（宿主 URL_CONTROL_PATTERN 含 \\t）', 'https://www.example.com/sub/a\tb'],
   ];
   for (const [label, url] of negatives) {
     await test(`G-101 ${label}`, async (t2) => {
@@ -852,4 +859,170 @@ test('SEC-110/111/113/114/115/116 全链路不包含与写入目标约束', asyn
   }
   // 宿主拒绝（构造非法地址无法经插件路径产生——负例见 G-101），此处核对固定原因枚举存在
   void a;
+});
+
+/* ---------- 返工 D-1/D-2/N-1 ---------- */
+
+test('D-1 note 参数化：switchFailed 各分支与「地址已写但刷新失败」均不显示已同步，文案与状态一致', async (t) => {
+  // (a) 同模式刷新：宿主订阅被管理员改为本地来源 → sub_modified，映射保持 remote
+  {
+    const ctx = await setup(t);
+    await ctx.resync();
+    await ctx.subscribe('alice@example.com');
+    ctx.fake.state.subscriptions[0].source = 'local';
+    ctx.backend.changeSubId('alice@example.com', 'alice-d1-a-000001');
+    const res = await ctx.subscribe('alice@example.com');
+    assert.equal(res.status, 200, JSON.stringify(res.data));
+    assert.equal(res.data.contentSynced, false);
+    assert.equal(res.data.contentError.code, 'sub_modified');
+    assert.equal(res.data.note.includes('已同步'), false);
+    assert.ok(res.data.note.startsWith('远程订阅未更新：'));
+    assert.ok(res.data.note.includes('订阅已被外部修改'));
+    assert.equal(ctx.fake.state.subscriptions[0].url, `${SUB_BASE}/sub/${SUB_ID_A}`, '地址未被改写');
+  }
+  // (b) 同模式刷新：宿主拒绝地址（update invalid_params）→ host_rejected_url
+  {
+    const ctx = await setup(t, { failSubscriptionMethods: { update: (n) => (n === 1 ? 'invalid_params' : false) } });
+    await ctx.resync();
+    await ctx.subscribe('alice@example.com');
+    ctx.backend.changeSubId('alice@example.com', 'alice-d1-b-000002');
+    const res = await ctx.subscribe('alice@example.com');
+    assert.equal(res.status, 200, JSON.stringify(res.data));
+    assert.equal(res.data.contentError.code, 'host_rejected_url');
+    assert.equal(res.data.note.includes('已同步'), false);
+    assert.ok(res.data.note.includes('Subdeck 拒绝该订阅地址'));
+  }
+  // (c) 地址已写入但刷新请求失败 → 「地址已更新，但刷新请求失败」，不显示已同步
+  {
+    const ctx = await setup(t, { failSubscriptionMethods: { triggerSync: 'engine_unavailable' } });
+    await ctx.resync();
+    const created = await ctx.subscribe('alice@example.com');
+    assert.equal(created.data.contentSynced, true);
+    ctx.backend.changeSubId('alice@example.com', 'alice-d1-c-000003');
+    const res = await ctx.subscribe('alice@example.com');
+    assert.equal(res.status, 200, JSON.stringify(res.data));
+    assert.equal(res.data.contentSynced, false);
+    assert.equal(res.data.contentError.code, 'engine_unavailable');
+    assert.equal(res.data.note.includes('已同步'), false);
+    assert.ok(res.data.note.startsWith('远程订阅地址已更新，但刷新请求失败：'), `note：${res.data.note}`);
+    assert.ok(res.data.note.includes('Subdeck 暂不可用'));
+    assert.equal(ctx.fake.state.subscriptions[0].url, `${SUB_BASE}/sub/alice-d1-c-000003`, '地址确已更新');
+  }
+  // (d) 地址写入遇 CAS 冲突、重读时订阅已不存在 → sub_missing（不重建），note 不显示已同步
+  {
+    let ctxRef = null;
+    const ctx = await setup(t, {
+      failSubscriptionMethods: {
+        update: (n) => {
+          if (n === 1) {
+            ctxRef.fake.state.subscriptions.length = 0; // 写入与重读之间订阅被外部删除
+            return 'revision_conflict';
+          }
+          return false;
+        },
+      },
+    });
+    ctxRef = ctx;
+    await ctx.resync();
+    await ctx.subscribe('alice@example.com');
+    ctx.backend.changeSubId('alice@example.com', 'alice-d1-d-000004');
+    const res = await ctx.subscribe('alice@example.com');
+    assert.equal(res.status, 200, JSON.stringify(res.data));
+    assert.equal(res.data.contentSynced, false);
+    assert.equal(res.data.contentError.code, 'sub_missing');
+    assert.equal(res.data.note.includes('已同步'), false);
+    assert.ok(res.data.note.includes('订阅已不存在'));
+    assert.equal(ctx.fake.state.subscriptions.length, 0, '不自动重建');
+  }
+  // (e) local 模式失败 note 保持「订阅内容未同步」（回归）
+  {
+    const ctx = await setup(t, { panelMode: 'local' });
+    await ctx.resync();
+    ctx.backend.setSubscriptionMode('status');
+    const res = await ctx.subscribe('alice@example.com');
+    assert.equal(res.status, 200);
+    assert.equal(res.data.contentSynced, false);
+    assert.ok(res.data.note.startsWith('订阅内容未同步：'), `note：${res.data.note}`);
+  }
+});
+
+test('D-2 remote 创建路径宿主拒绝地址 → 422 host_rejected_url 固定原因 + 引导，零订阅零映射，不回显地址/主机名', async (t) => {
+  // 面板的订阅内容地址为本地主机名（normalizeBaseUrl 允许保存；宿主 url 校验拒绝）
+  const ctx = await setup(t, { panelExtra: { subscriptionBaseUrl: 'https://localhost:2096' } });
+  assert.equal((await apiCall(ctx.service, 'GET', '/panels')).data.items[0].subscriptionBaseUrl, 'https://localhost:2096');
+  await ctx.resync();
+  const res = await ctx.subscribe('alice@example.com');
+  assert.equal(res.status, 422, JSON.stringify(res.data));
+  assert.equal(res.data.error.code, 'host_rejected_url');
+  assert.ok(res.data.error.message.startsWith('Subdeck 拒绝该订阅地址'));
+  assert.ok(res.data.error.message.includes('本地内容'), '应引导改用本地内容模式');
+  // 无半写：零订阅、零映射；宿主 create 调用恰一次（被拒）
+  assert.equal(ctx.fake.state.subscriptions.length, 0);
+  assert.equal(ctx.kvMapping(), null);
+  assert.equal(ctx.fake.state.subCalls.filter((call) => call.method === 'create').length, 1);
+  // 不回显地址与主机名（响应、日志、KV 映射）
+  const respText = JSON.stringify(res.data);
+  assert.equal(respText.includes('localhost'), false);
+  assert.equal(respText.includes('2096'), false);
+  assert.equal(JSON.stringify(ctx.fake.state.logs).includes('localhost'), false);
+  // 自动映射路径同样带出固定原因（客户端创建不回滚）
+  const created = await apiCall(ctx.service, 'POST', '/clients', {
+    panelId: ctx.getPanel().id,
+    email: 'dave@example.com',
+    inboundIds: [1],
+  });
+  assert.equal(created.status, 200, JSON.stringify(created.data));
+  assert.ok(created.data.mappingError.includes('Subdeck 拒绝该订阅地址'));
+  assert.ok(ctx.backend.getClients(1).some((item) => item.email === 'dave@example.com'));
+  // 私网 IPv4 字面量（文档保留段样本）同样被拒
+  const ctx2 = await setup(t, { panelExtra: { subscriptionBaseUrl: 'https://192.0.2.10:2096' } });
+  await ctx2.resync();
+  const res2 = await ctx2.subscribe('alice@example.com');
+  assert.equal(res2.status, 422);
+  assert.equal(res2.data.error.code, 'host_rejected_url');
+  assert.equal(ctx2.fake.state.subscriptions.length, 0);
+  // 其它宿主错误按既有映射抛出（如 engine_unavailable → 503），同样无半写
+  const ctx3 = await setup(t, { failSubscriptionMethods: { create: 'engine_unavailable' } });
+  await ctx3.resync();
+  const res3 = await ctx3.subscribe('alice@example.com');
+  assert.equal(res3.status, 503, JSON.stringify(res3.data));
+  assert.equal(res3.data.error.code, 'engine_unavailable');
+  assert.equal(ctx3.kvMapping(), null);
+});
+
+test('N-1 控制字符服务层负例：面板地址含控制字符保存即拒；sub_id 含控制字符不构造地址', async (t) => {
+  const fake = createFakeHost({});
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xui-n1-'));
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const backend = createXuiBackend({ apiToken: PANEL_TOKEN, username: 'admin', password: 'pass-123' });
+  const service = createService({ host: fake.host, dataDir, httpRequest: (req) => backend.httpRequest(req) });
+  await service.activate();
+  t.after(() => service.deactivate());
+  // 面板「订阅内容地址」含控制字符 → 422（normalizeBaseUrl），面板不落库
+  const bad = await apiCall(service, 'POST', '/panels', {
+    name: 'N1',
+    baseUrl: PANEL_BASE,
+    subscriptionBaseUrl: 'https://sub.example.com\u0001',
+    authType: 'token',
+    apiToken: PANEL_TOKEN,
+  });
+  assert.equal(bad.status, 422);
+  assert.ok(bad.data.error.fieldErrors.some((item) => item.field === 'subscriptionBaseUrl'));
+  assert.equal((await apiCall(service, 'GET', '/panels')).data.items.length, 0);
+  // 面板合法、面板侧 sub_id 含控制字符 → subscribe 返回 sub_id_invalid，零宿主写入、零 /sub/
+  const okPanel = (await apiCall(service, 'POST', '/panels', {
+    name: 'N1',
+    baseUrl: PANEL_BASE,
+    subscriptionBaseUrl: 'https://sub.example.com:2096',
+    authType: 'token',
+    apiToken: PANEL_TOKEN,
+  })).data;
+  backend.addTestInbound({ remark: 'N', port: 443, clients: [{ email: 'n1@example.com', subId: 'bad\u0001id' }] });
+  await apiCall(service, 'POST', `/panels/${okPanel.id}/sync`, {});
+  const row = (await apiCall(service, 'GET', '/clients', undefined, { panelId: okPanel.id })).data.items[0];
+  const res = await apiCall(service, 'POST', `/clients/${okPanel.id}/${row.emailKey}/subscribe`, {});
+  assert.equal(res.status, 422, JSON.stringify(res.data));
+  assert.equal(res.data.error.code, 'sub_id_invalid');
+  assert.equal(fake.state.subCalls.length, 0);
+  assert.equal(backend.subRequests.length, 0);
 });

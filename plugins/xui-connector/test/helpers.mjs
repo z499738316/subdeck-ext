@@ -147,10 +147,16 @@ function isLocalIpv6(host) {
   return false;
 }
 
+// 宿主 URL_CONTROL_PATTERN（input.ts:14）：换行归一（\r\n 与单独 \r → \n）后，禁止其余控制字符
+//（含 \t 与单独 \r；Node `new URL` 会把控制字符百分号编码，必须在解析前对原始文本检查）。
+const URL_CONTROL_PATTERN = /[\u0000-\u0009\u000b-\u001f\u007f]/; // eslint-disable-line no-control-regex
+
 function assertSubscriptionUrls(url) {
   const text = typeof url === 'string' ? url : '';
   if (Buffer.byteLength(text, 'utf8') > 64 * 1024) fieldFail('url', '地址总长超限');
-  for (const line of text.split('\n')) {
+  const normalized = text.replace(/\r\n?/g, '\n');
+  if (URL_CONTROL_PATTERN.test(normalized)) fieldFail('url', '不能包含控制字符');
+  for (const line of normalized.split('\n')) {
     if (line.length > 2048) fieldFail('url', '单行地址过长');
     const trimmed = line.trim();
     if (!trimmed) continue;

@@ -99,12 +99,15 @@ function contentResultOf(code, at) {
   return { code, message: CONTENT_ERRORS[code] || CONTENT_ERRORS.fetch_failed, at };
 }
 
-function contentNoteOf(mode, contentSynced, contentError, refreshRequested = false, hasMapping = true) {
+function contentNoteOf(mode, contentSynced, contentError, refreshRequested = false, hasMapping = true, urlWritten = false) {
   if (!hasMapping) return '';
   if (mode === SUBSCRIPTION_MODE_REMOTE) {
     if (!contentSynced) {
+      // 失败态文案与实际状态一致：地址已写入但刷新请求失败 / 未写入（保持原状）两种情形分开表述。
       const reason = contentError?.message || CONTENT_ERRORS.not_synced;
-      return `远程订阅刷新请求失败：${reason}。映射已保存，可稍后重试。`;
+      return urlWritten
+        ? `远程订阅地址已更新，但刷新请求失败：${reason}。可稍后重试。`
+        : `远程订阅未更新：${reason}。映射保持原状，可稍后重试。`;
     }
     return refreshRequested
       ? '远程订阅地址已就绪，已请求 Subdeck 刷新（内容新鲜度由 Subdeck 缓存策略决定）。'
@@ -1392,6 +1395,7 @@ export function createService(options) {
     let subscription = null;
     let contentState = null;
     let refreshedAfterWrite = false;
+    let urlWritten = false;
     let switchFailed = null;
 
     if (panelMode === SUBSCRIPTION_MODE_REMOTE) {
@@ -1417,12 +1421,26 @@ export function createService(options) {
       const subIdChanged = !mapping || mapping.subIdHash !== client.subIdHash;
       if (isCreate || !existingSub) {
         // 创建 / 显式重建（R-17 第一种情形）：恰四键，无 content。
-        subscription = await host.subscriptions.create({
-          name: subName,
-          enabled: Boolean(client.enable),
-          source: SUBSCRIPTION_MODE_REMOTE,
-          url,
-        });
+        // D-2：宿主拒绝地址（invalid_params：本地/私网字面量、userinfo 等）→ 固定原因 host_rejected_url + 引导，
+        // 不回显地址；其它宿主错误按既有映射抛出。创建失败发生在任何 KV 写入之前，无半写状态。
+        try {
+          subscription = await host.subscriptions.create({
+            name: subName,
+            enabled: Boolean(client.enable),
+            source: SUBSCRIPTION_MODE_REMOTE,
+            url,
+          });
+        } catch (error) {
+          const mapped = mapHostError(error);
+          if (mapped.code === 'invalid_params') {
+            throw new ApiError(
+              422,
+              'host_rejected_url',
+              `${CONTENT_ERRORS.host_rejected_url}；请在面板配置中更换订阅内容地址，或把订阅模式改为本地内容`,
+            );
+          }
+          throw mapped;
+        }
         contentState = {
           contentSynced: true,
           contentError: null,
@@ -1448,6 +1466,7 @@ export function createService(options) {
                   : { url },
                 existingSub.revision,
               );
+              urlWritten = true;
             } catch (error) {
               const mapped = mapHostError(error);
               if (mapped.code === 'revision_conflict') {
@@ -1461,6 +1480,7 @@ export function createService(options) {
                       : { url },
                     again.revision,
                   );
+                  urlWritten = true;
                 } else {
                   contentState = {
                     contentSynced: false,
@@ -1624,7 +1644,8 @@ export function createService(options) {
         client: publicClient(panel, client, mapping),
         mapping: publicMapping(mapping, client, panel),
         ...fields,
-        note: contentNoteOf(mapping.contentSynced, fields.contentError, Boolean(mapping)),
+        // D-1：按映射的实际模式与失败原因生成 note（失败态绝不显示「已同步」）。
+        note: contentNoteOf(mappingModeOf(mapping), mapping.contentSynced, fields.contentError, false, Boolean(mapping)),
       };
     }
 
@@ -1673,7 +1694,7 @@ export function createService(options) {
       client: publicClient(panel, client, mapping),
       mapping: publicMapping(mapping, client, panel),
       ...contentFields,
-      note: contentNoteOf(nextMode, mapping.contentSynced, contentFields.contentError, refreshedAfterWrite),
+      note: contentNoteOf(nextMode, mapping.contentSynced, contentFields.contentError, refreshedAfterWrite, true, urlWritten),
     };
   }
 
