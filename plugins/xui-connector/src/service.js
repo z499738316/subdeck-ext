@@ -42,6 +42,8 @@ import {
   buildInboundPayload,
   isPlausibleSubscriptionContent,
   subIdIndexFromInbounds,
+  findRawClientConfig,
+  buildV3UpdateBody,
 } from './xui.js';
 
 const CONTROL_PATTERN = /[\u0000-\u001f\u007f]/;
@@ -1449,6 +1451,12 @@ export function createService(options) {
     const cache = getPanelCache(panelId);
     const existing = cache?.snapshot?.clients?.find((item) => item.emailKey === emailKey);
     if (!existing) throw notFound('客户端不存在或尚无同步缓存，请先同步面板');
+    // 客户端名称（email）是映射与面板的身份键，编辑不支持改名：携带不同 email 明确拒绝，不静默忽略。
+    if (body.email !== undefined && String(body.email).trim() !== existing.email) {
+      throw validationError('客户端名称不可修改', [
+        { field: 'email', message: '编辑客户端不支持修改名称；如需改名请删除后重新创建' },
+      ]);
+    }
     const { patch, legacy } = buildClientPatch(body);
     let targetInboundIds = existing.inboundIds;
     if (body.inboundIds !== undefined) {
@@ -1471,7 +1479,21 @@ export function createService(options) {
 
     if (flavor === 'v3') {
       if (Object.keys(patch).length > 0) {
-        await client.updateClientV3(existing.email, patch);
+        // 3.x updateclient 为整体替换语义且体内 email 必填（R-7）：
+        // 以面板原始配置为底、叠加本次修改，避免省略字段被零值覆盖；找不到原始配置则拒绝而不是猜测。
+        const raw = findRawClientConfig(inbounds, existing.email, existing.inboundIds);
+        if (!raw) throw notFound('客户端不存在或已被修改，请先同步面板后重试');
+        const current = {
+          enable: existing.enable,
+          totalGB: existing.totalBytes,
+          expiryTime: existing.expiryTime,
+          limitIp: existing.limitIp,
+          reset: existing.reset,
+          resetDay: existing.resetDay,
+          resetMax: existing.resetMax,
+          resetWeekday: existing.resetWeekday,
+        };
+        await client.updateClientV3(existing.email, buildV3UpdateBody(existing.email, { raw, current, patch }));
       }
       if (attach.length > 0) await client.attachClientV3(existing.email, attach);
       if (detach.length > 0) await client.detachClientV3(existing.email, detach);

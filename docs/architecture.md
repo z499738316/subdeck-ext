@@ -41,7 +41,7 @@ Subdeck Ext 采用单仓库多插件：每个插件独立目录 `plugins/<id>/`�
 
 | 插件 id | 目录 | 说明 | 状态 |
 | --- | --- | --- | --- |
-| `xui-connector` | `plugins/xui-connector/` | 3x-ui 管理连接器（多面板、客户端/节点管理、订阅映射与订阅内容同步） | 0.3.0；订阅内容写入已接入（兼容 >=4.26.0） |
+| `xui-connector` | `plugins/xui-connector/` | 3x-ui 管理连接器（多面板、客户端/节点管理、订阅映射与订阅内容同步） | 0.3.1；订阅内容写入已接入（兼容 >=4.26.0） |
 | `workbuddy-adapter` | `plugins/workbuddy-adapter/` | WorkBuddy 适配器（账号池、OAuth/导入、Token 刷新、额度/模型同步、调度/冷却/会话亲和、对外 API Key） | 半成品 0.1.0；对外公共入口/流式网关待宿主平台接入 |
 
 WorkBuddy 相关调研见 `docs/workbuddy-adapter-research.md`。

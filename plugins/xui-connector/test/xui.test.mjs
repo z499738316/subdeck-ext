@@ -20,6 +20,9 @@ import {
   buildSubscriptionUrl,
   isPlausibleSubscriptionContent,
   subIdIndexFromInbounds,
+  buildV3UpdateBody,
+  findRawClientConfig,
+  V3_UPDATE_FIELDS,
 } from '../src/xui.js';
 import { ApiError } from '../src/errors.js';
 import { generateRealityKeypair, maskSecret, sha256Hex } from '../src/crypto.js';
@@ -506,4 +509,107 @@ test('v0.3.0 createXuiClient：subscriptionBaseUrl 只影响订阅内容拉取�
     await fallback.fetchSubscriptionContent('abc123');
     assert.equal(calls.at(-1).url, 'https://panel.example.com:51022/web/sub/abc123', `回退失败：${String(value)}`);
   }
+});
+
+/* ---------- v0.3.1（R-7）：3.x updateclient 完整请求体 ---------- */
+
+test('R-7 buildV3UpdateBody：面板现值透传 + patch 覆盖 + email 必带；不携带凭据/subId；enable 缺省显式 true', () => {
+  const raw = {
+    id: 'uuid-keep',
+    password: 'pw-keep',
+    subId: 'sub-keep',
+    email: 'alice@example.com',
+    enable: false,
+    totalGB: 2 * 1024 ** 3,
+    expiryTime: 1900000000000,
+    limitIp: 3,
+    reset: 30,
+    resetDay: 5,
+    resetMax: 4,
+    resetWeekday: 2,
+    flow: 'xtls-rprx-vision',
+    comment: 'vip',
+    tgId: 123,
+    group: 'team',
+    created_at: 1,
+    updated_at: 2,
+  };
+  const body = buildV3UpdateBody('alice@example.com', { raw, patch: { limitIp: 0 } });
+  assert.equal(body.email, 'alice@example.com');
+  assert.equal(body.limitIp, 0, 'patch 覆盖');
+  assert.equal(body.enable, false, '面板现值透传（即使为 false）');
+  assert.equal(body.totalGB, 2 * 1024 ** 3);
+  assert.equal(body.expiryTime, 1900000000000);
+  assert.equal(body.resetMax, 4);
+  assert.equal(body.flow, 'xtls-rprx-vision');
+  assert.equal(body.comment, 'vip');
+  assert.equal(body.tgId, 123);
+  assert.equal(body.group, 'team');
+  for (const key of ['id', 'password', 'subId', 'created_at', 'updated_at', 'inboundIds']) {
+    assert.equal(Object.hasOwn(body, key), false, `不应携带 ${key}`);
+  }
+  // patch 的 enable 覆盖现值
+  assert.equal(buildV3UpdateBody('a@x', { raw, patch: { enable: true } }).enable, true);
+  // 无 raw：以快照 current 兜底；enable 缺省 true；数值缺省 0
+  const fallback = buildV3UpdateBody('a@x', {
+    current: { enable: undefined, totalGB: 5, expiryTime: 9, limitIp: 1 },
+    patch: {},
+  });
+  assert.equal(fallback.enable, true);
+  assert.equal(fallback.totalGB, 5);
+  assert.equal(fallback.expiryTime, 9);
+  assert.equal(fallback.limitIp, 1);
+  assert.equal(fallback.reset, undefined);
+  // 非原始值（对象/数组/NaN）被过滤；patch 中 email 被忽略（以入参为准）
+  const dirty = buildV3UpdateBody('a@x', {
+    raw: { ...raw, comment: { x: 1 }, tgId: NaN },
+    patch: { email: 'evil@x', flow: ['a'], totalGB: Number.NaN, limitIp: 2 },
+  });
+  assert.equal(dirty.email, 'a@x');
+  assert.equal(Object.hasOwn(dirty, 'comment'), false);
+  assert.equal(Object.hasOwn(dirty, 'tgId'), false);
+  assert.equal(dirty.flow, 'xtls-rprx-vision', '非法 patch 值不覆盖现值');
+  assert.equal(dirty.limitIp, 2);
+  // 空 email 拒绝
+  assert.throws(() => buildV3UpdateBody('', { raw }), /客户端名称无效/);
+  // 字段清单与面板 model.Client 的可编辑标量字段一致（不含凭据/subId）
+  assert.deepEqual([...V3_UPDATE_FIELDS], [
+    'totalGB', 'expiryTime', 'limitIp', 'reset', 'resetDay', 'resetWeekday', 'resetMax',
+    'flow', 'comment', 'tgId', 'group',
+  ]);
+});
+
+test('R-7 findRawClientConfig：按给定 inbound 顺序定位原始配置；找不到返回 null', () => {
+  const inbounds = [
+    { id: 1, settings: { clients: [{ email: 'bob', flow: '' }] } },
+    { id: 2, settings: { clients: [{ email: 'alice', flow: 'f2' }] } },
+    { id: 3, settings: { clients: [{ email: 'alice', flow: 'f3' }] } },
+    { id: 4, settings: JSON.stringify({ clients: [{ email: 'carol' }] }) },
+  ];
+  assert.equal(findRawClientConfig(inbounds, 'alice', [3, 2]).flow, 'f3', '按 inboundIds 顺序优先');
+  assert.equal(findRawClientConfig(inbounds, 'alice', [2, 3]).flow, 'f2');
+  assert.equal(findRawClientConfig(inbounds, 'alice').flow, 'f2', '未指定顺序取第一个包含者');
+  assert.equal(findRawClientConfig(inbounds, '  alice  ').flow, 'f2', '两端空白容忍');
+  assert.equal(findRawClientConfig(inbounds, 'nobody'), null);
+  assert.equal(findRawClientConfig(inbounds, ''), null);
+});
+
+test('R-7 updateClientV3：请求体始终并入路径 email（调用方漏传或传入不同 email 都不触发改名）', async () => {
+  const calls = [];
+  const httpRequest = async (req) => {
+    calls.push(req);
+    return { status: 200, headers: {}, body: JSON.stringify({ success: true, msg: '', obj: null }) };
+  };
+  const client = createXuiClient({
+    baseUrl: 'https://panel.example.com:2053',
+    credentials: { authType: 'token', apiToken: 'tok' },
+    httpRequest,
+  });
+  await client.updateClientV3('alice@example.com', { limitIp: 0 });
+  assert.ok(calls.at(-1).url.endsWith('/panel/api/clients/update/alice%40example.com'));
+  assert.equal(JSON.parse(calls.at(-1).body).email, 'alice@example.com');
+  await client.updateClientV3('alice@example.com', { email: 'other@example.com', totalGB: 1 });
+  assert.equal(JSON.parse(calls.at(-1).body).email, 'alice@example.com', '路径 email 为准');
+  await client.updateClientV3('alice@example.com', undefined);
+  assert.deepEqual(JSON.parse(calls.at(-1).body), { email: 'alice@example.com' });
 });

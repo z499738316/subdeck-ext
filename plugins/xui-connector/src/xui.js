@@ -882,8 +882,16 @@ export function createXuiClient({
       return call('POST', '/panel/api/clients/add', { client, inboundIds });
     },
 
-    async updateClientV3(email, patch) {
-      return call('POST', `/panel/api/clients/update/${encodeURIComponent(email)}`, patch);
+    /**
+     * 3.x `POST /panel/api/clients/update/:email`：请求体为完整客户端定义（整体替换语义），
+     * 体内 `email` 必填（缺失面板报「client email is required」）。此处强制以路径 email 为准，
+     * 调用方漏传或传入不同 email 都不会触发面板改名。
+     */
+    async updateClientV3(email, body) {
+      return call('POST', `/panel/api/clients/update/${encodeURIComponent(email)}`, {
+        ...(isPlainObject(body) ? body : {}),
+        email,
+      });
     },
 
     async deleteClientV3(email) {
@@ -1097,6 +1105,83 @@ export function buildClientCreateBodyV3(raw) {
       throw validationError('subId 格式无效', [{ field: 'subId', message: '仅支持字母/数字/_/-（1–64 位）' }]);
     }
     body.subId = subId;
+  }
+  return body;
+}
+
+/** 从面板原始 inbounds 中定位客户端配置（按 inbound 顺序取第一个包含该 email 的 settings.clients 项）。 */
+export function findRawClientConfig(inbounds, email, inboundIds = []) {
+  const target = String(email || '').trim();
+  if (!target) return null;
+  const list = Array.isArray(inbounds) ? inbounds : [];
+  const ordered = [
+    ...inboundIds.map((id) => list.find((inbound) => inbound?.id === id)).filter(Boolean),
+    ...list,
+  ];
+  for (const inbound of ordered) {
+    const clients = Array.isArray(inbound.settings?.clients) ? inbound.settings.clients : [];
+    const found = clients.find((client) => isPlainObject(client) && String(client.email || '').trim() === target);
+    if (found) return found;
+  }
+  return null;
+}
+
+/**
+ * 3.x updateclient 的可编辑标量字段（面板 model.Client 中按请求体整体覆盖的字段）。
+ * 不含凭据（id/password/auth 等）、subId、created_at/updated_at —— 面板对空值保留既有值，插件不携带。
+ */
+export const V3_UPDATE_FIELDS = Object.freeze([
+  'totalGB',
+  'expiryTime',
+  'limitIp',
+  'reset',
+  'resetDay',
+  'resetWeekday',
+  'resetMax',
+  'flow',
+  'comment',
+  'tgId',
+  'group',
+]);
+
+function primitiveValue(value) {
+  const type = typeof value;
+  if (type === 'string' || type === 'number' || type === 'boolean') {
+    return Number.isFinite(value) || type !== 'number' ? value : undefined;
+  }
+  return undefined;
+}
+
+/**
+ * 构造 3.x updateclient 的完整请求体（R-7 根因修复）：
+ * 面板对该端点按「整体替换」处理 —— 体内省略的 enable、totalGB、expiryTime、limitIp、reset 系列、flow、comment
+ * 会被零值覆盖（仅凭据、subId、created_at 空则保留）。因此请求体 = 面板现值（raw 优先，其次快照 current）
+ * + 本次修改（patch）+ email。enable 缺省按 true（省略等于停用，必须显式）。
+ */
+export function buildV3UpdateBody(email, { raw = null, current = null, patch = {} } = {}) {
+  const target = String(email || '').trim();
+  if (!target) throw validationError('客户端名称无效', [{ field: 'email', message: '缺少客户端名称' }]);
+  const src = isPlainObject(raw) ? raw : {};
+  const cur = isPlainObject(current) ? current : {};
+  const changes = isPlainObject(patch) ? patch : {};
+  const body = { email: target };
+  for (const key of V3_UPDATE_FIELDS) {
+    const value = primitiveValue(Object.hasOwn(src, key) ? src[key] : cur[key]);
+    if (value !== undefined) body[key] = value;
+  }
+  const enable = Object.hasOwn(changes, 'enable')
+    ? changes.enable
+    : Object.hasOwn(src, 'enable')
+      ? src.enable
+      : cur.enable;
+  body.enable = enable === undefined || enable === null ? true : Boolean(enable);
+  if (!Object.hasOwn(body, 'totalGB')) body.totalGB = 0;
+  if (!Object.hasOwn(body, 'expiryTime')) body.expiryTime = 0;
+  if (!Object.hasOwn(body, 'limitIp')) body.limitIp = 0;
+  for (const [key, value] of Object.entries(changes)) {
+    if (key === 'email') continue;
+    const clean = primitiveValue(value);
+    if (clean !== undefined) body[key] = clean;
   }
   return body;
 }

@@ -770,25 +770,46 @@ export function createXuiBackend({
           return success(null);
         }
         if (rest[1] === 'update' && rest[2] && method === 'POST') {
-          const email = rest[2];
+          // 忠实 3.11.0 `POST /panel/api/clients/update/:email`（上游 controller/client.go update +
+          // service/client_crud.go Update + UpdateInboundClient）：
+          //  - 请求体绑定 model.Client：体内 email 必填（trim 后为空 → 「client email is required」）；
+          //  - 整体替换：可编辑字段按请求体覆盖，省略即零值（enable=false、数值=0、字符串=''），
+          //    仅凭据（id/password/auth）、subId、created_at/updated_at 空则保留既有值；
+          //  - 体内 email 与路径 email 不同 → 改名（重名拒绝）。
+          const pathEmail = rest[2];
           const body = parseBody(req);
-          if (!allClientEmails().has(email)) return failure('client not found');
+          const bodyEmail = typeof body.email === 'string' ? body.email.trim() : '';
+          if (!bodyEmail) return failure('somethingWentWrong\nclient email is required');
+          if (!allClientEmails().has(pathEmail)) return failure('client not found');
+          if (bodyEmail !== pathEmail && allClientEmails().has(bodyEmail)) {
+            return failure(`Duplicate email: ${bodyEmail}`);
+          }
+          const ZERO = {
+            enable: false,
+            totalGB: 0,
+            expiryTime: 0,
+            limitIp: 0,
+            reset: 0,
+            resetDay: 0,
+            resetMax: 0,
+            resetWeekday: 0,
+            flow: '',
+            comment: '',
+            tgId: 0,
+            group: '',
+          };
           for (const inbound of inbounds) {
-            const client = clientsOf(inbound).find((item) => item.email === email);
+            const client = clientsOf(inbound).find((item) => item.email === pathEmail);
             if (!client) continue;
-            for (const key of [
-              'totalGB',
-              'expiryTime',
-              'limitIp',
-              'reset',
-              'resetDay',
-              'resetMax',
-              'resetWeekday',
-              'enable',
-              'flow',
-              'comment',
-            ]) {
-              if (body[key] !== undefined) client[key] = body[key];
+            for (const key of Object.keys(ZERO)) {
+              client[key] = body[key] === undefined ? ZERO[key] : body[key];
+            }
+            if (bodyEmail !== pathEmail) {
+              client.email = bodyEmail;
+              if (stats.has(`${inbound.id}:${pathEmail}`)) {
+                stats.set(`${inbound.id}:${bodyEmail}`, stats.get(`${inbound.id}:${pathEmail}`));
+                stats.delete(`${inbound.id}:${pathEmail}`);
+              }
             }
           }
           return success(null);

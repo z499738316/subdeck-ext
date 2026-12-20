@@ -1,6 +1,6 @@
 /* 插件常量与默认配置。 */
 export const PLUGIN_ID = 'xui-connector';
-export const PLUGIN_VERSION = '0.3.0';
+export const PLUGIN_VERSION = '0.3.1';
 
 export const DEFAULT_TIMEOUT_MS = 10000;
 export const MAX_TIMEOUT_MS = 30000;
@@ -53,7 +53,7 @@ export const SUBSCRIPTION_CONTENT_WRITABLE = true;
 export const SUBSCRIPTION_PATH = '/sub';
 export const MAX_CONTENT_BYTES = 1024 * 1024;
 export const CONTENT_FETCH_TIMEOUT_MS = 10000;
-export const SUB_FETCH_USER_AGENT = 'Subdeck-xui-connector/0.3.0';
+export const SUB_FETCH_USER_AGENT = 'Subdeck-xui-connector/0.3.1';
 
 /**
  * 内容同步失败原因：固定枚举 + 固定文案（不含订阅地址、完整 sub_id、响应正文、凭据），
