@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>3x-ui 管理</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <main class="page">
+      <header class="page-head">
+        <div class="page-heading">
+          <h1>3x-ui 管理</h1>
+          <p class="muted">管理多个 3x-ui 面板、节点与客户端，并按客户端映射 Subdeck 代理订阅</p>
+        </div>
+        <div class="head-actions">
+          <button id="btn-sync-all" class="btn" type="button">同步全部</button>
+          <button id="btn-add-panel" class="btn primary" type="button">+ 添加面板</button>
+        </div>
+      </header>
+
+      <div id="banner" class="banner" hidden></div>
+
+      <section id="stats" class="stats" aria-label="概览"></section>
+
+      <nav class="tabs" role="tablist" aria-label="3x-ui 管理视图">
+        <button class="tab" role="tab" data-tab="panels" type="button">面板</button>
+        <button class="tab" role="tab" data-tab="clients" type="button">客户端与订阅</button>
+        <button class="tab" role="tab" data-tab="nodes" type="button">节点管理</button>
+      </nav>
+
+      <section id="panel-area" class="card area">
+        <div id="toolbar" class="toolbar"></div>
+        <div id="content" class="content"></div>
+      </section>
+    </main>
+
+    <div id="modal-root"></div>
+    <div id="toast-root" class="toast-root" role="status" aria-live="polite"></div>
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>

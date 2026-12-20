@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>WorkBuddy 适配器</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <main class="page">
+      <header class="page-head">
+        <div class="page-heading">
+          <h1>WorkBuddy 适配器</h1>
+        </div>
+        <div class="head-actions">
+          <button id="btn-refresh" class="btn" type="button">刷新</button>
+          <button id="btn-add-account" class="btn primary" type="button">+ 添加账号</button>
+        </div>
+      </header>
+
+      <section id="stats" class="stats" aria-label="概览"></section>
+
+      <nav class="tabs" role="tablist" aria-label="WorkBuddy 适配器视图">
+        <button class="tab" role="tab" data-tab="accounts" type="button">账号池</button>
+        <button class="tab" role="tab" data-tab="keys" type="button">对外 API Key</button>
+        <button class="tab" role="tab" data-tab="pool" type="button">调度与会话</button>
+      </nav>
+
+      <section id="panel-area" class="card area">
+        <div id="toolbar" class="toolbar"></div>
+        <div id="content" class="content"></div>
+      </section>
+    </main>
+
+    <div id="modal-root"></div>
+    <div id="toast-root" class="toast-root" role="status" aria-live="polite"></div>
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>

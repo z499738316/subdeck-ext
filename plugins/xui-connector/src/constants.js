@@ -1,0 +1,77 @@
+/* 插件常量与默认配置。 */
+export const PLUGIN_ID = 'xui-connector';
+export const PLUGIN_VERSION = '0.2.0';
+
+export const DEFAULT_TIMEOUT_MS = 10000;
+export const MAX_TIMEOUT_MS = 30000;
+export const MIN_TIMEOUT_MS = 1000;
+export const SYNC_INTERVAL_MS = Object.freeze({
+  off: 0,
+  '5m': 5 * 60 * 1000,
+  '15m': 15 * 60 * 1000,
+  '60m': 60 * 60 * 1000,
+});
+export const DEFAULT_CONFIG = Object.freeze({
+  credentialKey: '',
+  syncInterval: 'off',
+  defaultTimeoutMs: DEFAULT_TIMEOUT_MS,
+  offlineClientPolicy: 'disable',
+  autoCreateSubscription: true,
+});
+export const GB_BYTES = 1024 * 1024 * 1024;
+export const MAX_NAME_LENGTH = 60;
+export const MAX_EMAIL_LENGTH = 100;
+export const MAX_URL_LENGTH = 500;
+export const CACHE_MAX_BYTES = 8 * 1024 * 1024;
+export const MAX_PANELS = 50;
+export const MAX_SYNC_CONCURRENCY = 2;
+export const PANEL_STATUS = Object.freeze({
+  UNKNOWN: 'unknown',
+  ONLINE: 'online',
+  OFFLINE: 'offline',
+  ERROR: 'error',
+});
+export const SYNC_STATUS = Object.freeze({
+  SYNCED: 'synced',
+  PENDING: 'pending',
+  ORPHANED: 'orphaned',
+});
+/**
+ * 宿主 4.26.0 起支持经 subscriptions.content.write 写入订阅内容/来源；
+ * 插件在建立/刷新映射时从面板拉取内容写入 Subdeck 本地订阅。
+ */
+export const SUBSCRIPTION_CONTENT_WRITABLE = true;
+
+/**
+ * 订阅内容拉取与写入边界：
+ * - 订阅端点路径为常量（不取面板返回的 subURI/绝对地址），实际 URL 由 buildSubscriptionUrl 集中构造；
+ * - 插件侧内容写入上限 1 MiB（UTF-8 字节），达到或超过即不写入并如实标注（宿主硬上限为 4 MiB，1 MiB 仅为通道分界）；
+ * - 拉取超时独立且不超过面板请求超时；
+ * - UA 为固定常量，拉取请求不带任何面板凭据头。
+ */
+export const SUBSCRIPTION_PATH = '/sub';
+export const MAX_CONTENT_BYTES = 1024 * 1024;
+export const CONTENT_FETCH_TIMEOUT_MS = 10000;
+export const SUB_FETCH_USER_AGENT = 'Subdeck-xui-connector/0.2.0';
+
+/**
+ * 内容同步失败原因：固定枚举 + 固定文案（不含订阅地址、完整 sub_id、响应正文、凭据），
+ * 供映射记录 contentError.code、接口响应与页面展示共用。
+ */
+export const CONTENT_ERRORS = Object.freeze({
+  sub_id_invalid: '客户端 sub_id 无效',
+  fetch_failed: '面板订阅内容拉取失败',
+  fetch_timeout: '面板连接超时',
+  fetch_status: '面板返回错误状态',
+  empty_content: '面板返回空订阅内容',
+  network_denied: '宿主网络策略拒绝访问',
+  too_large: '订阅内容超过上限',
+  invalid_content: '订阅内容格式无效',
+  host_rejected: 'Subdeck 拒绝写入订阅内容',
+  revision_conflict: '订阅已被修改，请重试',
+  rate_limited: '写入过于频繁，请稍后重试',
+  engine_unavailable: 'Subdeck 暂不可用',
+  sub_missing: '订阅已不存在',
+  sub_modified: '订阅已被外部修改',
+  not_synced: '尚未同步订阅内容',
+});

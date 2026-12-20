@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title><插件名称></title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <main class="page">
+      <header class="page-head">
+        <div>
+          <h1><插件名称></h1>
+          <p class="muted">示例插件页面：只渲染内容区，不绘制第二套侧栏/顶栏。</p>
+        </div>
+        <button id="refresh" class="btn primary" type="button">刷新</button>
+      </header>
+
+      <section id="loading" class="card state" aria-live="polite">正在等待宿主令牌…</section>
+      <section id="error" class="card state error" hidden>
+        <p id="error-text">加载失败</p>
+        <button id="retry" class="btn" type="button">重试</button>
+      </section>
+      <section id="content" class="card" hidden>
+        <h2>健康状态</h2>
+        <p id="health" class="muted">—</p>
+      </section>
+    </main>
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>

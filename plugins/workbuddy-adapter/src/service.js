@@ -1,0 +1,830 @@
+/* WorkBuddy 适配器业务层：账号池、OAuth/导入、刷新额度与模型、对外 Key、绑定与 API。 */
+import {
+  ACCOUNT_STATUS,
+  BINDING_TTL_MS,
+  DEFAULT_BACKENDS,
+  DEFAULT_CONFIG,
+  DEFAULT_REALM,
+  GATEWAY_SPEC,
+  MAX_KEYS,
+  OAUTH_SESSION_TTL_MS,
+  PLUGIN_ID,
+  PLUGIN_VERSION,
+  REALMS,
+} from './constants.js';
+import {
+  ApiError,
+  badRequest,
+  conflict,
+  normalizeError,
+  notFound,
+  validationError,
+} from './errors.js';
+import {
+  attachAuthDocument,
+  buildAuthDocument,
+  extractAuthMeta,
+  inferRealm,
+  parseAccountImport,
+  publicAccount,
+  sanitizeErrorMessage,
+  validateAccountPatch,
+  validateRealm,
+  dedupeKeyForAccount,
+  assertAccountCapacity,
+  cleanText,
+} from './accounts.js';
+import { generateApiKey, keyPrefix, randomId, randomLoginId, sha256Hex } from './crypto.js';
+import { createGatewayHandler } from './gateway.js';
+import { createStore, isValidAccountId, isValidKeyId } from './storage.js';
+import {
+  applyOutcome,
+  classifyError,
+  listBindings,
+  pruneBindingState,
+  selectAccount,
+} from './scheduler.js';
+import {
+  backendForRealm,
+  createUpstream,
+  shouldRefreshAuth,
+} from './upstream.js';
+
+const CONTROL_PATTERN = /[\u0000-\u001f\u007f]/;
+
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function hasForbiddenKey(value, depth = 0) {
+  if (depth > 6) return true;
+  if (Array.isArray(value)) return value.some((item) => hasForbiddenKey(item, depth + 1));
+  if (!isPlainObject(value)) return false;
+  for (const key of Object.keys(value)) {
+    if (key === '__proto__' || key === 'constructor' || key === 'prototype') return true;
+    if (hasForbiddenKey(value[key], depth + 1)) return true;
+  }
+  return false;
+}
+
+function parseRequestBody(req) {
+  const raw = req?.body;
+  const contentType = String(req?.contentType || '').toLowerCase();
+  if (raw === undefined || raw === null || raw === '') return {};
+  if (raw === '[object Object]' && contentType !== 'application/json') return {};
+  if (typeof raw !== 'string') throw badRequest('请求体格式无效');
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw badRequest('请求体不是合法 JSON');
+  }
+  if (!isPlainObject(parsed)) throw badRequest('请求体必须是对象');
+  if (hasForbiddenKey(parsed)) throw badRequest('请求体包含非法字段');
+  return parsed;
+}
+
+function parsePath(rawPath) {
+  const raw = String(rawPath || '/');
+  if (raw.includes('\\') || raw.includes('\0') || CONTROL_PATTERN.test(raw)) {
+    throw badRequest('请求路径无效');
+  }
+  const segments = raw
+    .split('/')
+    .filter(Boolean)
+    .map((segment) => {
+      try {
+        return decodeURIComponent(segment);
+      } catch {
+        throw badRequest('请求路径编码无效');
+      }
+    });
+  if (segments.some((segment) => segment === '.' || segment === '..')) {
+    throw badRequest('请求路径无效');
+  }
+  return segments;
+}
+
+function queryValue(query, key) {
+  if (!query || typeof query !== 'object') return undefined;
+  const value = query[key];
+  if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') return value;
+  return Array.isArray(value) ? value[0] : undefined;
+}
+
+function clampInt(value, min, max, fallback) {
+  const number = Number(value);
+  if (!Number.isFinite(number)) return fallback;
+  return Math.min(max, Math.max(min, Math.trunc(number)));
+}
+
+function normalizeConfig(raw) {
+  const source = isPlainObject(raw) ? raw : {};
+  const config = { ...DEFAULT_CONFIG, ...source };
+  config.credentialKey = typeof config.credentialKey === 'string' ? config.credentialKey : '';
+  if (!REALMS.includes(config.defaultRealm)) config.defaultRealm = DEFAULT_REALM;
+  config.cnBackend = typeof config.cnBackend === 'string' && config.cnBackend.trim() ? config.cnBackend.trim().replace(/\/+$/, '') : DEFAULT_BACKENDS.cn;
+  config.globalBackend = typeof config.globalBackend === 'string' && config.globalBackend.trim() ? config.globalBackend.trim().replace(/\/+$/, '') : DEFAULT_BACKENDS.global;
+  config.sessionAffinity = config.sessionAffinity !== false;
+  config.autoSwitchOn429 = config.autoSwitchOn429 !== false;
+  config.maxAccountsPerRequest = clampInt(config.maxAccountsPerRequest, 1, 10, 3);
+  config.defaultCooldownSeconds = clampInt(config.defaultCooldownSeconds, 10, 86400, 300);
+  config.publicBaseUrlOverride = typeof config.publicBaseUrlOverride === 'string' ? config.publicBaseUrlOverride.trim() : '';
+  return config;
+}
+
+function nowIso(nowMs) {
+  return new Date(nowMs).toISOString();
+}
+
+function publicKeyRecord(record) {
+  return {
+    id: record.id,
+    label: record.label || '',
+    prefix: record.prefix || '',
+    enabled: record.enabled !== false,
+    note: record.note || '',
+    createdAt: record.createdAt || null,
+    lastUsedAt: record.lastUsedAt || null,
+  };
+}
+
+export function createService({ host, dataDir, httpRequest, now = () => Date.now() }) {
+  if (!host) throw new Error('host is required');
+  if (!dataDir) throw new Error('dataDir is required');
+  const effectiveHttp = httpRequest || ((req) => host.http.request(req));
+  let config = { ...DEFAULT_CONFIG };
+  let service = null;
+  const store = createStore({
+    dataDir,
+    getCredentialKey: () => config.credentialKey,
+  });
+  const upstream = createUpstream({ httpRequest: effectiveHttp, now });
+  const oauthSessions = new Map();
+  const recent429 = new Map();
+
+  function log(level, message, meta) {
+    const payload = { level, message: String(message).slice(0, 500) };
+    if (meta !== undefined) payload.meta = meta;
+    Promise.resolve()
+      .then(() => host.log.write(payload))
+      .catch(() => {});
+  }
+
+  async function reloadConfig() {
+    const raw = await host.config.get();
+    const next = normalizeConfig(raw);
+    try {
+      backendForRealm('cn', next);
+      backendForRealm('global', next);
+    } catch (error) {
+      log('warn', 'invalid backend config, fallback to defaults', { category: normalizeError(error).code });
+      next.cnBackend = DEFAULT_BACKENDS.cn;
+      next.globalBackend = DEFAULT_BACKENDS.global;
+    }
+    config = next;
+    store.clearKeyCache();
+  }
+
+  async function activate() {
+    await reloadConfig();
+    log('info', 'workbuddy-adapter activated', { version: PLUGIN_VERSION });
+  }
+
+  async function configChanged() {
+    await reloadConfig();
+    log('info', 'workbuddy-adapter config reloaded', { defaultRealm: config.defaultRealm });
+  }
+
+  function deactivate() {
+    oauthSessions.clear();
+    recent429.clear();
+  }
+
+  function pruneOAuthSessions() {
+    const current = now();
+    for (const [loginId, session] of oauthSessions) {
+      if (current - session.createdAt > OAUTH_SESSION_TTL_MS) oauthSessions.delete(loginId);
+    }
+  }
+
+  function requireAccount(id) {
+    if (!isValidAccountId(id)) throw notFound('账号不存在');
+    const account = store.getAccount(id);
+    if (!account) throw notFound('账号不存在');
+    return account;
+  }
+
+  function decryptAccountDoc(account) {
+    if (!account.authCipher) throw new ApiError(409, 'credential_missing', '账号凭据缺失，请重新导入或授权');
+    return store.unseal(account.authCipher);
+  }
+
+  function applyAuthDoc(account, doc) {
+    attachAuthDocument(account, doc);
+    account.authCipher = store.seal(doc);
+    return account;
+  }
+
+  function createAccountRecord({ doc, meta, realm, label, note, priority }) {
+    const timestamp = nowIso(now());
+    const account = {
+      id: randomId('acc_'),
+      label: label || meta.nickname || meta.uid || 'WorkBuddy 账号',
+      note: note || '',
+      realm,
+      backend: null,
+      enabled: true,
+      priority: Number.isInteger(priority) ? priority : 0,
+      maxConcurrency: 3,
+      rpm: 0,
+      modelAllowlist: [],
+      models: [],
+      modelsUpdatedAt: null,
+      quota: { total: null, remain: null, updatedAt: null },
+      cooldown: { until: 0, kind: '', reason: '', setAt: 0 },
+      errCount: 0,
+      errWindowStart: 0,
+      lastError: null,
+      authExpired: false,
+      lastUsedAt: null,
+      lastPickedAt: null,
+      stats: { requests: 0, successes: 0, failures: 0, lastOutcome: '' },
+      createdAt: timestamp,
+      updatedAt: timestamp,
+      authCipher: null,
+    };
+    applyAuthDoc(account, doc);
+    return account;
+  }
+
+  function applyImportedDoc(account, doc, { label, note, priority, overwrite }) {
+    applyAuthDoc(account, doc);
+    if (label && (overwrite || !account.label)) account.label = label;
+    if (note !== undefined) account.note = note;
+    if (priority !== undefined) account.priority = priority;
+    account.enabled = true;
+    account.authExpired = false;
+    account.cooldown = { until: 0, kind: '', reason: '', setAt: 0 };
+    account.errCount = 0;
+    account.errWindowStart = 0;
+    account.lastError = null;
+    account.updatedAt = nowIso(now());
+    return account;
+  }
+
+  function findDuplicateAccount(accounts, uid, realm, doc) {
+    const meta = extractAuthMeta(doc);
+    if (meta.uid) {
+      return (
+        Object.values(accounts).find((item) => item.realm === realm && item.uid === meta.uid) || null
+      );
+    }
+    if (meta.domain && meta.nickname) {
+      return (
+        Object.values(accounts).find(
+          (item) => item.realm === realm && item.domain === meta.domain && item.nickname === meta.nickname,
+        ) || null
+      );
+    }
+    return null;
+  }
+
+  async function upsertAccountFromAuth({
+    doc,
+    realm,
+    label,
+    note,
+    priority,
+    overwrite = false,
+  }) {
+    const meta = extractAuthMeta(doc);
+    let result;
+    try {
+      result = await store.mutateAccounts((accounts) => {
+        const existing = findDuplicateAccount(accounts, meta.uid, realm, doc);
+        if (existing) {
+          if (!overwrite) {
+            throw conflict('account_exists', '该账号已存在，可选择覆盖更新', {
+              accountId: existing.id,
+              label: existing.label,
+            });
+          }
+          applyImportedDoc(existing, doc, { label, note, priority, overwrite: true });
+          return { changed: true, value: { account: existing, updated: true } };
+        }
+        assertAccountCapacity(Object.keys(accounts));
+        const account = createAccountRecord({ doc, meta, realm, label, note, priority });
+        accounts[account.id] = account;
+        return { changed: true, value: { account, updated: false } };
+      });
+    } catch (error) {
+      if (error instanceof ApiError) throw error;
+      throw normalizeError(error);
+    }
+    log('info', result.updated ? 'account updated' : 'account imported', {
+      accountId: result.account.id,
+      realm,
+    });
+    return result;
+  }
+
+  async function saveAccountAuth(account, doc) {
+    applyAuthDoc(account, doc);
+    account.updatedAt = nowIso(now());
+    await store.saveAccount(account);
+  }
+
+  async function ensureFreshAuth(account, doc) {
+    if (!shouldRefreshAuth(doc.auth, now(), 60_000)) return { account, doc, refreshed: false };
+    try {
+      const newAuth = await upstream.refreshAuth({ account, auth: doc.auth, config });
+      const newDoc = { ...doc, auth: newAuth };
+      const updated = structuredClone(account);
+      await saveAccountAuth(updated, newDoc);
+      log('info', 'account token refreshed', { accountId: account.id });
+      return { account: updated, doc: newDoc, refreshed: true };
+    } catch (error) {
+      const apiErr = normalizeError(error);
+      const failed = structuredClone(account);
+      if (apiErr.code === 'auth_failed' || apiErr.code === 'auth_expired' || apiErr.status === 401) {
+        failed.authExpired = true;
+      }
+      failed.lastError = { kind: 'auth', message: sanitizeErrorMessage(apiErr.message), at: now() };
+      failed.updatedAt = nowIso(now());
+      await store.saveAccount(failed).catch(() => {});
+      log('warn', 'account token refresh failed', { accountId: account.id, category: apiErr.code });
+      throw new ApiError(
+        apiErr.status === 401 ? 401 : apiErr.status,
+        apiErr.code === 'auth_failed' ? 'auth_expired' : apiErr.code,
+        apiErr.code === 'auth_failed'
+          ? '账号登录态刷新失败，需要重新授权或导入登录态'
+          : apiErr.message,
+      );
+    }
+  }
+
+  async function refreshAccount(accountId) {
+    const existing = requireAccount(accountId);
+    const initialDoc = decryptAccountDoc(existing);
+    const { account, doc } = await ensureFreshAuth(existing, initialDoc);
+    const auth = doc.auth;
+    const results = await Promise.allSettled([
+      upstream.fetchModels({ account, auth, config }),
+      upstream.fetchBalance({ account, auth, config }),
+    ]);
+    const errors = [];
+    const updated = structuredClone(account);
+    const timestamp = nowIso(now());
+    let modelsUpdated = false;
+    let quotaUpdated = false;
+    if (results[0].status === 'fulfilled') {
+      updated.models = results[0].value;
+      updated.modelsUpdatedAt = timestamp;
+      modelsUpdated = true;
+    } else {
+      const err = normalizeError(results[0].reason);
+      errors.push({ field: 'models', code: err.code, message: err.message });
+      if (err.code === 'auth_failed' || err.status === 401) updated.authExpired = true;
+    }
+    if (results[1].status === 'fulfilled') {
+      const balance = results[1].value;
+      if (balance.known) {
+        updated.quota = { total: balance.total, remain: balance.remain, updatedAt: timestamp };
+        quotaUpdated = true;
+      } else {
+        errors.push({ field: 'quota', code: 'quota_unknown', message: '上游未返回可解析的积分额度' });
+      }
+    } else {
+      const err = normalizeError(results[1].reason);
+      errors.push({ field: 'quota', code: err.code, message: err.message });
+      if (err.code === 'auth_failed' || err.status === 401) updated.authExpired = true;
+    }
+    if (modelsUpdated || quotaUpdated) {
+      updated.lastError = null;
+      if (!updated.authExpired) updated.authExpired = false;
+    } else if (errors.length > 0) {
+      updated.lastError = {
+        kind: errors[0].code,
+        message: sanitizeErrorMessage(errors[0].message),
+        at: now(),
+      };
+    }
+    updated.updatedAt = timestamp;
+    await store.saveAccount(updated);
+    if (!modelsUpdated && !quotaUpdated) {
+      const first = errors[0];
+      throw new ApiError(502, first.code || 'upstream_error', first.message || '刷新账号信息失败');
+    }
+    log('info', 'account refreshed', {
+      accountId: updated.id,
+      models: updated.models.length,
+      quotaUpdated,
+    });
+    return {
+      account: publicAccount(updated, now()),
+      modelsUpdated,
+      quotaUpdated,
+      warnings: errors,
+    };
+  }
+
+  // ---------- accounts ----------
+
+  async function listAccounts(query = {}) {
+    const realm = queryValue(query, 'realm');
+    const statusFilter = String(queryValue(query, 'status') || 'all').toLowerCase();
+    const keyword = String(queryValue(query, 'q') || '').trim().toLowerCase();
+    const nowMs = now();
+    const items = store
+      .listAccounts()
+      .map((account) => publicAccount(account, nowMs))
+      .filter((account) => {
+        if (realm && account.realm !== realm) return false;
+        if (statusFilter !== 'all' && account.status !== statusFilter) return false;
+        if (!keyword) return true;
+        return [account.label, account.nickname, account.note, account.domain, account.uidMasked]
+          .join(' ')
+          .toLowerCase()
+          .includes(keyword);
+      });
+    return { items, total: items.length };
+  }
+
+  async function importAccount(body) {
+    const parsed = parseAccountImport(body, { defaultRealm: config.defaultRealm });
+    store.getKey();
+    const result = await upsertAccountFromAuth({
+      doc: parsed.doc,
+      realm: parsed.realm,
+      label: parsed.label,
+      note: parsed.note,
+      priority: parsed.priority,
+      overwrite: body.overwrite === true,
+    });
+    return {
+      account: publicAccount(result.account, now()),
+      updated: result.updated,
+    };
+  }
+
+  async function updateAccount(accountId, body) {
+    const patch = validateAccountPatch(body);
+    const existing = requireAccount(accountId);
+    const updated = { ...existing, ...patch, updatedAt: nowIso(now()) };
+    await store.saveAccount(updated);
+    log('info', 'account updated', { accountId });
+    return publicAccount(updated, now());
+  }
+
+  async function deleteAccount(accountId) {
+    const existing = requireAccount(accountId);
+    await store.deleteAccount(accountId);
+    const state = pruneBindingState(store.readBindings(), now());
+    let changed = false;
+    for (const [key, entry] of Object.entries(state.bindings)) {
+      if (entry?.accountId === accountId) {
+        delete state.bindings[key];
+        delete state.switchEvents[key];
+        changed = true;
+      }
+    }
+    if (changed) await store.saveBindings(state);
+    log('info', 'account deleted', { accountId });
+    return { deleted: true, accountId: existing.id };
+  }
+
+  async function resetAccountState(accountId) {
+    const existing = requireAccount(accountId);
+    const updated = structuredClone(existing);
+    updated.cooldown = { until: 0, kind: '', reason: '', setAt: 0 };
+    updated.errCount = 0;
+    updated.errWindowStart = 0;
+    updated.authExpired = false;
+    updated.lastError = null;
+    updated.updatedAt = nowIso(now());
+    await store.saveAccount(updated);
+    log('info', 'account state reset', { accountId });
+    return publicAccount(updated, now());
+  }
+
+  // ---------- OAuth ----------
+
+  async function startOAuth(body) {
+    const realm = validateRealm(body.realm, config.defaultRealm);
+    store.getKey();
+    pruneOAuthSessions();
+    const started = await upstream.startOAuth({ realm, config });
+    const loginId = randomLoginId();
+    oauthSessions.set(loginId, {
+      loginId,
+      state: started.state,
+      authUrl: started.authUrl,
+      cookie: started.cookie,
+      backend: started.backend,
+      realm,
+      trace: started.trace,
+      createdAt: now(),
+      status: 'pending',
+      token: null,
+      payload: null,
+      error: '',
+    });
+    log('info', 'oauth session started', { realm, loginIdPrefix: loginId.slice(0, 6) });
+    return {
+      loginId,
+      authUrl: started.authUrl,
+      realm,
+      expiresIn: Math.round(OAUTH_SESSION_TTL_MS / 1000),
+    };
+  }
+
+  function publicOAuthAccount(meta) {
+    return {
+      nickname: meta.nickname || '',
+      uid: meta.uid || '',
+      enterpriseId: meta.enterpriseId || '',
+      departmentFullName: meta.departmentFullName || '',
+      domain: meta.domain || '',
+      tokenExpiresAt: meta.tokenExpiresAt || null,
+    };
+  }
+
+  async function pollOAuth(loginId) {
+    pruneOAuthSessions();
+    const session = oauthSessions.get(loginId);
+    if (!session) throw notFound('授权会话不存在或已过期');
+    if (session.status === 'ready') {
+      return { status: 'ready', account: publicOAuthAccount(session.payload.meta) };
+    }
+    if (session.status === 'error') {
+      return { status: 'error', message: session.error };
+    }
+    try {
+      if (!session.token) {
+        const token = await upstream.pollOAuthToken(session, config);
+        if (!token) return { status: 'pending' };
+        session.token = token;
+      }
+      const accountResult = await upstream.fetchOAuthAccount(session, session.token, config);
+      if (accountResult?.pending) return { status: 'pending' };
+      const accountData = accountResult?.account && typeof accountResult.account === 'object'
+        ? accountResult.account
+        : {};
+      const nowMs = now();
+      const doc = buildAuthDocument({ token: session.token, account: accountData, nowMs });
+      const meta = extractAuthMeta(doc);
+      session.payload = { doc, meta };
+      session.status = 'ready';
+      log('info', 'oauth login ready', {
+        realm: session.realm,
+        uid: meta.uid ? 'present' : 'missing',
+      });
+      return { status: 'ready', account: publicOAuthAccount(meta) };
+    } catch (error) {
+      const apiErr = normalizeError(error);
+      session.status = 'error';
+      session.error = sanitizeErrorMessage(apiErr.message, 180);
+      log('warn', 'oauth login failed', { realm: session.realm, category: apiErr.code });
+      return { status: 'error', message: session.error };
+    }
+  }
+
+  async function commitOAuth(loginId, body) {
+    pruneOAuthSessions();
+    const session = oauthSessions.get(loginId);
+    if (!session) throw notFound('授权会话不存在或已过期');
+    if (session.status !== 'ready' || !session.payload) {
+      throw conflict('oauth_not_ready', '授权尚未完成，请先在浏览器完成登录');
+    }
+    const meta = session.payload.meta;
+    const label = cleanText(body.label || meta.nickname || meta.uid || 'WorkBuddy 账号', 60);
+    const note = body.note !== undefined ? cleanText(body.note, 200) : '';
+    const priority = body.priority === undefined ? 0 : Number(body.priority);
+    if (!Number.isInteger(priority) || priority < -100 || priority > 100) {
+      throw validationError('优先级无效', [{ field: 'priority', message: '优先级需为 -100 到 100 的整数' }]);
+    }
+    const result = await upsertAccountFromAuth({
+      doc: session.payload.doc,
+      realm: session.realm,
+      label,
+      note,
+      priority,
+      overwrite: true,
+    });
+    oauthSessions.delete(loginId);
+    return {
+      account: publicAccount(result.account, now()),
+      updated: result.updated,
+    };
+  }
+
+  function cancelOAuth(loginId) {
+    const existed = oauthSessions.delete(loginId);
+    return { cancelled: existed };
+  }
+
+  // ---------- API keys ----------
+
+  function listKeys() {
+    return {
+      items: store.listKeys().map(publicKeyRecord),
+      total: store.listKeys().length,
+    };
+  }
+
+  async function createKey(body) {
+    const label = cleanText(body.label || 'WorkBuddy 上游 Key', 60);
+    const note = cleanText(body.note, 200);
+    if (!label) throw validationError('Key 名称无效', [{ field: 'label', message: '名称不能为空' }]);
+    const existing = store.listKeys();
+    if (existing.length >= MAX_KEYS) throw conflict('key_limit', `最多支持 ${MAX_KEYS} 个对外 API Key`);
+    const raw = generateApiKey();
+    const timestamp = nowIso(now());
+    const record = {
+      id: randomId('key_'),
+      label,
+      prefix: keyPrefix(raw),
+      keyHash: sha256Hex(raw),
+      enabled: true,
+      note,
+      createdAt: timestamp,
+      lastUsedAt: null,
+    };
+    await store.saveKeyRecord(record);
+    log('info', 'api key created', { keyId: record.id });
+    return { key: raw, record: publicKeyRecord(record) };
+  }
+
+  async function rotateKey(keyId) {
+    if (!isValidKeyId(keyId)) throw notFound('API Key 不存在');
+    const existing = store.getKeyRecord(keyId);
+    if (!existing) throw notFound('API Key 不存在');
+    const raw = generateApiKey();
+    const updated = {
+      ...existing,
+      prefix: keyPrefix(raw),
+      keyHash: sha256Hex(raw),
+      enabled: true,
+      updatedAt: nowIso(now()),
+    };
+    await store.saveKeyRecord(updated);
+    log('info', 'api key rotated', { keyId });
+    return { key: raw, record: publicKeyRecord(updated) };
+  }
+
+  async function deleteKey(keyId) {
+    if (!isValidKeyId(keyId)) throw notFound('API Key 不存在');
+    const existing = store.getKeyRecord(keyId);
+    if (!existing) throw notFound('API Key 不存在');
+    await store.deleteKeyRecord(keyId);
+    log('info', 'api key deleted', { keyId });
+    return { deleted: true, keyId };
+  }
+
+  // ---------- bindings / meta ----------
+
+  function getBindings() {
+    const state = pruneBindingState(store.readBindings(), now());
+    const accounts = new Map(store.listAccounts().map((account) => [account.id, account]));
+    const items = listBindings(state, now()).map((item) => ({
+      ...item,
+      accountLabel: accounts.get(item.accountId)?.label || '(已删除)',
+      model: item.model,
+    }));
+    return { items, total: items.length };
+  }
+
+  async function clearBindings() {
+    await store.saveBindings({ bindings: {}, switchEvents: {} });
+    log('info', 'session bindings cleared');
+    return { cleared: true };
+  }
+
+  async function getMeta() {
+    const nowMs = now();
+    const accounts = store.listAccounts().map((account) => publicAccount(account, nowMs));
+    const keys = store.listKeys();
+    const pruned = pruneBindingState(store.readBindings(), nowMs);
+    const counts = {
+      total: accounts.length,
+      active: 0,
+      cooling: 0,
+      disabled: 0,
+      quotaExhausted: 0,
+      authExpired: 0,
+    };
+    let quotaRemainSum = 0;
+    let quotaKnown = 0;
+    for (const account of accounts) {
+      if (account.status === ACCOUNT_STATUS.ACTIVE) counts.active += 1;
+      else if (account.status === ACCOUNT_STATUS.COOLING) counts.cooling += 1;
+      else if (account.status === ACCOUNT_STATUS.DISABLED) counts.disabled += 1;
+      else if (account.status === ACCOUNT_STATUS.QUOTA_EXHAUSTED) counts.quotaExhausted += 1;
+      else if (account.status === ACCOUNT_STATUS.AUTH_EXPIRED) counts.authExpired += 1;
+      if (typeof account.quota.remain === 'number' && Number.isFinite(account.quota.remain)) {
+        quotaRemainSum += account.quota.remain;
+        quotaKnown += 1;
+      }
+    }
+    return {
+      plugin: { id: PLUGIN_ID, version: PLUGIN_VERSION },
+      config: {
+        credentialKeySet: Boolean(config.credentialKey),
+        defaultRealm: config.defaultRealm,
+        cnBackend: config.cnBackend,
+        globalBackend: config.globalBackend,
+        sessionAffinity: config.sessionAffinity,
+        autoSwitchOn429: config.autoSwitchOn429,
+        maxAccountsPerRequest: config.maxAccountsPerRequest,
+        defaultCooldownSeconds: config.defaultCooldownSeconds,
+        publicBaseUrlOverride: config.publicBaseUrlOverride,
+      },
+      accounts: { ...counts, quotaRemainSum, quotaKnown },
+      keys: { total: keys.length, enabled: keys.filter((item) => item.enabled !== false).length },
+      bindings: { total: Object.keys(pruned.bindings).length },
+      gateway: {
+        ...GATEWAY_SPEC,
+        baseUrlOverride: config.publicBaseUrlOverride,
+      },
+    };
+  }
+
+  // ---------- route ----------
+
+  async function route(method, parts, query, body) {
+    if (parts.length === 0) throw notFound('接口不存在');
+    if (parts[0] === 'meta' && parts.length === 1 && method === 'GET') return getMeta();
+    if (parts[0] === 'accounts') {
+      if (parts.length === 1 && method === 'GET') return listAccounts(query);
+      if (parts.length === 2 && parts[1] === 'import' && method === 'POST') return importAccount(body);
+      if (parts.length === 3 && parts[1] === 'oauth' && parts[2] === 'start' && method === 'POST') {
+        return startOAuth(body);
+      }
+      if (parts.length === 3 && parts[1] === 'oauth' && method === 'GET') {
+        return pollOAuth(parts[2]);
+      }
+      if (parts.length === 4 && parts[1] === 'oauth' && parts[3] === 'commit' && method === 'POST') {
+        return commitOAuth(parts[2], body);
+      }
+      if (parts.length === 3 && parts[1] === 'oauth' && method === 'DELETE') {
+        return cancelOAuth(parts[2]);
+      }
+      if (parts.length === 2 && method === 'PUT') return updateAccount(parts[1], body);
+      if (parts.length === 2 && method === 'DELETE') return deleteAccount(parts[1]);
+      if (parts.length === 3 && parts[2] === 'refresh' && method === 'POST') {
+        return refreshAccount(parts[1]);
+      }
+      if (parts.length === 3 && parts[2] === 'reset-state' && method === 'POST') {
+        return resetAccountState(parts[1]);
+      }
+    }
+    if (parts[0] === 'keys') {
+      if (parts.length === 1 && method === 'GET') return listKeys();
+      if (parts.length === 1 && method === 'POST') return createKey(body);
+      if (parts.length === 2 && method === 'DELETE') return deleteKey(parts[1]);
+      if (parts.length === 3 && parts[2] === 'rotate' && method === 'POST') return rotateKey(parts[1]);
+    }
+    if (parts[0] === 'bindings') {
+      if (parts.length === 1 && method === 'GET') return getBindings();
+      if (parts.length === 1 && method === 'DELETE') return clearBindings();
+    }
+    throw notFound('接口不存在');
+  }
+
+  async function handleApi(request) {
+    try {
+      const method = String(request?.method || 'GET').toUpperCase();
+      const parts = parsePath(request?.path || '/');
+      const query = isPlainObject(request?.query) ? request.query : {};
+      const body = method === 'GET' || method === 'HEAD' ? {} : parseRequestBody(request);
+      const data = await route(method, parts, query, body);
+      return { status: 200, contentType: 'application/json', body: JSON.stringify(data) };
+    } catch (error) {
+      const apiErr = normalizeError(error);
+      return {
+        status: apiErr.status,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: { code: apiErr.code, message: apiErr.message, ...apiErr.extra } }),
+      };
+    }
+  }
+
+  service = {
+    activate,
+    deactivate,
+    configChanged,
+    handleApi,
+    _internals: {
+      store,
+      upstream,
+      scheduler: { applyOutcome, classifyError, listBindings, pruneBindingState, selectAccount },
+      gateway: createGatewayHandler({ store, now }),
+      getConfig: () => config,
+      setRecent429: (accountId, count) => recent429.set(accountId, { count, at: now() }),
+    },
+  };
+  return service;
+}
+
+export { dedupeKeyForAccount, inferRealm };

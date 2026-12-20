@@ -1,0 +1,14 @@
+{
+  "name": "subdeck-ext",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Subdeck 插件扩展仓库（插件包、规范、模板与校验工具）",
+  "engines": { "node": ">=26" },
+  "scripts": {
+    "validate": "node scripts/validate-plugin.mjs",
+    "test": "node scripts/test-all.mjs",
+    "check": "npm run validate && npm test",
+    "new-plugin": "node scripts/new-plugin.mjs"
+  }
+}

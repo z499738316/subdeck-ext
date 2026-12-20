@@ -1,0 +1,1978 @@
+/* 业务服务层：面板管理、同步、客户端/节点操作、Subdeck 订阅映射与 API 路由。 */
+import {
+  GB_BYTES,
+  MAX_PANELS,
+  MAX_SYNC_CONCURRENCY,
+  DEFAULT_CONFIG,
+  DEFAULT_TIMEOUT_MS,
+  MIN_TIMEOUT_MS,
+  MAX_TIMEOUT_MS,
+  MAX_CONTENT_BYTES,
+  CONTENT_FETCH_TIMEOUT_MS,
+  CONTENT_ERRORS,
+  PANEL_STATUS,
+  SYNC_STATUS,
+  SYNC_INTERVAL_MS,
+  PLUGIN_ID,
+  PLUGIN_VERSION,
+  SUBSCRIPTION_CONTENT_WRITABLE,
+} from './constants.js';
+import {
+  ApiError,
+  badRequest,
+  conflict,
+  notFound,
+  validationError,
+  normalizeError,
+  mapHostError,
+  errorBody,
+} from './errors.js';
+import { randomId, sha256Hex } from './crypto.js';
+import { createStore } from './storage.js';
+import {
+  createXuiClient,
+  deriveSnapshot,
+  buildNodePayload,
+  buildClientCreateBodyV3,
+  buildLegacyClientConfig,
+  addLegacyClientToInbound,
+  updateLegacyClientInInbound,
+  updateNodePayloadFromInput,
+  validatePanelFields,
+  buildInboundPayload,
+  isPlausibleSubscriptionContent,
+  subIdIndexFromInbounds,
+} from './xui.js';
+
+const CONTROL_PATTERN = /[\u0000-\u001f\u007f]/;
+const SUB_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+
+function contentResultOf(code, at) {
+  return { code, message: CONTENT_ERRORS[code] || CONTENT_ERRORS.fetch_failed, at };
+}
+
+function contentNoteOf(contentSynced, contentError, hasMapping = true) {
+  if (!hasMapping) return '';
+  if (contentSynced) return '订阅内容已同步至 Subdeck 本地订阅。';
+  const reason = contentError?.message || CONTENT_ERRORS.not_synced;
+  return `订阅内容未同步：${reason}。映射已保存，可稍后重试。`;
+}
+
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function hasForbiddenKey(value, depth = 0) {
+  if (depth > 6) return true;
+  if (Array.isArray(value)) return value.some((item) => hasForbiddenKey(item, depth + 1));
+  if (!isPlainObject(value)) return false;
+  for (const key of Object.keys(value)) {
+    if (key === '__proto__' || key === 'constructor' || key === 'prototype') return true;
+    if (hasForbiddenKey(value[key], depth + 1)) return true;
+  }
+  return false;
+}
+
+function parseRequestBody(req) {
+  const raw = req?.body;
+  const contentType = String(req?.contentType || '').toLowerCase();
+  if (raw === undefined || raw === null || raw === '') return {};
+  // 宿主对无请求体的 DELETE 等请求在非 JSON content-type 下可能转发字符串 "[object Object]"；视为空请求体。
+  if (raw === '[object Object]' && contentType !== 'application/json') return {};
+  if (typeof raw !== 'string') throw badRequest('请求体格式无效');
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw badRequest('请求体不是合法 JSON');
+  }
+  if (!isPlainObject(parsed)) throw badRequest('请求体必须是对象');
+  if (hasForbiddenKey(parsed)) throw badRequest('请求体包含非法字段');
+  return parsed;
+}
+
+function parsePath(rawPath) {
+  const raw = String(rawPath || '/');
+  if (raw.includes('\\') || raw.includes('\0') || CONTROL_PATTERN.test(raw)) {
+    throw badRequest('请求路径无效');
+  }
+  const segments = raw.split('/').filter(Boolean).map((segment) => {
+    try {
+      return decodeURIComponent(segment);
+    } catch {
+      throw badRequest('请求路径编码无效');
+    }
+  });
+  if (segments.some((segment) => segment === '.' || segment === '..')) {
+    throw badRequest('请求路径无效');
+  }
+  return segments;
+}
+
+function queryValue(query, key) {
+  if (!query || typeof query !== 'object') return undefined;
+  const value = query[key];
+  if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
+    return value;
+  }
+  return Array.isArray(value) ? value[0] : undefined;
+}
+
+function queryBool(query, key, fallback = false) {
+  const value = queryValue(query, key);
+  if (value === undefined) return fallback;
+  if (typeof value === 'boolean') return value;
+  if (value === 'true' || value === '1') return true;
+  if (value === 'false' || value === '0') return false;
+  return fallback;
+}
+
+function toIso(ms) {
+  return new Date(ms).toISOString();
+}
+
+function normalizeConfig(raw) {
+  const source = isPlainObject(raw) ? raw : {};
+  const config = { ...DEFAULT_CONFIG, ...source };
+  if (!Object.hasOwn(SYNC_INTERVAL_MS, config.syncInterval)) config.syncInterval = 'off';
+  const timeout = Number(config.defaultTimeoutMs);
+  config.defaultTimeoutMs = Number.isFinite(timeout)
+    ? Math.min(MAX_TIMEOUT_MS, Math.max(MIN_TIMEOUT_MS, Math.trunc(timeout)))
+    : DEFAULT_TIMEOUT_MS;
+  if (config.offlineClientPolicy !== 'disable' && config.offlineClientPolicy !== 'keep') {
+    config.offlineClientPolicy = 'disable';
+  }
+  config.autoCreateSubscription = config.autoCreateSubscription !== false;
+  config.credentialKey = typeof config.credentialKey === 'string' ? config.credentialKey : '';
+  return config;
+}
+
+function parseInboundIds(raw, field = 'inboundIds') {
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > 100) {
+    throw validationError('绑定节点无效', [{ field, message: '请至少选择一个绑定节点' }]);
+  }
+  const ids = [];
+  for (const item of raw) {
+    const id = Number(item);
+    if (!Number.isInteger(id) || id < 1) {
+      throw validationError('绑定节点无效', [{ field, message: '节点 ID 必须是正整数' }]);
+    }
+    if (!ids.includes(id)) ids.push(id);
+  }
+  return ids.sort((a, b) => a - b);
+}
+
+function parseInboundId(raw) {
+  const id = Number(raw);
+  if (!Number.isInteger(id) || id < 1) throw badRequest('节点 ID 无效');
+  return id;
+}
+
+function validateSubscriptionName(raw) {
+  const name = typeof raw === 'string' ? raw.trim() : '';
+  if (!name || name.length > 100 || CONTROL_PATTERN.test(name)) {
+    throw validationError('订阅名称无效', [
+      { field: 'subscriptionName', message: '订阅名称需为 1–100 字符' },
+    ]);
+  }
+  return name;
+}
+
+function sanitizeStoredError(error) {
+  if (!error || typeof error !== 'object') return null;
+  return {
+    category: String(error.category || 'error').slice(0, 60),
+    message: String(error.message || '操作失败').slice(0, 200),
+    at: String(error.at || ''),
+  };
+}
+
+function buildClientPatch(body) {
+  const patch = {};
+  const legacy = {};
+  if (body.enable !== undefined) {
+    if (typeof body.enable !== 'boolean') {
+      throw validationError('启用状态无效', [{ field: 'enable', message: 'enable 必须是布尔值' }]);
+    }
+    patch.enable = body.enable;
+    legacy.enable = body.enable;
+  }
+  if (body.totalGb !== undefined && body.totalGb !== null && body.totalGb !== '') {
+    const gb = Number(body.totalGb);
+    if (!Number.isFinite(gb) || gb < 0 || gb > 1000000) {
+      throw validationError('流量额度无效', [{ field: 'totalGb', message: '流量额度需为 0–1000000 GB' }]);
+    }
+    const bytes = Math.round(gb * GB_BYTES);
+    patch.totalGB = bytes;
+    legacy.totalGB = bytes;
+  }
+  if (body.expiryTime !== undefined && body.expiryTime !== null && body.expiryTime !== '') {
+    const expiry = Number(body.expiryTime);
+    if (!Number.isFinite(expiry) || expiry < 0) {
+      throw validationError('到期时间无效', [{ field: 'expiryTime', message: '到期时间需为 ≥0 的毫秒时间戳' }]);
+    }
+    patch.expiryTime = Math.trunc(expiry);
+    legacy.expiryTime = patch.expiryTime;
+  }
+  for (const key of ['limitIp', 'reset', 'resetDay', 'resetMax', 'resetWeekday']) {
+    if (body[key] !== undefined && body[key] !== null && body[key] !== '') {
+      const value = Number(body[key]);
+      if (!Number.isInteger(value) || value < 0) {
+        throw validationError(`${key} 无效`, [{ field: key, message: '需为 ≥0 的整数' }]);
+      }
+      patch[key] = value;
+      legacy[key] = value;
+    }
+  }
+  if (body.flow !== undefined) {
+    if (typeof body.flow !== 'string' || body.flow.length > 100 || CONTROL_PATTERN.test(body.flow)) {
+      throw validationError('Flow 无效', [{ field: 'flow', message: 'Flow 格式无效' }]);
+    }
+    patch.flow = body.flow.trim();
+    legacy.flow = patch.flow;
+  }
+  if (body.comment !== undefined) {
+    if (typeof body.comment !== 'string' || body.comment.length > 200 || CONTROL_PATTERN.test(body.comment)) {
+      throw validationError('备注无效', [{ field: 'comment', message: '备注最长 200 字符' }]);
+    }
+    patch.comment = body.comment.trim();
+    legacy.comment = patch.comment;
+  }
+  return { patch, legacy };
+}
+
+export function createService(options) {
+  const { host, dataDir, now = () => Date.now(), syncConcurrency = MAX_SYNC_CONCURRENCY } = options;
+  if (!host) throw new Error('host is required');
+  if (!dataDir) throw new Error('dataDir is required');
+  const store = createStore({ host, dataDir });
+  const httpRequest = options.httpRequest || ((req) => host.http.request(req));
+
+  let config = { ...DEFAULT_CONFIG };
+  let syncTimer = null;
+  const sessions = new Map();
+  const inFlightSync = new Map();
+
+  function log(level, message, meta) {
+    const payload = { level, message: String(message).slice(0, 500) };
+    if (meta !== undefined) payload.meta = meta;
+    Promise.resolve()
+      .then(() => host.log.write(payload))
+      .catch(() => {});
+  }
+
+  function clearTimer() {
+    if (syncTimer) {
+      clearInterval(syncTimer);
+      syncTimer = null;
+    }
+  }
+
+  function startTimer() {
+    clearTimer();
+    const ms = SYNC_INTERVAL_MS[config.syncInterval] || 0;
+    if (!ms) return;
+    syncTimer = setInterval(() => {
+      void syncAll({ reason: 'auto' }).catch((error) => {
+        log('warn', '自动同步失败', { category: normalizeError(error).code });
+      });
+    }, ms);
+    syncTimer.unref?.();
+  }
+
+  async function reloadConfig() {
+    const raw = await host.config.get();
+    config = normalizeConfig(raw);
+    store.clearKeyCache();
+    sessions.clear();
+    startTimer();
+  }
+
+  async function activate() {
+    await reloadConfig();
+    log('info', 'xui-connector activated', { version: PLUGIN_VERSION });
+  }
+
+  async function configChanged() {
+    await reloadConfig();
+    log('info', 'xui-connector config reloaded', { syncInterval: config.syncInterval });
+  }
+
+  function deactivate() {
+    clearTimer();
+    sessions.clear();
+  }
+
+  // ---------- 面板与连接 ----------
+
+  async function requirePanel(panelId) {
+    const panel = await store.getPanel(panelId);
+    if (!panel) throw notFound('面板不存在');
+    return panel;
+  }
+
+  async function credentialsFor(panel) {
+    const creds = await store.readSecret(config.credentialKey, panel.id);
+    if (!creds) throw new ApiError(409, 'credential_missing', '面板凭据缺失，请重新编辑面板并填写凭据');
+    return creds;
+  }
+
+  function signatureOf(panel, creds) {
+    return sha256Hex(
+      JSON.stringify([
+        panel.baseUrl,
+        creds.authType,
+        creds.apiToken || '',
+        creds.username || '',
+        creds.password || '',
+        config.defaultTimeoutMs,
+      ]),
+    );
+  }
+
+  function clientFor(panel, creds, { fresh = false } = {}) {
+    const sig = signatureOf(panel, creds);
+    const cached = sessions.get(panel.id);
+    if (!fresh && cached && cached.sig === sig) return cached.client;
+    const client = createXuiClient({
+      baseUrl: panel.baseUrl,
+      credentials: creds,
+      timeoutMs: config.defaultTimeoutMs,
+      httpRequest,
+      now,
+    });
+    sessions.set(panel.id, { sig, client });
+    return client;
+  }
+
+  function invalidateSession(panelId) {
+    sessions.delete(panelId);
+  }
+
+  function getPanelCache(panelId) {
+    const cache = store.readCache(panelId);
+    if (!cache || !cache.snapshot || !Array.isArray(cache.snapshot.clients)) return null;
+    return cache;
+  }
+
+  function emptySnapshot() {
+    return {
+      nodes: [],
+      clients: [],
+      stats: {
+        nodeCount: 0,
+        clientCount: 0,
+        enabledClientCount: 0,
+        vlessReality: 0,
+        hysteria2: 0,
+        nodeTypeCounts: {},
+      },
+    };
+  }
+
+  function computeSyncStatus(client, mapping) {
+    if (!mapping) return SYNC_STATUS.PENDING;
+    if (mapping.status === SYNC_STATUS.ORPHANED) return SYNC_STATUS.ORPHANED;
+    return mapping.subIdHash === client.subIdHash ? SYNC_STATUS.SYNCED : SYNC_STATUS.PENDING;
+  }
+
+  /** 投影内容同步字段（白名单输出；code 只允许固定枚举，message 用固定文案）。 */
+  function publicContentOf(mapping) {
+    if (!mapping || typeof mapping !== 'object') {
+      return { contentSynced: false, contentError: null, contentSyncedAt: null };
+    }
+    const synced = mapping.contentSynced === true;
+    if (synced) {
+      return {
+        contentSynced: true,
+        contentError: null,
+        contentSyncedAt: mapping.contentSyncedAt || null,
+      };
+    }
+    const rawCode = mapping.contentError && typeof mapping.contentError === 'object'
+      ? String(mapping.contentError.code || '')
+      : '';
+    const code = Object.hasOwn(CONTENT_ERRORS, rawCode) ? rawCode : 'not_synced';
+    const at = mapping.contentError && typeof mapping.contentError === 'object'
+      ? String(mapping.contentError.at || '')
+      : '';
+    return {
+      contentSynced: false,
+      contentError: { code, message: CONTENT_ERRORS[code], at },
+      contentSyncedAt: null,
+    };
+  }
+
+  function publicMapping(mapping, client) {
+    if (!mapping) return null;
+    return {
+      status: computeSyncStatus(client, mapping),
+      subscriptionId: mapping.subscriptionId || null,
+      subscriptionName: mapping.subscriptionName || '',
+      subscriptionEnabled: mapping.subscriptionEnabled !== false,
+      subscriptionRevision: mapping.subscriptionRevision || null,
+      syncedAt: mapping.syncedAt || null,
+      updatedAt: mapping.updatedAt || null,
+      ...publicContentOf(mapping),
+      autoDisabled: Boolean(mapping.autoDisabled),
+      lastError: mapping.lastError || null,
+    };
+  }
+
+  function publicClient(panel, client, mapping) {
+    return {
+      panelId: panel.id,
+      panelName: panel.name,
+      email: client.email,
+      emailKey: client.emailKey,
+      enable: client.enable !== false,
+      subIdMasked: client.subIdMasked || '',
+      totalBytes: client.totalBytes || 0,
+      usedBytes: client.usedBytes || 0,
+      up: client.up || 0,
+      down: client.down || 0,
+      expiryTime: client.expiryTime || 0,
+      limitIp: client.limitIp || 0,
+      reset: client.reset || 0,
+      resetDay: client.resetDay || 0,
+      resetMax: client.resetMax || 0,
+      resetWeekday: client.resetWeekday || 0,
+      inboundIds: client.inboundIds || [],
+      nodes: client.nodes || [],
+      mapping: publicMapping(mapping, client),
+      syncStatus: computeSyncStatus(client, mapping),
+      ...publicContentOf(mapping),
+      lastSyncAt: panel.lastSyncAt || null,
+    };
+  }
+
+  function orphanClientFromMapping(panel, mapping) {
+    return {
+      panelId: panel.id,
+      panelName: panel.name,
+      email: mapping.email,
+      emailKey: mapping.emailKey,
+      enable: false,
+      subIdMasked: mapping.subIdMasked || '',
+      totalBytes: 0,
+      usedBytes: 0,
+      up: 0,
+      down: 0,
+      expiryTime: 0,
+      limitIp: 0,
+      reset: 0,
+      resetDay: 0,
+      resetMax: 0,
+      resetWeekday: 0,
+      inboundIds: [],
+      nodes: [],
+      mapping: publicMapping({ ...mapping, status: SYNC_STATUS.ORPHANED }, { subIdHash: mapping.subIdHash }),
+      syncStatus: SYNC_STATUS.ORPHANED,
+      ...publicContentOf(mapping),
+      lastSyncAt: panel.lastSyncAt || null,
+    };
+  }
+
+  function publicNode(panel, node) {
+    return {
+      ...node,
+      panelId: panel.id,
+      panelName: panel.name,
+    };
+  }
+
+  function panelView(panel, cache, mappings) {
+    const snapshot = cache?.snapshot || emptySnapshot();
+    const mappingMap = new Map(mappings.map((item) => [item.emailKey, item]));
+    const clientKeys = new Set(snapshot.clients.map((client) => client.emailKey));
+    let syncedClients = 0;
+    let pendingClients = 0;
+    for (const client of snapshot.clients) {
+      const status = computeSyncStatus(client, mappingMap.get(client.emailKey));
+      if (status === SYNC_STATUS.SYNCED) syncedClients += 1;
+      else if (status === SYNC_STATUS.PENDING) pendingClients += 1;
+    }
+    const orphanedMappings = mappings.filter(
+      (mapping) => mapping.status === SYNC_STATUS.ORPHANED || !clientKeys.has(mapping.emailKey),
+    ).length;
+    return {
+      id: panel.id,
+      name: panel.name,
+      baseUrl: panel.baseUrl,
+      authType: panel.authType,
+      region: panel.region || '',
+      note: panel.note || '',
+      enabled: panel.enabled !== false,
+      createdAt: panel.createdAt,
+      updatedAt: panel.updatedAt,
+      credentialSet: true,
+      version: panel.version || cache?.version || null,
+      flavor: panel.flavor || cache?.flavor || null,
+      lastStatus: panel.lastStatus || PANEL_STATUS.UNKNOWN,
+      lastError: sanitizeStoredError(panel.lastError),
+      lastTestAt: panel.lastTestAt || null,
+      lastSyncAt: panel.lastSyncAt || cache?.fetchedAt || null,
+      cacheFetchedAt: cache?.fetchedAt || null,
+      stats: {
+        nodes: snapshot.stats.nodeCount || 0,
+        clients: snapshot.stats.clientCount || 0,
+        enabledClients: snapshot.stats.enabledClientCount || 0,
+        vlessReality: snapshot.stats.vlessReality || 0,
+        hysteria2: snapshot.stats.hysteria2 || 0,
+        syncedClients,
+        pendingClients,
+        orphanedMappings,
+      },
+    };
+  }
+
+  async function getPanelView(panel) {
+    const cache = getPanelCache(panel.id);
+    const mappings = await store.listMappings(panel.id);
+    return panelView(panel, cache, mappings);
+  }
+
+  async function createPanel(body) {
+    const fields = validatePanelFields(body, { partial: false });
+    const panels = await store.listPanels();
+    if (panels.length >= MAX_PANELS) {
+      throw conflict('panel_limit', `最多支持 ${MAX_PANELS} 个面板`);
+    }
+    const credentials =
+      fields.authType === 'token'
+        ? { authType: 'token', apiToken: fields.apiToken }
+        : { authType: 'password', username: fields.username, password: fields.password };
+    await store.getKey(config.credentialKey);
+    const id = randomId('p_');
+    const timestamp = toIso(now());
+    const panel = {
+      id,
+      name: fields.name,
+      baseUrl: fields.baseUrl,
+      authType: fields.authType,
+      region: fields.region || '',
+      note: fields.note || '',
+      enabled: fields.enabled !== false,
+      createdAt: timestamp,
+      updatedAt: timestamp,
+      version: null,
+      flavor: null,
+      lastStatus: PANEL_STATUS.UNKNOWN,
+      lastError: null,
+      lastTestAt: null,
+      lastSyncAt: null,
+    };
+    try {
+      await store.saveSecret(config.credentialKey, id, credentials);
+      await store.savePanel(panel);
+    } catch (error) {
+      await store.deleteSecret(id).catch(() => {});
+      await store.deletePanelRaw(id).catch(() => {});
+      throw error;
+    }
+    log('info', 'panel created', { panelId: id });
+    return getPanelView(panel);
+  }
+
+  async function updatePanel(panelId, body) {
+    const existing = await requirePanel(panelId);
+    if (!isPlainObject(body)) throw badRequest('请求体必须是对象');
+    const nextAuthType = body.authType ?? existing.authType;
+    const fields = validatePanelFields(
+      { ...body, authType: nextAuthType },
+      { partial: true, existing },
+    );
+    const currentCreds = await credentialsFor(existing);
+    let credentials = currentCreds;
+    let credsChanged = false;
+
+    if (nextAuthType !== existing.authType) {
+      if (nextAuthType === 'token') {
+        if (!fields.apiToken) {
+          throw validationError('切换认证方式需要填写 API Token', [
+            { field: 'apiToken', message: '请填写 API Token' },
+          ]);
+        }
+        credentials = { authType: 'token', apiToken: fields.apiToken };
+      } else {
+        if (!fields.username || !fields.password) {
+          throw validationError('切换认证方式需要填写用户名和密码', [
+            { field: 'username', message: '请填写用户名' },
+            { field: 'password', message: '请填写密码' },
+          ]);
+        }
+        credentials = { authType: 'password', username: fields.username, password: fields.password };
+      }
+      credsChanged = true;
+    } else if (nextAuthType === 'token') {
+      if (fields.apiToken !== undefined) {
+        credentials = { authType: 'token', apiToken: fields.apiToken };
+        credsChanged = true;
+      }
+    } else {
+      const username = fields.username ?? currentCreds.username;
+      const password = fields.password ?? currentCreds.password;
+      if (fields.username !== undefined || fields.password !== undefined) {
+        credentials = { authType: 'password', username, password };
+        credsChanged = true;
+      }
+    }
+
+    const baseUrlChanged =
+      fields.baseUrl !== undefined && fields.baseUrl !== existing.baseUrl;
+    if (credsChanged || baseUrlChanged) {
+      await store.saveSecret(config.credentialKey, existing.id, credentials);
+      invalidateSession(existing.id);
+    }
+    const next = {
+      ...existing,
+      ...(fields.name !== undefined ? { name: fields.name } : {}),
+      ...(fields.baseUrl !== undefined ? { baseUrl: fields.baseUrl } : {}),
+      ...(fields.region !== undefined ? { region: fields.region } : {}),
+      ...(fields.note !== undefined ? { note: fields.note } : {}),
+      ...(fields.enabled !== undefined ? { enabled: fields.enabled } : {}),
+      authType: nextAuthType,
+      updatedAt: toIso(now()),
+    };
+    if (baseUrlChanged) {
+      next.version = null;
+      next.flavor = null;
+      next.lastStatus = PANEL_STATUS.UNKNOWN;
+      next.lastError = null;
+      next.lastTestAt = null;
+      next.lastSyncAt = null;
+      store.removeCacheFile(existing.id);
+    }
+    await store.savePanel(next);
+    log('info', 'panel updated', { panelId: existing.id, credentialsChanged: credsChanged });
+    return getPanelView(next);
+  }
+
+  async function deletePanel(panelId) {
+    const panel = await requirePanel(panelId);
+    const removedMappings = await store.deletePanelMappings(panelId);
+    await store.deletePanelRaw(panelId);
+    invalidateSession(panelId);
+    log('info', 'panel deleted', { panelId, removedMappings });
+    return { deleted: true, panelId: panel.id, removedMappings };
+  }
+
+  async function testPanel(panelId) {
+    const panel = await requirePanel(panelId);
+    const creds = await credentialsFor(panel);
+    const client = clientFor(panel, creds, { fresh: true });
+    try {
+      const result = await client.testConnection();
+      panel.version = result.version || panel.version || null;
+      panel.flavor = result.flavor || panel.flavor || null;
+      panel.lastStatus = PANEL_STATUS.ONLINE;
+      panel.lastError = null;
+      panel.lastTestAt = toIso(now());
+      await store.savePanel(panel);
+      log('info', 'panel connection tested', { panelId, ok: true, flavor: result.flavor });
+      return { panelId, ...result };
+    } catch (error) {
+      const apiErr = normalizeError(error);
+      panel.lastStatus = PANEL_STATUS.OFFLINE;
+      panel.lastError = { category: apiErr.code, message: apiErr.message, at: toIso(now()) };
+      panel.lastTestAt = panel.lastError.at;
+      await store.savePanel(panel).catch(() => {});
+      log('warn', 'panel connection test failed', { panelId, category: apiErr.code });
+      throw apiErr;
+    }
+  }
+
+  // ---------- 同步与映射 ----------
+
+  async function fetchSubscription(id) {
+    try {
+      return await host.subscriptions.get(id);
+    } catch (error) {
+      const mapped = mapHostError(error);
+      if (mapped.code === 'not_found') return null;
+      throw mapped;
+    }
+  }
+
+  /**
+   * 启停订阅（安全红线 R-14：update 键 = {enabled}；宿主不接受 name，订阅名创建后不可变）。
+   * 返回 null 表示订阅已不存在。
+   */
+  async function setSubscriptionEnabled(id, enabled) {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const current = await fetchSubscription(id);
+      if (!current) return null;
+      if (Boolean(current.enabled) === Boolean(enabled)) return current;
+      try {
+        return await host.subscriptions.update(id, { enabled: Boolean(enabled) }, current.revision);
+      } catch (error) {
+        const mapped = mapHostError(error);
+        if (mapped.code === 'revision_conflict' && attempt === 0) continue;
+        throw mapped;
+      }
+    }
+    return fetchSubscription(id);
+  }
+
+  /** 把宿主写入错误映射为固定内容失败类别（安全红线 R-09：固定文案，不回显宿主细节）。 */
+  function hostContentErrorOf(apiErr, at) {
+    const code = String(apiErr?.code || '');
+    if (code === 'rate_limited') return { result: contentResultOf('rate_limited', at), rateLimited: true };
+    if (code === 'revision_conflict') return { result: contentResultOf('revision_conflict', at) };
+    if (code === 'not_found') return { result: contentResultOf('sub_missing', at) };
+    if (code === 'engine_unavailable' || code === 'internal' || code === 'timeout') {
+      return { result: contentResultOf('engine_unavailable', at) };
+    }
+    return { result: contentResultOf('host_rejected', at) };
+  }
+
+  /**
+   * 拉取面板订阅内容并做完整成功响应 + 形态/上限校验（安全红线 R-03/R-04）。
+   * 返回 { ok:true, content, bytes } 或 { ok:false, result }；不落盘、不入日志。
+   */
+  async function fetchPanelSubscriptionContent(xuiClient, subId) {
+    const at = toIso(now());
+    if (!SUB_ID_PATTERN.test(String(subId || ''))) {
+      return { ok: false, result: contentResultOf('sub_id_invalid', at) };
+    }
+    let response;
+    try {
+      response = await xuiClient.fetchSubscriptionContent(subId, {
+        timeoutMs: Math.min(config.defaultTimeoutMs, CONTENT_FETCH_TIMEOUT_MS),
+      });
+    } catch (error) {
+      const apiErr = error instanceof ApiError ? error : normalizeError(error);
+      if (String(apiErr.code || '') === 'sub_id_invalid') {
+        return { ok: false, result: contentResultOf('sub_id_invalid', at) };
+      }
+      if (String(apiErr.code || '') === 'network_denied') {
+        return { ok: false, result: contentResultOf('network_denied', at) };
+      }
+      if (String(apiErr.code || '') === 'response_too_large') {
+        return { ok: false, result: contentResultOf('too_large', at) };
+      }
+      if (String(apiErr.code || '') === 'timeout') {
+        return { ok: false, result: contentResultOf('fetch_timeout', at) };
+      }
+      return { ok: false, result: contentResultOf('fetch_failed', at) };
+    }
+    if (Number(response.status) !== 200) {
+      return { ok: false, result: contentResultOf('fetch_status', at) };
+    }
+    const text = typeof response.text === 'string' ? response.text : '';
+    const bytes = Buffer.byteLength(text, 'utf8');
+    if (!text.trim()) return { ok: false, result: contentResultOf('empty_content', at) };
+    // A-2：达到或超过插件侧 1 MiB 上限即不写入。
+    if (bytes >= MAX_CONTENT_BYTES) {
+      return { ok: false, result: contentResultOf('too_large', at) };
+    }
+    if (!isPlausibleSubscriptionContent(text)) {
+      return { ok: false, result: contentResultOf('invalid_content', at) };
+    }
+    return { ok: true, content: text, bytes };
+  }
+
+  /**
+   * 把已校验内容写入既有 Subdeck 订阅（安全红线 R-14/R-15/R-17）：
+   * update 键 = {content}；写前校验投影 source === 'local'；CAS 失败重读重试一次；
+   * not_found 标注「订阅已不存在」，不自动重建。
+   */
+  async function writeContentToSubscription(subscriptionId, content) {
+    const at = toIso(now());
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      let current;
+      try {
+        current = await fetchSubscription(subscriptionId);
+      } catch (error) {
+        return hostContentErrorOf(normalizeError(error), at);
+      }
+      if (!current) return { result: contentResultOf('sub_missing', at) };
+      if (current.source !== 'local') return { result: contentResultOf('sub_modified', at) };
+      try {
+        const updated = await host.subscriptions.update(subscriptionId, { content }, current.revision);
+        return { ok: true, subscription: updated };
+      } catch (error) {
+        const mapped = mapHostError(error);
+        if (mapped.code === 'revision_conflict' && attempt === 0) continue;
+        return hostContentErrorOf(mapped, at);
+      }
+    }
+    return { result: contentResultOf('revision_conflict', at) };
+  }
+
+  /**
+   * 刷新单条映射的订阅内容：拉取 → 形态/上限 → SHA-256 比对（未变化不写宿主）→ 写入。
+   * 返回 { ok, unchanged?, bytes?, hash?, result?, rateLimited? }；调用方负责把结果落到映射记录。
+   */
+  async function refreshMappingContent(xuiClient, mapping, subId) {
+    const fetched = await fetchPanelSubscriptionContent(xuiClient, subId);
+    if (!fetched.ok) return { result: fetched.result };
+    const hash = sha256Hex(fetched.content);
+    if (mapping.contentHash === hash) {
+      return { ok: true, unchanged: true, bytes: fetched.bytes, hash };
+    }
+    const written = await writeContentToSubscription(mapping.subscriptionId, fetched.content);
+    if (!written.ok) return { ...written };
+    return {
+      ok: true,
+      unchanged: false,
+      bytes: fetched.bytes,
+      hash,
+      subscription: written.subscription,
+    };
+  }
+
+  /** 把内容结果落到映射记录（安全红线 R-07 字段白名单），返回是否有字段变化。 */
+  function applyContentOutcome(mapping, outcome, timestamp) {
+    let changed = false;
+    const synced = !outcome.result;
+    if (mapping.contentSynced !== synced) {
+      mapping.contentSynced = synced;
+      changed = true;
+    }
+    const nextError = outcome.result
+      ? { code: outcome.result.code, at: outcome.result.at }
+      : null;
+    const errorChanged = Boolean(mapping.contentError) !== Boolean(nextError)
+      || (nextError
+        && (mapping.contentError.code !== nextError.code || mapping.contentError.at !== nextError.at));
+    if (errorChanged) {
+      mapping.contentError = nextError;
+      changed = true;
+    }
+    if (synced && !outcome.unchanged) {
+      // 真实写入成功：刷新最近同步时间与内容指纹。
+      if (mapping.contentSyncedAt !== timestamp) {
+        mapping.contentSyncedAt = timestamp;
+        changed = true;
+      }
+      if (mapping.contentBytes !== outcome.bytes) {
+        mapping.contentBytes = outcome.bytes;
+        changed = true;
+      }
+      if (mapping.contentHash !== outcome.hash) {
+        mapping.contentHash = outcome.hash;
+        changed = true;
+      }
+    } else if (synced && outcome.unchanged && mapping.contentHash !== outcome.hash) {
+      // 内容未变化：补齐缺失的指纹（不更新最近同步时间）。
+      mapping.contentBytes = outcome.bytes;
+      mapping.contentHash = outcome.hash;
+      changed = true;
+    }
+    return changed;
+  }
+
+
+  async function deleteSubscriptionForMapping(mapping) {
+    const current = await fetchSubscription(mapping.subscriptionId);
+    if (!current) return { deleted: false, missing: true };
+    try {
+      await host.subscriptions.delete(mapping.subscriptionId, current.revision);
+      return { deleted: true, missing: false };
+    } catch (error) {
+      const mapped = mapHostError(error);
+      if (mapped.code === 'revision_conflict') {
+        const again = await fetchSubscription(mapping.subscriptionId);
+        if (!again) return { deleted: false, missing: true };
+        await host.subscriptions.delete(mapping.subscriptionId, again.revision).catch((err) => {
+          const m2 = mapHostError(err);
+          if (m2.code !== 'not_found') throw m2;
+        });
+        return { deleted: true, missing: false };
+      }
+      if (mapped.code === 'not_found') return { deleted: false, missing: true };
+      throw mapped;
+    }
+  }
+
+  async function reconcileMappings(panel, snapshot) {
+    const mappings = await store.listMappings(panel.id);
+    const clientByKey = new Map(snapshot.clients.map((client) => [client.emailKey, client]));
+    const warnings = [];
+    for (const mapping of mappings) {
+      const client = clientByKey.get(mapping.emailKey);
+      let changed = false;
+      const timestamp = toIso(now());
+      if (!client) {
+        if (mapping.status !== SYNC_STATUS.ORPHANED) {
+          mapping.status = SYNC_STATUS.ORPHANED;
+          mapping.updatedAt = timestamp;
+          mapping.lastError = {
+            code: 'client_missing',
+            message: '面板中已不存在该客户端',
+            at: timestamp,
+          };
+          changed = true;
+        }
+        if (
+          config.offlineClientPolicy === 'disable' &&
+          mapping.subscriptionId &&
+          mapping.subscriptionEnabled !== false
+        ) {
+          try {
+            const updated = await setSubscriptionEnabled(mapping.subscriptionId, false);
+            if (updated) {
+              mapping.subscriptionEnabled = updated.enabled;
+              mapping.subscriptionRevision = updated.revision;
+              mapping.autoDisabled = true;
+              mapping.updatedAt = timestamp;
+              changed = true;
+            }
+          } catch (error) {
+            const apiErr = normalizeError(error);
+            warnings.push({ subscriptionId: mapping.subscriptionId, code: apiErr.code });
+            mapping.lastError = { code: apiErr.code, message: apiErr.message, at: timestamp };
+            changed = true;
+          }
+        }
+      } else {
+        if (mapping.status === SYNC_STATUS.ORPHANED) {
+          mapping.status =
+            mapping.subIdHash === client.subIdHash ? SYNC_STATUS.SYNCED : SYNC_STATUS.PENDING;
+          mapping.lastError = null;
+          mapping.updatedAt = timestamp;
+          changed = true;
+        }
+        if (
+          config.offlineClientPolicy === 'disable' &&
+          mapping.subscriptionId
+        ) {
+          const desired = client.enable !== false;
+          if (
+            mapping.subscriptionEnabled !== desired &&
+            (mapping.autoDisabled || !desired)
+          ) {
+            try {
+              const updated = await setSubscriptionEnabled(mapping.subscriptionId, desired);
+              if (updated) {
+                mapping.subscriptionEnabled = updated.enabled;
+                mapping.subscriptionRevision = updated.revision;
+                mapping.autoDisabled = !desired;
+                mapping.updatedAt = timestamp;
+                changed = true;
+              }
+            } catch (error) {
+              const apiErr = normalizeError(error);
+              warnings.push({ subscriptionId: mapping.subscriptionId, code: apiErr.code });
+            }
+          }
+        }
+      }
+      if (changed) await store.saveMapping(mapping);
+    }
+    return warnings;
+  }
+
+  /**
+   * 同步周期内的订阅内容刷新（假设 A-3 范围）：只刷新「映射已同步 + 客户端启用 + 订阅启用」
+   * 的映射；孤立、待同步（sub_id 变化）、停用的映射不自动刷新。
+   * 单条失败只影响该条；遇宿主写限流即停止本轮余下刷新。
+   */
+  async function refreshContentsForPanel(panel, snapshot, subIdIndex, xuiClient) {
+    const mappings = await store.listMappings(panel.id);
+    const clientByKey = new Map(snapshot.clients.map((client) => [client.emailKey, client]));
+    let refreshed = 0;
+    let failed = 0;
+    let rateLimited = false;
+    for (const mapping of mappings) {
+      if (rateLimited) break;
+      const client = clientByKey.get(mapping.emailKey);
+      if (!client) continue;
+      if (computeSyncStatus(client, mapping) !== SYNC_STATUS.SYNCED) continue;
+      if (client.enable === false) continue;
+      if (mapping.subscriptionEnabled === false) continue;
+      if (!mapping.subscriptionId) continue;
+      const outcome = await refreshMappingContent(
+        xuiClient,
+        mapping,
+        subIdIndex.get(mapping.emailKey) || '',
+      );
+      const timestamp = toIso(now());
+      const changed = applyContentOutcome(mapping, outcome, timestamp);
+      if (outcome.ok && !outcome.unchanged) refreshed += 1;
+      if (outcome.result) failed += 1;
+      if (outcome.rateLimited) rateLimited = true;
+      if (changed) await store.saveMapping(mapping);
+      if (outcome.result) {
+        log('warn', 'subscription content refresh failed', {
+          panelId: panel.id,
+          subscriptionId: mapping.subscriptionId,
+          category: outcome.result.code,
+        });
+      } else if (!outcome.unchanged) {
+        log('info', 'subscription content refreshed', {
+          panelId: panel.id,
+          subscriptionId: mapping.subscriptionId,
+          bytes: outcome.bytes,
+        });
+      }
+    }
+    return { refreshed, failed, rateLimited };
+  }
+
+
+  async function doSyncPanel(panelId, { reason = 'manual' } = {}) {
+    const panel = await requirePanel(panelId);
+    try {
+      const creds = await credentialsFor(panel);
+      const client = clientFor(panel, creds);
+      const inbounds = await client.listInbounds();
+      // 完整 sub_id 仅存在于本轮同步内存中（R-06），不进入缓存/映射等落盘结构。
+      const subIdIndex = subIdIndexFromInbounds(inbounds);
+      const snapshot = deriveSnapshot(inbounds);
+      const fetchedAt = toIso(now());
+      const info = client.getSessionInfo();
+      store.writeCache(panelId, {
+        v: 1,
+        panelId,
+        fetchedAt,
+        version: panel.version || info.version || null,
+        flavor: info.flavor || panel.flavor || null,
+        snapshot,
+      });
+      panel.lastSyncAt = fetchedAt;
+      panel.lastStatus = PANEL_STATUS.ONLINE;
+      panel.lastError = null;
+      if (!panel.flavor && info.flavor) panel.flavor = info.flavor;
+      if (!panel.version && info.version) panel.version = info.version;
+      await store.savePanel(panel);
+      const warnings = await reconcileMappings(panel, snapshot);
+      let content = { refreshed: 0, failed: 0 };
+      try {
+        content = await refreshContentsForPanel(panel, snapshot, subIdIndex, client);
+      } catch (error) {
+        log('warn', 'subscription content refresh aborted', {
+          panelId,
+          category: normalizeError(error).code,
+        });
+      }
+      log('info', 'panel synced', {
+        panelId,
+        nodes: snapshot.stats.nodeCount,
+        clients: snapshot.stats.clientCount,
+        reason,
+        contentRefreshed: content.refreshed,
+        contentFailed: content.failed,
+      });
+      return {
+        panelId,
+        name: panel.name,
+        ok: true,
+        fetchedAt,
+        stats: snapshot.stats,
+        warnings,
+        contentRefreshed: content.refreshed,
+        contentNotSynced: content.failed,
+      };
+    } catch (error) {
+      const apiErr = normalizeError(error);
+      const at = toIso(now());
+      panel.lastStatus = PANEL_STATUS.OFFLINE;
+      panel.lastError = { category: apiErr.code, message: apiErr.message, at };
+      await store.savePanel(panel).catch(() => {});
+      log('warn', 'panel sync failed', { panelId, category: apiErr.code, reason });
+      throw apiErr;
+    }
+  }
+
+  function syncPanel(panelId, options = {}) {
+    const existing = inFlightSync.get(panelId);
+    if (existing) return existing;
+    const promise = doSyncPanel(panelId, options).finally(() => {
+      if (inFlightSync.get(panelId) === promise) inFlightSync.delete(panelId);
+    });
+    inFlightSync.set(panelId, promise);
+    return promise;
+  }
+
+  async function syncAll({ reason = 'manual' } = {}) {
+    const panels = (await store.listPanels()).filter((panel) => panel.enabled !== false);
+    const results = [];
+    let cursor = 0;
+    const workerCount = Math.min(Math.max(1, syncConcurrency), Math.max(1, panels.length));
+    async function worker() {
+      for (;;) {
+        const index = cursor;
+        cursor += 1;
+        if (index >= panels.length) return;
+        const panel = panels[index];
+        try {
+          const result = await syncPanel(panel.id, { reason });
+          results.push({
+            panelId: panel.id,
+            name: panel.name,
+            ok: true,
+            fetchedAt: result.fetchedAt,
+            stats: result.stats,
+            warnings: result.warnings,
+            contentRefreshed: result.contentRefreshed,
+            contentNotSynced: result.contentNotSynced,
+          });
+        } catch (error) {
+          const apiErr = normalizeError(error);
+          results.push({
+            panelId: panel.id,
+            name: panel.name,
+            ok: false,
+            error: { code: apiErr.code, message: apiErr.message },
+          });
+        }
+      }
+    }
+    await Promise.all(Array.from({ length: workerCount }, () => worker()));
+    results.sort((a, b) => a.panelId.localeCompare(b.panelId));
+    return {
+      results,
+      synced: results.filter((item) => item.ok).length,
+      failed: results.filter((item) => !item.ok).length,
+    };
+  }
+
+  async function uniqueSubscriptionName(panel, client) {
+    const base = `${panel.name}-${client.email}`.replace(/\s+/g, ' ').trim().slice(0, 100);
+    const list = await host.subscriptions.list();
+    const names = new Set((list?.items || []).map((item) => item.name));
+    if (!names.has(base)) return base;
+    const suffix = `-${panel.id.slice(-4)}`;
+    let candidate = `${base.slice(0, 100 - suffix.length)}${suffix}`;
+    let n = 2;
+    while (names.has(candidate)) {
+      const extra = `-${n}`;
+      candidate = `${base.slice(0, 100 - extra.length)}${extra}`;
+      n += 1;
+    }
+    return candidate;
+  }
+
+  /**
+   * 建立/刷新「面板客户端 ↔ Subdeck 订阅」映射并同步订阅内容（AC-01/AC-02 主路径）：
+   * - 订阅名创建后不可变（宿主 update 拒绝 name）：已有订阅只同步启停，传入新名称不报错也不改名；
+   * - 内容拉取失败不阻塞映射：订阅以 source:'local'（必要时无 content）建立，contentSynced=false 带原因；
+   * - 完整 sub_id 只在本调用内存周期内使用（R-06）；拉取请求不带面板凭据（R-02）。
+   */
+  async function subscribeClient(panelId, emailKey, body = {}) {
+    const panel = await requirePanel(panelId);
+    const cache = getPanelCache(panelId);
+    const cachedClient = cache?.snapshot?.clients?.find((item) => item.emailKey === emailKey) || null;
+
+    // 先从面板取新鲜数据（含完整 sub_id）；面板不可达时退回缓存继续建立映射。
+    let freshClient = null;
+    let subIdIndex = null;
+    let xuiClient = null;
+    try {
+      const creds = await credentialsFor(panel);
+      xuiClient = clientFor(panel, creds);
+      const inbounds = await xuiClient.listInbounds();
+      subIdIndex = subIdIndexFromInbounds(inbounds);
+      const snapshot = deriveSnapshot(inbounds);
+      freshClient = snapshot.clients.find((item) => item.emailKey === emailKey) || null;
+    } catch {
+      freshClient = null;
+      subIdIndex = null;
+    }
+    const client = freshClient || cachedClient;
+    if (!client) throw notFound('客户端不存在或尚无同步缓存，请先同步面板');
+
+    let mapping = await store.getMapping(panelId, emailKey);
+    const existingSub = mapping?.subscriptionId ? await fetchSubscription(mapping.subscriptionId) : null;
+    const isCreate = !existingSub;
+
+    // 订阅名：仅创建时生效；对已有映射传入新名称不报错也不改名（宿主订阅名不可变）。
+    let subName = mapping?.subscriptionName || (await uniqueSubscriptionName(panel, client));
+    if (isCreate && body.subscriptionName !== undefined) {
+      subName = validateSubscriptionName(body.subscriptionName);
+    }
+
+    // 拉取面板订阅内容（失败不阻塞映射）。
+    let contentOutcome;
+    if (subIdIndex) {
+      const subId = subIdIndex.get(emailKey) || '';
+      contentOutcome = xuiClient
+        ? await fetchPanelSubscriptionContent(xuiClient, subId)
+        : { ok: false, result: contentResultOf('fetch_failed', toIso(now())) };
+    } else {
+      contentOutcome = { ok: false, result: contentResultOf('fetch_failed', toIso(now())) };
+    }
+
+    let subscription = null;
+    let writeOutcome = null;
+    if (!isCreate) {
+      subscription = await setSubscriptionEnabled(existingSub.id, Boolean(client.enable));
+      if (!subscription) {
+        // 订阅已消失：用户显式刷新映射时允许重建（R-17），重建不带旧内容状态。
+        subscription = null;
+      } else if (contentOutcome.ok) {
+        writeOutcome = await writeContentToSubscription(existingSub.id, contentOutcome.content);
+      }
+    }
+    if (!subscription) {
+      const createInput = {
+        name: subName,
+        enabled: Boolean(client.enable),
+        source: 'local',
+      };
+      if (contentOutcome.ok) createInput.content = contentOutcome.content;
+      subscription = await host.subscriptions.create(createInput);
+      if (contentOutcome.ok) {
+        writeOutcome = { ok: true, subscription };
+      }
+    }
+
+    const timestamp = toIso(now());
+    let contentState;
+    if (writeOutcome && writeOutcome.ok) {
+      contentState = {
+        contentSynced: true,
+        contentError: null,
+        contentSyncedAt: timestamp,
+        contentBytes: contentOutcome.bytes,
+        contentHash: sha256Hex(contentOutcome.content),
+      };
+    } else if (writeOutcome && writeOutcome.result) {
+      contentState = {
+        contentSynced: false,
+        contentError: { code: writeOutcome.result.code, at: writeOutcome.result.at },
+      };
+    } else {
+      contentState = {
+        contentSynced: false,
+        contentError: { code: contentOutcome.result.code, at: contentOutcome.result.at },
+      };
+    }
+
+    mapping = {
+      v: 1,
+      panelId,
+      panelName: panel.name,
+      email: client.email,
+      emailKey,
+      subscriptionId: subscription.id,
+      subscriptionName: subscription.name,
+      subscriptionRevision: subscription.revision,
+      subscriptionEnabled: subscription.enabled !== false,
+      subIdHash: client.subIdHash || '',
+      subIdMasked: client.subIdMasked || '',
+      status: SYNC_STATUS.SYNCED,
+      autoDisabled: subscription.enabled === false && client.enable !== false,
+      createdAt: mapping?.createdAt || timestamp,
+      updatedAt: timestamp,
+      syncedAt: timestamp,
+      lastError: null,
+      ...contentState,
+    };
+    await store.saveMapping(mapping);
+    log('info', 'client subscription mapped', {
+      panelId,
+      subscriptionId: subscription.id,
+      contentSynced: mapping.contentSynced,
+      ...(mapping.contentSynced ? {} : { contentCategory: mapping.contentError.code }),
+    });
+    const contentFields = publicContentOf(mapping);
+    return {
+      client: publicClient(panel, client, mapping),
+      mapping: publicMapping(mapping, client),
+      ...contentFields,
+      note: contentNoteOf(mapping.contentSynced, contentFields.contentError),
+    };
+  }
+
+  // ---------- 客户端操作 ----------
+
+  async function createClient(body) {
+    if (!isPlainObject(body)) throw badRequest('请求体必须是对象');
+    const panelId = typeof body.panelId === 'string' ? body.panelId : '';
+    if (!panelId) throw validationError('缺少面板', [{ field: 'panelId', message: '请选择面板' }]);
+    const panel = await requirePanel(panelId);
+    const createBody = buildClientCreateBodyV3(body);
+    const email = createBody.email;
+    const inboundIds = parseInboundIds(body.inboundIds);
+    const creds = await credentialsFor(panel);
+    const client = clientFor(panel, creds);
+    const inbounds = await client.listInbounds();
+    const snapshot = deriveSnapshot(inbounds);
+    if (snapshot.clients.some((item) => item.email === email)) {
+      throw conflict('client_exists', `客户端 ${email} 已存在`);
+    }
+    for (const id of inboundIds) {
+      if (!inbounds.some((inbound) => inbound.id === id)) {
+        throw validationError('绑定节点不存在', [{ field: 'inboundIds', message: `节点 ${id} 不存在` }]);
+      }
+    }
+    const flavor = await client.getFlavor();
+    if (flavor === 'v3') {
+      await client.addClientV3(createBody, inboundIds);
+    } else {
+      const updated = [];
+      try {
+        const firstInbound = inbounds.find((inbound) => inbound.id === inboundIds[0]);
+        const seed = buildLegacyClientConfig(firstInbound.protocol, body);
+        const shared = {
+          id: seed.id,
+          password: seed.password,
+          auth: seed.auth,
+          subId: seed.subId,
+          flow: seed.flow,
+        };
+        for (const id of inboundIds) {
+          const target = inbounds.find((inbound) => inbound.id === id);
+          const cfg = buildLegacyClientConfig(target.protocol, body, shared);
+          const originalPayload = buildInboundPayload(target);
+          const payload = addLegacyClientToInbound(target, cfg);
+          await client.updateInbound(id, payload);
+          updated.push({ id, originalPayload });
+        }
+      } catch (error) {
+        for (const item of updated.reverse()) {
+          await client.updateInbound(item.id, item.originalPayload).catch(() => {});
+        }
+        throw normalizeError(error);
+      }
+    }
+    let syncWarning = null;
+    try {
+      await syncPanel(panelId, { reason: 'client-create' });
+    } catch (error) {
+      syncWarning = normalizeError(error).message;
+    }
+    const freshCache = getPanelCache(panelId);
+    const created = freshCache?.snapshot?.clients?.find((item) => item.email === email) || null;
+    let mapping = null;
+    let mappingError = null;
+    if (config.autoCreateSubscription && body.createSubscription !== false && created) {
+      try {
+        const subscribeBody =
+          typeof body.subscriptionName === 'string' && body.subscriptionName.trim()
+            ? { subscriptionName: body.subscriptionName.trim() }
+            : {};
+        const result = await subscribeClient(panelId, created.emailKey, subscribeBody);
+        mapping = result.mapping;
+      } catch (error) {
+        mappingError = normalizeError(error).message;
+      }
+    }
+    log('info', 'client created', { panelId, inboundCount: inboundIds.length });
+    let currentMapping = null;
+    if (created) {
+      currentMapping = await store.getMapping(panelId, created.emailKey);
+      if (mapping && currentMapping) mapping = publicMapping(currentMapping, created);
+    }
+    const hasMapping = Boolean(currentMapping);
+    const contentFields = publicContentOf(currentMapping || {});
+    return {
+      client: created ? publicClient(panel, created, currentMapping) : null,
+      mapping,
+      syncWarning,
+      mappingError,
+      ...contentFields,
+      note: contentNoteOf(contentFields.contentSynced, contentFields.contentError, hasMapping),
+    };
+  }
+
+  async function updateClient(panelId, emailKey, body) {
+    if (!isPlainObject(body)) throw badRequest('请求体必须是对象');
+    const panel = await requirePanel(panelId);
+    const cache = getPanelCache(panelId);
+    const existing = cache?.snapshot?.clients?.find((item) => item.emailKey === emailKey);
+    if (!existing) throw notFound('客户端不存在或尚无同步缓存，请先同步面板');
+    const { patch, legacy } = buildClientPatch(body);
+    let targetInboundIds = existing.inboundIds;
+    if (body.inboundIds !== undefined) {
+      targetInboundIds = parseInboundIds(body.inboundIds);
+    }
+    if (Object.keys(patch).length === 0 && body.inboundIds === undefined) {
+      throw validationError('没有可更新字段', [{ field: 'patch', message: '请至少修改一项内容' }]);
+    }
+    const creds = await credentialsFor(panel);
+    const client = clientFor(panel, creds);
+    const inbounds = await client.listInbounds();
+    for (const id of targetInboundIds) {
+      if (!inbounds.some((inbound) => inbound.id === id)) {
+        throw validationError('绑定节点不存在', [{ field: 'inboundIds', message: `节点 ${id} 不存在` }]);
+      }
+    }
+    const flavor = await client.getFlavor();
+    const attach = targetInboundIds.filter((id) => !existing.inboundIds.includes(id));
+    const detach = existing.inboundIds.filter((id) => !targetInboundIds.includes(id));
+
+    if (flavor === 'v3') {
+      if (Object.keys(patch).length > 0) {
+        await client.updateClientV3(existing.email, patch);
+      }
+      if (attach.length > 0) await client.attachClientV3(existing.email, attach);
+      if (detach.length > 0) await client.detachClientV3(existing.email, detach);
+    } else {
+      const affected = [...new Set([...existing.inboundIds, ...targetInboundIds])];
+      const inboundMap = new Map(inbounds.map((inbound) => [inbound.id, inbound]));
+      let sourceConfig = null;
+      for (const id of existing.inboundIds) {
+        const inbound = inboundMap.get(id);
+        const list = Array.isArray(inbound?.settings?.clients) ? inbound.settings.clients : [];
+        const found = list.find((item) => String(item.email) === existing.email);
+        if (found) {
+          sourceConfig = found;
+          break;
+        }
+      }
+      const backups = [];
+      try {
+        for (const id of affected) {
+          const inbound = inboundMap.get(id);
+          if (!inbound) continue;
+          const wasBound = existing.inboundIds.includes(id);
+          const willBound = targetInboundIds.includes(id);
+          if (wasBound && willBound) {
+            const payload = updateLegacyClientInInbound(inbound, existing.email, legacy);
+            backups.push({ id, originalPayload: buildInboundPayload(inbound) });
+            await client.updateInbound(id, payload);
+          } else if (wasBound && !willBound) {
+            const payload = updateLegacyClientInInbound(inbound, existing.email, {}, { remove: true });
+            if (payload) {
+              backups.push({ id, originalPayload: buildInboundPayload(inbound) });
+              await client.updateInbound(id, payload);
+            }
+          } else if (!wasBound && willBound) {
+            let cfg;
+            if (sourceConfig) {
+              cfg = { ...structuredClone(sourceConfig), ...legacy, email: existing.email };
+            } else {
+              cfg = buildLegacyClientConfig(inbound.protocol, {
+                email: existing.email,
+                enable: legacy.enable ?? existing.enable,
+                totalGb: legacy.totalGB !== undefined ? legacy.totalGB / GB_BYTES : existing.totalBytes / GB_BYTES,
+                expiryTime: legacy.expiryTime ?? existing.expiryTime,
+                limitIp: legacy.limitIp ?? existing.limitIp,
+                reset: legacy.reset ?? existing.reset,
+                resetDay: legacy.resetDay ?? existing.resetDay,
+                resetMax: legacy.resetMax ?? existing.resetMax,
+                resetWeekday: legacy.resetWeekday ?? existing.resetWeekday,
+              });
+            }
+            backups.push({ id, originalPayload: buildInboundPayload(inbound) });
+            await client.updateInbound(id, addLegacyClientToInbound(inbound, cfg));
+          }
+        }
+      } catch (error) {
+        for (const item of backups.reverse()) {
+          await client.updateInbound(item.id, item.originalPayload).catch(() => {});
+        }
+        throw normalizeError(error);
+      }
+    }
+
+    let syncWarning = null;
+    try {
+      await syncPanel(panelId, { reason: 'client-update' });
+    } catch (error) {
+      syncWarning = normalizeError(error).message;
+    }
+    const freshCache = getPanelCache(panelId);
+    const updated = freshCache?.snapshot?.clients?.find((item) => item.emailKey === emailKey) || null;
+    let mapping = await store.getMapping(panelId, emailKey);
+    let mappingError = null;
+    if (mapping && updated && config.autoCreateSubscription) {
+      try {
+        // 编辑客户端/节点绑定后返回前完成一次映射与内容刷新；失败不使操作整体失败。
+        await subscribeClient(panelId, emailKey, {
+          subscriptionName: mapping.subscriptionName || undefined,
+        });
+        mapping = await store.getMapping(panelId, emailKey);
+      } catch (error) {
+        mappingError = normalizeError(error).message;
+      }
+    }
+    log('info', 'client updated', { panelId, attach: attach.length, detach: detach.length });
+    const contentFields = publicContentOf(mapping || {});
+    return {
+      client: updated ? publicClient(panel, updated, mapping) : null,
+      syncWarning,
+      mappingError,
+      ...contentFields,
+      note: contentNoteOf(contentFields.contentSynced, contentFields.contentError, Boolean(mapping)),
+    };
+  }
+
+  async function deleteClient(panelId, emailKey, { deleteSubscription = false } = {}) {
+    const panel = await requirePanel(panelId);
+    const cache = getPanelCache(panelId);
+    const existing = cache?.snapshot?.clients?.find((item) => item.emailKey === emailKey);
+    if (!existing) throw notFound('客户端不存在或尚无同步缓存，请先同步面板');
+    const creds = await credentialsFor(panel);
+    const client = clientFor(panel, creds);
+    const flavor = await client.getFlavor();
+    if (flavor === 'v3') {
+      await client.deleteClientV3(existing.email);
+    } else {
+      const inbounds = await client.listInbounds();
+      const backups = [];
+      try {
+        for (const id of existing.inboundIds) {
+          const inbound = inbounds.find((item) => item.id === id);
+          if (!inbound) continue;
+          const payload = updateLegacyClientInInbound(inbound, existing.email, {}, { remove: true });
+          if (!payload) continue;
+          backups.push({ id, originalPayload: buildInboundPayload(inbound) });
+          await client.updateInbound(id, payload);
+        }
+      } catch (error) {
+        for (const item of backups.reverse()) {
+          await client.updateInbound(item.id, item.originalPayload).catch(() => {});
+        }
+        throw normalizeError(error);
+      }
+    }
+    const warnings = [];
+    let mapping = await store.getMapping(panelId, emailKey);
+    let subscriptionAction = 'none';
+    let mappingDeleted = false;
+    if (mapping) {
+      if (deleteSubscription && mapping.subscriptionId) {
+        try {
+          await deleteSubscriptionForMapping(mapping);
+          await store.deleteMapping(panelId, emailKey);
+          mapping = null;
+          mappingDeleted = true;
+          subscriptionAction = 'deleted';
+        } catch (error) {
+          warnings.push({ code: normalizeError(error).code, message: '删除 Subdeck 订阅失败' });
+          subscriptionAction = 'delete_failed';
+        }
+      }
+      if (mapping) {
+        if (!deleteSubscription && config.offlineClientPolicy === 'disable' && mapping.subscriptionId) {
+          try {
+            const updated = await setSubscriptionEnabled(mapping.subscriptionId, false);
+            if (updated) {
+              mapping.subscriptionEnabled = updated.enabled;
+              mapping.subscriptionRevision = updated.revision;
+              mapping.autoDisabled = true;
+              subscriptionAction = 'disabled';
+            }
+          } catch (error) {
+            warnings.push({ code: normalizeError(error).code, message: '停用 Subdeck 订阅失败' });
+            subscriptionAction = 'disable_failed';
+          }
+        }
+        const timestamp = toIso(now());
+        mapping.status = SYNC_STATUS.ORPHANED;
+        mapping.lastError = { code: 'client_deleted', message: '客户端已从面板删除', at: timestamp };
+        mapping.updatedAt = timestamp;
+        await store.saveMapping(mapping);
+      }
+    }
+    let syncWarning = null;
+    try {
+      await syncPanel(panelId, { reason: 'client-delete' });
+    } catch (error) {
+      syncWarning = normalizeError(error).message;
+    }
+    log('info', 'client deleted', { panelId, subscriptionAction });
+    return { deleted: true, subscriptionAction, mappingDeleted, syncWarning, warnings };
+  }
+
+  async function deleteClientMapping(panelId, emailKey, { deleteSubscription = false } = {}) {
+    const panel = await requirePanel(panelId);
+    const mapping = await store.getMapping(panelId, emailKey);
+    if (!mapping) throw notFound('订阅映射不存在');
+    let subscriptionAction = 'none';
+    const warnings = [];
+    if (deleteSubscription && mapping.subscriptionId) {
+      try {
+        await deleteSubscriptionForMapping(mapping);
+        subscriptionAction = 'deleted';
+      } catch (error) {
+        const apiErr = normalizeError(error);
+        warnings.push({ code: apiErr.code, message: '删除 Subdeck 订阅失败' });
+        throw apiErr;
+      }
+    }
+    await store.deleteMapping(panelId, emailKey);
+    log('info', 'client mapping deleted', { panelId, subscriptionAction });
+    return { deleted: true, panelId: panel.id, subscriptionAction, warnings };
+  }
+
+  async function resetClientTraffic(panelId, emailKey) {
+    const panel = await requirePanel(panelId);
+    const cache = getPanelCache(panelId);
+    const existing = cache?.snapshot?.clients?.find((item) => item.emailKey === emailKey);
+    if (!existing) throw notFound('客户端不存在或尚无同步缓存，请先同步面板');
+    const creds = await credentialsFor(panel);
+    const client = clientFor(panel, creds);
+    const flavor = await client.getFlavor();
+    if (flavor !== 'v3') {
+      throw new ApiError(422, 'unsupported', '旧版面板不支持单独重置客户端流量，请在 3x-ui 面板操作');
+    }
+    await client.resetClientTrafficV3(existing.email);
+    let syncWarning = null;
+    try {
+      await syncPanel(panelId, { reason: 'client-reset' });
+    } catch (error) {
+      syncWarning = normalizeError(error).message;
+    }
+    log('info', 'client traffic reset', { panelId });
+    return { reset: true, syncWarning };
+  }
+
+  // ---------- 节点（inbound）操作 ----------
+
+  async function createNode(body) {
+    if (!isPlainObject(body)) throw badRequest('请求体必须是对象');
+    const panelId = typeof body.panelId === 'string' ? body.panelId : '';
+    if (!panelId) throw validationError('缺少面板', [{ field: 'panelId', message: '请选择面板' }]);
+    const panel = await requirePanel(panelId);
+    const payload = buildNodePayload(body.type, body);
+    const creds = await credentialsFor(panel);
+    const client = clientFor(panel, creds);
+    const inbounds = await client.listInbounds();
+    const newPort = Number(payload.port);
+    const conflictNode = inbounds.find((inbound) => inbound.port === newPort);
+    if (conflictNode && body.force !== true) {
+      throw conflict('port_conflict', `端口 ${newPort} 已被节点「${conflictNode.remark || conflictNode.id}」占用`, {
+        port: newPort,
+        inboundId: conflictNode.id,
+        remark: conflictNode.remark,
+      });
+    }
+    await client.addInbound(payload);
+    let syncWarning = null;
+    let node = null;
+    try {
+      await syncPanel(panelId, { reason: 'node-create' });
+      const fresh = getPanelCache(panelId)?.snapshot?.nodes || [];
+      const created = fresh
+        .filter((item) => item.port === newPort && item.remark === payload.remark)
+        .sort((a, b) => b.inboundId - a.inboundId)[0];
+      if (created) node = publicNode(panel, created);
+    } catch (error) {
+      syncWarning = normalizeError(error).message;
+    }
+    log('info', 'node created', { panelId, type: body.type, port: newPort });
+    return { node, syncWarning };
+  }
+
+  async function updateNode(panelId, inboundId, body) {
+    if (!isPlainObject(body)) throw badRequest('请求体必须是对象');
+    const panel = await requirePanel(panelId);
+    const id = parseInboundId(inboundId);
+    const creds = await credentialsFor(panel);
+    const client = clientFor(panel, creds);
+    const inbound = await client.getInbound(id);
+    const payload = updateNodePayloadFromInput(inbound, body);
+    if (body.port !== undefined && Number(body.port) !== inbound.port) {
+      const inbounds = await client.listInbounds();
+      const conflictNode = inbounds.find(
+        (item) => item.id !== id && item.port === Number(body.port),
+      );
+      if (conflictNode && body.force !== true) {
+        throw conflict('port_conflict', `端口 ${body.port} 已被节点「${conflictNode.remark || conflictNode.id}」占用`, {
+          port: Number(body.port),
+          inboundId: conflictNode.id,
+          remark: conflictNode.remark,
+        });
+      }
+    }
+    await client.updateInbound(id, payload);
+    let syncWarning = null;
+    let node = null;
+    try {
+      await syncPanel(panelId, { reason: 'node-update' });
+      const fresh = getPanelCache(panelId)?.snapshot?.nodes || [];
+      const updated = fresh.find((item) => item.inboundId === id);
+      if (updated) node = publicNode(panel, updated);
+    } catch (error) {
+      syncWarning = normalizeError(error).message;
+    }
+    log('info', 'node updated', { panelId, inboundId: id });
+    return { node, syncWarning };
+  }
+
+  async function toggleNode(panelId, inboundId, body) {
+    if (!isPlainObject(body) || typeof body.enable !== 'boolean') {
+      throw validationError('启用状态无效', [{ field: 'enable', message: 'enable 必须是布尔值' }]);
+    }
+    const panel = await requirePanel(panelId);
+    const id = parseInboundId(inboundId);
+    const creds = await credentialsFor(panel);
+    const client = clientFor(panel, creds);
+    await client.setInboundEnable(id, body.enable);
+    let syncWarning = null;
+    let node = null;
+    try {
+      await syncPanel(panelId, { reason: 'node-toggle' });
+      const fresh = getPanelCache(panelId)?.snapshot?.nodes || [];
+      const updated = fresh.find((item) => item.inboundId === id);
+      if (updated) node = publicNode(panel, updated);
+    } catch (error) {
+      syncWarning = normalizeError(error).message;
+    }
+    log('info', 'node toggled', { panelId, inboundId: id, enable: body.enable });
+    return { node, syncWarning };
+  }
+
+  async function deleteNode(panelId, inboundId, { force = false } = {}) {
+    const panel = await requirePanel(panelId);
+    const id = parseInboundId(inboundId);
+    const creds = await credentialsFor(panel);
+    const client = clientFor(panel, creds);
+    const inbound = await client.getInbound(id);
+    const bound = new Set();
+    for (const item of Array.isArray(inbound.settings?.clients) ? inbound.settings.clients : []) {
+      if (item?.email) bound.add(String(item.email));
+    }
+    for (const stat of inbound.clientStats || []) {
+      if (stat?.email && stat.enable !== false) bound.add(String(stat.email));
+    }
+    const affectedClients = [...bound].sort();
+    if (affectedClients.length > 0 && !force) {
+      throw conflict('node_in_use', '节点仍绑定客户端，请先解绑或确认强制删除', {
+        affectedCount: affectedClients.length,
+        affectedClients: affectedClients.slice(0, 20),
+      });
+    }
+    await client.deleteInbound(id);
+    let syncWarning = null;
+    let warnings = [];
+    try {
+      const result = await syncPanel(panelId, { reason: 'node-delete' });
+      warnings = result.warnings || [];
+    } catch (error) {
+      syncWarning = normalizeError(error).message;
+    }
+    log('info', 'node deleted', { panelId, inboundId: id, forced: Boolean(force) });
+    return {
+      deleted: true,
+      forced: Boolean(force),
+      affectedClientsBefore: affectedClients.length,
+      syncWarning,
+      warnings,
+    };
+  }
+
+  // ---------- 查询 ----------
+
+  async function listPanels() {
+    const panels = await store.listPanels();
+    const views = [];
+    for (const panel of panels) {
+      views.push(await getPanelView(panel));
+    }
+    return { items: views };
+  }
+
+  async function listClients(query = {}) {
+    const panelFilter = typeof queryValue(query, 'panelId') === 'string' ? String(queryValue(query, 'panelId')) : '';
+    const statusFilter = String(queryValue(query, 'status') || 'all').toLowerCase();
+    const keyword = String(queryValue(query, 'q') || '').trim().toLowerCase();
+    const panels = panelFilter ? [await requirePanel(panelFilter)] : await store.listPanels();
+    const items = [];
+    for (const panel of panels) {
+      const cache = getPanelCache(panel.id);
+      const snapshot = cache?.snapshot || emptySnapshot();
+      const mappings = await store.listMappings(panel.id);
+      const mappingMap = new Map(mappings.map((item) => [item.emailKey, item]));
+      const seen = new Set();
+      for (const client of snapshot.clients) {
+        seen.add(client.emailKey);
+        items.push(publicClient(panel, client, mappingMap.get(client.emailKey)));
+      }
+      for (const mapping of mappings) {
+        if (seen.has(mapping.emailKey)) continue;
+        items.push(orphanClientFromMapping(panel, mapping));
+      }
+    }
+    const filtered = items.filter((item) => {
+      if (statusFilter !== 'all' && item.syncStatus !== statusFilter) return false;
+      if (!keyword) return true;
+      const haystack = [
+        item.email,
+        item.panelName,
+        item.mapping?.subscriptionName || '',
+        ...(item.nodes || []).map((node) => node.remark || ''),
+      ]
+        .join(' ')
+        .toLowerCase();
+      return haystack.includes(keyword);
+    });
+    filtered.sort(
+      (a, b) => a.panelName.localeCompare(b.panelName) || a.email.localeCompare(b.email),
+    );
+    return { items: filtered, total: filtered.length };
+  }
+
+  async function listNodes(query = {}) {
+    const panelFilter = typeof queryValue(query, 'panelId') === 'string' ? String(queryValue(query, 'panelId')) : '';
+    const keyword = String(queryValue(query, 'q') || '').trim().toLowerCase();
+    const panels = panelFilter ? [await requirePanel(panelFilter)] : await store.listPanels();
+    const items = [];
+    for (const panel of panels) {
+      const cache = getPanelCache(panel.id);
+      const snapshot = cache?.snapshot || emptySnapshot();
+      for (const node of snapshot.nodes) {
+        if (keyword) {
+          const haystack = [node.remark, node.tag, node.protocolLabel, String(node.port), panel.name]
+            .join(' ')
+            .toLowerCase();
+          if (!haystack.includes(keyword)) continue;
+        }
+        items.push(publicNode(panel, node));
+      }
+    }
+    items.sort(
+      (a, b) =>
+        a.panelName.localeCompare(b.panelName) || a.inboundId - b.inboundId,
+    );
+    return { items, total: items.length };
+  }
+
+  async function getMeta() {
+    const panels = await store.listPanels();
+    let online = 0;
+    let clientsTotal = 0;
+    let clientsEnabled = 0;
+    let synced = 0;
+    let pending = 0;
+    let orphaned = 0;
+    let nodesTotal = 0;
+    let vlessReality = 0;
+    let hysteria2 = 0;
+    let lastSyncAt = null;
+    for (const panel of panels) {
+      if (panel.lastStatus === PANEL_STATUS.ONLINE) online += 1;
+      const cache = getPanelCache(panel.id);
+      const snapshot = cache?.snapshot || emptySnapshot();
+      const mappings = await store.listMappings(panel.id);
+      const mappingMap = new Map(mappings.map((item) => [item.emailKey, item]));
+      const seen = new Set();
+      clientsTotal += snapshot.clients.length;
+      for (const client of snapshot.clients) {
+        seen.add(client.emailKey);
+        if (client.enable !== false) clientsEnabled += 1;
+        const status = computeSyncStatus(client, mappingMap.get(client.emailKey));
+        if (status === SYNC_STATUS.SYNCED) synced += 1;
+        else if (status === SYNC_STATUS.PENDING) pending += 1;
+      }
+      for (const mapping of mappings) {
+        if (!seen.has(mapping.emailKey) || mapping.status === SYNC_STATUS.ORPHANED) orphaned += 1;
+      }
+      nodesTotal += snapshot.stats.nodeCount || 0;
+      vlessReality += snapshot.stats.vlessReality || 0;
+      hysteria2 += snapshot.stats.hysteria2 || 0;
+      const panelSync = panel.lastSyncAt || cache?.fetchedAt || null;
+      if (panelSync && (!lastSyncAt || panelSync > lastSyncAt)) lastSyncAt = panelSync;
+    }
+    return {
+      plugin: { id: PLUGIN_ID, version: PLUGIN_VERSION },
+      config: {
+        credentialKeySet: Boolean(config.credentialKey),
+        syncInterval: config.syncInterval,
+        defaultTimeoutMs: config.defaultTimeoutMs,
+        offlineClientPolicy: config.offlineClientPolicy,
+        autoCreateSubscription: config.autoCreateSubscription,
+      },
+      panels: { total: panels.length, online },
+      clients: {
+        total: clientsTotal,
+        enabled: clientsEnabled,
+        synced,
+        pending,
+        orphaned,
+      },
+      nodes: {
+        total: nodesTotal,
+        vlessReality,
+        hysteria2,
+      },
+      lastSyncAt,
+      subscriptionContentWritable: SUBSCRIPTION_CONTENT_WRITABLE,
+      limitation: '',
+    };
+  }
+
+  // ---------- API 路由 ----------
+
+  async function route(method, parts, query, body) {
+    if (parts.length === 0) throw notFound('接口不存在');
+    if (parts[0] === 'meta' && parts.length === 1 && method === 'GET') {
+      return getMeta();
+    }
+    if (parts[0] === 'panels') {
+      if (parts.length === 1 && method === 'GET') return listPanels();
+      if (parts.length === 1 && method === 'POST') return createPanel(body);
+      if (parts.length === 2 && method === 'PUT') return updatePanel(parts[1], body);
+      if (parts.length === 2 && method === 'DELETE') return deletePanel(parts[1]);
+      if (parts.length === 3 && parts[2] === 'test' && method === 'POST') return testPanel(parts[1]);
+      if (parts.length === 3 && parts[2] === 'sync' && method === 'POST') {
+        return syncPanel(parts[1], { reason: 'manual' });
+      }
+    }
+    if (parts[0] === 'sync' && parts.length === 1 && method === 'POST') {
+      return syncAll({ reason: 'manual' });
+    }
+    if (parts[0] === 'clients') {
+      if (parts.length === 1 && method === 'GET') return listClients(query);
+      if (parts.length === 1 && method === 'POST') return createClient(body);
+      if (parts.length === 3 && method === 'PUT') {
+        return updateClient(parts[1], parts[2], body);
+      }
+      if (parts.length === 3 && method === 'DELETE') {
+        return deleteClient(parts[1], parts[2], {
+          deleteSubscription: queryBool(query, 'deleteSubscription') || body.deleteSubscription === true,
+        });
+      }
+      if (parts.length === 4 && parts[3] === 'subscribe' && method === 'POST') {
+        return subscribeClient(parts[1], parts[2], body);
+      }
+      if (parts.length === 4 && parts[3] === 'reset-traffic' && method === 'POST') {
+        return resetClientTraffic(parts[1], parts[2]);
+      }
+      if (parts.length === 4 && parts[3] === 'mapping' && method === 'DELETE') {
+        return deleteClientMapping(parts[1], parts[2], {
+          deleteSubscription: queryBool(query, 'deleteSubscription') || body.deleteSubscription === true,
+        });
+      }
+    }
+    if (parts[0] === 'nodes') {
+      if (parts.length === 1 && method === 'GET') return listNodes(query);
+      if (parts.length === 1 && method === 'POST') return createNode(body);
+      if (parts.length === 3 && method === 'PUT') return updateNode(parts[1], parts[2], body);
+      if (parts.length === 4 && parts[3] === 'toggle' && method === 'POST') {
+        return toggleNode(parts[1], parts[2], body);
+      }
+      if (parts.length === 3 && method === 'DELETE') {
+        return deleteNode(parts[1], parts[2], {
+          force: queryBool(query, 'force') || body.force === true,
+        });
+      }
+    }
+    throw notFound('接口不存在');
+  }
+
+  async function handleApi(request) {
+    try {
+      const method = String(request?.method || 'GET').toUpperCase();
+      const parts = parsePath(request?.path || '/');
+      const query = isPlainObject(request?.query) ? request.query : {};
+      const body =
+        method === 'GET' || method === 'HEAD' ? {} : parseRequestBody(request);
+      const data = await route(method, parts, query, body);
+      return { status: 200, contentType: 'application/json', body: JSON.stringify(data) };
+    } catch (error) {
+      const apiErr = normalizeError(error);
+      const payload = errorBody(apiErr);
+      return {
+        status: payload.status,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: payload.error }),
+      };
+    }
+  }
+
+  return {
+    activate,
+    deactivate,
+    configChanged,
+    handleApi,
+    // 供测试直接调用
+    _internals: { store, syncPanel, syncAll, createXuiClient },
+  };
+}

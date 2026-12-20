@@ -1,0 +1,29 @@
+{
+  "apiVersion": "host.v1",
+  "id": "<plugin-id>",
+  "name": "<插件名称>",
+  "version": "0.1.0",
+  "type": "utility",
+  "description": "<描述>",
+  "entry": "src/index.js",
+  "ui": { "entry": "ui/index.html" },
+  "menu": { "label": "<插件名称>", "icon": "puzzle", "path": "/plugins/<plugin-id>" },
+  "compatibility": { "subdeck": ">=4.24.0" },
+  "dataVersion": 1,
+  "configReload": "live",
+  "permissions": {
+    "network": [],
+    "allowPrivateNetwork": false,
+    "hostApi": ["config.read", "log.write"]
+  },
+  "configSchema": [
+    {
+      "key": "greeting",
+      "label": "问候语",
+      "type": "string",
+      "required": true,
+      "default": "hello",
+      "help": "示例配置项，可替换为插件自己的配置"
+    }
+  ]
+}

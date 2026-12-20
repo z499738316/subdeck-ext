@@ -1,0 +1,28 @@
+# <插件名称>（`<plugin-id>`）
+
+## 用途
+
+<描述>
+
+## 权限
+
+- `network`: 无
+- `allowPrivateNetwork`: 否
+- `hostApi`: `config.read`、`log.write`
+
+## 配置项
+
+| key | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `greeting` | string | 是 | 示例配置项 |
+
+## 开发与测试
+
+```bash
+npm test
+npm run validate   # 在仓库根目录执行
+```
+
+## 已知限制
+
+- 本插件为模板示例，请按实际功能补充。

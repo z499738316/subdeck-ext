@@ -1,0 +1,493 @@
+/* WorkBuddy 上游适配层：OAuth 登录、Token 刷新、模型列表与额度查询。
+ * 登录口径对齐 WorkBuddy 桌面端/产品接口（国内 www.workbuddy.cn / 国际 www.workbuddy.ai），
+ * 通过 host.http.request 发非流式请求。
+ */
+import { randomUUID } from 'node:crypto';
+import {
+  CLIENT_VERSIONS,
+  CLI_USER_AGENTS,
+  DAEMON_USER_AGENTS,
+  DEFAULT_DOMAIN,
+  DEPLOYMENT_TYPE,
+  DEVICE_OS_PLATFORM,
+  LOGIN_DEVICE_NAME,
+  LOGIN_PLATFORMS,
+  OAUTH_ERROR_LABELS,
+  OAUTH_PENDING_ACCOUNT_CODE,
+  OAUTH_PENDING_TOKEN_CODE,
+  PRODUCT_NAMES,
+  UPSTREAM,
+} from './constants.js';
+import { ApiError, conflict, upstreamError } from './errors.js';
+import { randomHex, sha256Hex } from './crypto.js';
+import { authExpiresAt, normalizeModels, sanitizeErrorMessage } from './accounts.js';
+
+function headerOf(headers, name) {
+  if (!headers || typeof headers !== 'object') return '';
+  const target = name.toLowerCase();
+  for (const [key, value] of Object.entries(headers)) {
+    if (String(key).toLowerCase() === target) {
+      return Array.isArray(value) ? value.join('\n') : String(value ?? '');
+    }
+  }
+  return '';
+}
+
+export function normalizeBackendUrl(value, fallback) {
+  const raw = String(value || fallback || '').trim();
+  let url;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw conflict('config_invalid', '上游地址格式无效');
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    throw conflict('config_invalid', '上游地址仅支持 http/https');
+  }
+  if (url.username || url.password || url.search || url.hash) {
+    throw conflict('config_invalid', '上游地址不能包含凭据、查询串或片段');
+  }
+  return `${url.protocol}//${url.host}${url.pathname.replace(/\/+$/, '')}`;
+}
+
+export function backendForRealm(realm, config) {
+  if (realm === 'global') return normalizeBackendUrl(config.globalBackend, 'https://www.workbuddy.ai');
+  return normalizeBackendUrl(config.cnBackend, 'https://www.workbuddy.cn');
+}
+
+function hostOf(backend) {
+  try {
+    return new URL(backend).host;
+  } catch {
+    return '';
+  }
+}
+
+const NO_IDENTITY_HEADERS = Object.freeze({
+  'x-no-user-id': 'true',
+  'x-no-enterprise-id': 'true',
+  'x-no-department-info': 'true',
+});
+
+// ---------- 登录链路 trace（对齐官方登录观测参数） ----------
+
+export function createLoginTrace() {
+  return {
+    sessionId: randomUUID(),
+    ownerId: randomUUID(),
+    spanId: randomHex(8),
+  };
+}
+
+function traceIdOf(trace) {
+  const id = String(trace?.sessionId || '').replace(/-/g, '').toLowerCase();
+  return /^[a-f0-9]{32}$/.test(id) ? id : sha256Hex(String(trace?.sessionId || '')) .slice(0, 32);
+}
+
+function childSpanOf(trace, kind) {
+  return sha256Hex(`${trace.sessionId}\u0000${kind}`).slice(0, 16);
+}
+
+function traceparentOf(trace, kind) {
+  return `00-${traceIdOf(trace)}-${childSpanOf(trace, kind)}-01`;
+}
+
+function traceRootHeaders(trace) {
+  const traceId = traceIdOf(trace);
+  const spanId = trace.spanId || randomHex(8);
+  return {
+    'x-trace-id': traceId,
+    b3: `${traceId}-${spanId}-1-`,
+    'x-b3-traceid': traceId,
+    'x-b3-spanid': spanId,
+    'x-b3-sampled': '1',
+  };
+}
+
+function loginDeviceId(trace) {
+  const seed = trace.ownerId || trace.sessionId;
+  const bytes = Buffer.from(sha256Hex(`login-device:${seed}`).slice(0, 32), 'hex');
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = bytes.toString('hex');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+export function decorateAuthUrl(raw, realm, trace) {
+  const version = CLIENT_VERSIONS[realm] || CLIENT_VERSIONS.cn;
+  let query = `version=${encodeURIComponent(version)}`;
+  if (realm !== 'global') {
+    query +=
+      `&traceparent=${encodeURIComponent(traceparentOf(trace, 'open_external_link'))}` +
+      `&loginSessionId=${encodeURIComponent(trace.sessionId)}` +
+      `&login_owner_id=${encodeURIComponent(trace.ownerId)}`;
+  }
+  const hashIndex = raw.indexOf('#');
+  const base = hashIndex >= 0 ? raw.slice(0, hashIndex) : raw;
+  const fragment = hashIndex >= 0 ? raw.slice(hashIndex) : '';
+  const separator = base.includes('?') ? '&' : '?';
+  return `${base}${separator}${query}${fragment}`;
+}
+
+function loginHeaders({ kind, realm, backend, trace, token = {}, cookie = '' }) {
+  const version = CLIENT_VERSIONS[realm] || CLIENT_VERSIONS.cn;
+  const headers = {
+    accept: 'application/json, text/plain, */*',
+    'x-requested-with': 'XMLHttpRequest',
+    'x-request-id': randomHex(16),
+    'x-product': DEPLOYMENT_TYPE,
+    'user-agent': DAEMON_USER_AGENTS[realm] || DAEMON_USER_AGENTS.cn,
+    'x-client-version': version,
+    'x-client-platform': DEVICE_OS_PLATFORM,
+    'x-client-product': PRODUCT_NAMES[realm] || PRODUCT_NAMES.cn,
+  };
+  if (cookie) headers.cookie = cookie;
+  const spanKind =
+    kind === 'state'
+      ? 'get_auth_state'
+      : kind === 'token'
+        ? 'get_auth_token'
+        : kind === 'accounts'
+          ? 'get_account_list'
+          : 'get_account';
+  if (!(kind === 'state' && realm === 'global')) {
+    Object.assign(headers, traceRootHeaders(trace));
+  }
+  headers.traceparent = traceparentOf(trace, spanKind);
+  const host = hostOf(backend);
+  if (kind === 'state') {
+    headers['content-type'] = 'application/json';
+    headers['x-domain'] = host;
+    headers['x-custom-channel-id'] = 'unknown';
+    if (realm !== 'global') {
+      const deviceId = loginDeviceId(trace);
+      headers['x-device-id'] = deviceId;
+      headers['x-channel-device-id'] = deviceId;
+      headers['x-device-name'] = encodeURIComponent(LOGIN_DEVICE_NAME);
+    }
+    headers['x-no-authorization'] = 'true';
+    Object.assign(headers, NO_IDENTITY_HEADERS);
+  } else if (kind === 'token') {
+    headers['x-no-authorization'] = 'true';
+    Object.assign(headers, NO_IDENTITY_HEADERS);
+  } else {
+    headers.authorization = `Bearer ${token.accessToken || ''}`;
+    headers['x-domain'] = token.domain || host;
+    if (realm === 'global') Object.assign(headers, NO_IDENTITY_HEADERS);
+  }
+  return headers;
+}
+
+function extractCookies(headers) {
+  const raw = headerOf(headers, 'set-cookie');
+  if (!raw) return '';
+  const pairs = [];
+  for (const line of raw.split('\n')) {
+    const first = line.split(';')[0].trim();
+    if (first.includes('=') && first.length <= 4096) pairs.push(first);
+  }
+  return pairs.join('; ');
+}
+
+async function sendJson(httpRequest, request) {
+  const response = await httpRequest(request);
+  const status = Number(response?.status) || 0;
+  const text = typeof response?.body === 'string' ? response.body : '';
+  let json = null;
+  let parseOk = false;
+  if (text) {
+    try {
+      json = JSON.parse(text);
+      parseOk = Boolean(json) && typeof json === 'object' && !Array.isArray(json);
+    } catch {
+      parseOk = false;
+    }
+  }
+  return { status, headers: response?.headers || {}, json, parseOk, text };
+}
+
+function envelopeCode(env) {
+  if (!env || typeof env !== 'object') return undefined;
+  if (Number.isInteger(env.code)) return env.code;
+  const response = env.response;
+  if (response && typeof response === 'object') {
+    const data = response.data;
+    if (data && typeof data === 'object' && Number.isInteger(data.code)) return data.code;
+    if (Number.isInteger(response.code)) return response.code;
+  }
+  return undefined;
+}
+
+function oauthErrorMessage(code, msg, fallback) {
+  const label = OAUTH_ERROR_LABELS[code];
+  const safeMsg = sanitizeErrorMessage(msg || '', 160);
+  if (label) return `${label}（业务码 ${code}${safeMsg ? `：${safeMsg}` : ''}）`;
+  if (safeMsg) return `${safeMsg}（业务码 ${code ?? '未知'}）`;
+  return fallback || `WorkBuddy 上游返回业务码 ${code ?? '未知'}`;
+}
+
+function throwForEnvelope(res, action, { allowPending = false } = {}) {
+  if (res.status >= 500) throw upstreamError('upstream_unavailable', 'WorkBuddy 上游服务暂时不可用');
+  const env = res.parseOk ? res.json : null;
+  const code = envelopeCode(env);
+  if (allowPending && code === OAUTH_PENDING_TOKEN_CODE) return { pending: true, env };
+  if (allowPending && code === OAUTH_PENDING_ACCOUNT_CODE) return { pendingAccount: true, env };
+  if (res.status === 401 || res.status === 403) {
+    if (code !== undefined && OAUTH_ERROR_LABELS[code]) {
+      throw upstreamError('upstream_rejected', oauthErrorMessage(code, env?.msg || env?.message, ''), {
+        upstreamCode: code,
+      });
+    }
+    throw new ApiError(401, 'auth_failed', `WorkBuddy 上游认证失败（${action}）`);
+  }
+  if (code !== undefined && code !== 0) {
+    throw upstreamError('upstream_rejected', oauthErrorMessage(code, env?.msg || env?.message, ''), {
+      upstreamCode: code,
+    });
+  }
+  if (!res.parseOk) throw upstreamError('invalid_response', 'WorkBuddy 上游返回了无法解析的响应');
+  return { pending: false, env };
+}
+
+export function createUpstream({ httpRequest, now = () => Date.now() }) {
+  if (typeof httpRequest !== 'function') throw new Error('httpRequest is required');
+
+  function timeoutMs(config) {
+    const value = Number(config?.defaultTimeoutMs);
+    return Number.isFinite(value) && value >= 1000 && value <= 30000 ? Math.trunc(value) : 15000;
+  }
+
+  function call(req, config) {
+    return sendJson(httpRequest, { ...req, timeoutMs: timeoutMs(config) });
+  }
+
+  return {
+    async startOAuth({ realm, config }) {
+      const safeRealm = realm === 'global' ? 'global' : 'cn';
+      const backend = backendForRealm(safeRealm, config);
+      const trace = createLoginTrace();
+      const platform = LOGIN_PLATFORMS[safeRealm];
+      const url = `${backend}${UPSTREAM.oauthStatePath}?platform=${encodeURIComponent(platform)}`;
+      const headers = loginHeaders({ kind: 'state', realm: safeRealm, backend, trace });
+      const res = await call({ url, method: 'POST', headers, body: '{}' }, config);
+      const { env } = throwForEnvelope(res, 'oauth state');
+      const data = env.data && typeof env.data === 'object' ? env.data : {};
+      const state = String(data.state || '').trim();
+      const rawAuthUrl = String(data.authUrl || '').trim();
+      if (!state || !rawAuthUrl) throw upstreamError('invalid_response', 'WorkBuddy 上游未返回 state/authUrl');
+      let parsedUrl;
+      try {
+        parsedUrl = new URL(rawAuthUrl);
+      } catch {
+        throw upstreamError('invalid_response', 'WorkBuddy 返回的授权链接无效');
+      }
+      if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') {
+        throw upstreamError('invalid_response', 'WorkBuddy 返回的授权链接协议无效');
+      }
+      return {
+        state,
+        authUrl: decorateAuthUrl(rawAuthUrl, safeRealm, trace),
+        cookie: extractCookies(res.headers),
+        backend,
+        realm: safeRealm,
+        trace,
+        createdAt: now(),
+      };
+    },
+
+    async pollOAuthToken(session, config) {
+      const trace = session.trace || createLoginTrace();
+      const url = `${session.backend}${UPSTREAM.oauthTokenPath}?state=${encodeURIComponent(session.state)}`;
+      const headers = loginHeaders({
+        kind: 'token',
+        realm: session.realm,
+        backend: session.backend,
+        trace,
+        cookie: session.cookie || '',
+      });
+      const res = await call({ url, method: 'GET', headers }, config);
+      const parsed = throwForEnvelope(res, 'oauth token', { allowPending: true });
+      if (parsed.pending) return null;
+      const env = parsed.env || {};
+      const data = env.data && typeof env.data === 'object' ? env.data : {};
+      if (typeof data.accessToken === 'string' && data.accessToken.trim()) return data;
+      throw upstreamError('invalid_response', 'WorkBuddy OAuth 未返回 accessToken');
+    },
+
+    async fetchOAuthAccount(session, token, config) {
+      const tokenData = typeof token === 'string' ? { accessToken: token, domain: '' } : token || {};
+      const trace = session.trace || createLoginTrace();
+      const global = session.realm === 'global';
+      const path = global
+        ? `${UPSTREAM.oauthAccountPath}?state=${encodeURIComponent(session.state)}`
+        : '/v2/plugin/account';
+      const url = `${session.backend}${path}`;
+      const headers = loginHeaders({
+        kind: 'account',
+        realm: session.realm,
+        backend: session.backend,
+        trace,
+        token: tokenData,
+        cookie: session.cookie || '',
+      });
+      const res = await call({ url, method: 'GET', headers }, config);
+      const parsed = throwForEnvelope(res, 'oauth account', { allowPending: true });
+      if (parsed.pendingAccount) return { pending: true, account: null };
+      const env = parsed.env || {};
+      const account = env.data && typeof env.data === 'object' ? env.data : {};
+      if (global) {
+        // 官方登录后顺带取一次账号列表快照，失败不影响登录
+        try {
+          const snapshotHeaders = loginHeaders({
+            kind: 'accounts',
+            realm: session.realm,
+            backend: session.backend,
+            trace,
+            token: tokenData,
+            cookie: session.cookie || '',
+          });
+          await call(
+            {
+              url: `${session.backend}/v2/plugin/accounts`,
+              method: 'GET',
+              headers: snapshotHeaders,
+            },
+            config,
+          );
+        } catch {
+          /* 快照失败不阻断登录 */
+        }
+      }
+      return { pending: false, account };
+    },
+
+    async refreshAuth({ account, auth, config }) {
+      const backend = account.backend || backendForRealm(account.realm, config);
+      const refreshToken = typeof auth?.refreshToken === 'string' ? auth.refreshToken : '';
+      if (!refreshToken) throw new ApiError(401, 'auth_failed', '账号缺少 refreshToken，需要重新授权');
+      const trace = createLoginTrace();
+      const headers = {
+        ...buildUpstreamHeaders(account, auth, config, now(), { mode: 'daemon' }),
+        ...traceRootHeaders(trace),
+        'x-refresh-token': refreshToken,
+        'x-auth-refresh-source': 'plugin',
+      };
+      const res = await call(
+        { url: `${backend}${UPSTREAM.refreshPath}`, method: 'POST', headers, body: '{}' },
+        config,
+      );
+      if (res.status === 401 || res.status === 403) {
+        throw new ApiError(401, 'auth_failed', 'WorkBuddy 登录态刷新失败，需要重新授权');
+      }
+      if (res.status >= 500) throw upstreamError('upstream_unavailable', 'WorkBuddy 上游服务暂时不可用');
+      if (!res.parseOk) throw upstreamError('invalid_response', 'WorkBuddy 上游返回了无法解析的响应');
+      const code = envelopeCode(res.json);
+      if (code !== undefined && code !== 0) {
+        throw new ApiError(401, 'auth_failed', 'WorkBuddy 登录态刷新失败，需要重新授权');
+      }
+      const env = res.json && typeof res.json === 'object' ? res.json : {};
+      const data = env.data && typeof env.data === 'object' ? env.data : null;
+      if (!data) throw upstreamError('invalid_response', 'WorkBuddy Token 刷新响应缺少 data');
+      const nowMs = now();
+      const newAuth = { ...auth, ...data };
+      newAuth.refreshToken = newAuth.refreshToken || refreshToken;
+      newAuth.domain = newAuth.domain || auth.domain || '';
+      newAuth.lastRefreshTime = nowMs;
+      const expiresIn = Number(newAuth.expiresIn);
+      if (Number.isFinite(expiresIn) && expiresIn > 0) {
+        newAuth.expiresAt = nowMs + expiresIn * 1000;
+      }
+      const refreshExpiresIn = Number(newAuth.refreshExpiresIn);
+      if (Number.isFinite(refreshExpiresIn) && refreshExpiresIn > 0) {
+        newAuth.refreshExpiresAt = nowMs + refreshExpiresIn * 1000;
+      }
+      return newAuth;
+    },
+
+    async fetchModels({ account, auth, config }) {
+      const backend = account.backend || backendForRealm(account.realm, config);
+      const enterpriseKey = account.accountType === 'personal' ? 'personal' : account.enterpriseId || 'personal';
+      const url = `${backend}${UPSTREAM.modelsPath(enterpriseKey)}`;
+      const res = await call(
+        {
+          url,
+          method: 'GET',
+          headers: buildUpstreamHeaders(account, auth, config, now(), { mode: 'cli' }),
+        },
+        config,
+      );
+      const { env } = throwForEnvelope(res, 'models');
+      const payload = env.data && typeof env.data === 'object' ? env.data : {};
+      const models = [];
+      if (Array.isArray(payload.models)) {
+        models.push(...payload.models);
+      } else if (Array.isArray(payload.agents)) {
+        for (const agent of payload.agents) {
+          if (!agent || typeof agent !== 'object' || !Array.isArray(agent.models)) continue;
+          for (const item of agent.models) {
+            if (typeof item === 'string' && item) models.push({ id: item });
+            else if (item && typeof item === 'object' && item.id) models.push(item);
+          }
+        }
+      }
+      return normalizeModels(models);
+    },
+
+    async fetchBalance({ account, auth, config }) {
+      const backend = account.backend || backendForRealm(account.realm, config);
+      const url = `${backend}${UPSTREAM.balancePath}`;
+      const headers = {
+        ...buildUpstreamHeaders(account, auth, config, now(), { mode: 'daemon' }),
+        'accept-language': account.realm === 'global' ? 'en' : 'zh',
+      };
+      const res = await call({ url, method: 'POST', headers, body: '{}' }, config);
+      const { env } = throwForEnvelope(res, 'balance');
+      const accounts = env?.data?.Response?.Data?.Accounts;
+      if (!Array.isArray(accounts)) return { total: null, remain: null, known: false };
+      let total = 0;
+      let remain = 0;
+      let seen = false;
+      for (const item of accounts) {
+        if (!item || typeof item !== 'object') continue;
+        if (item.CapacityUnit && item.CapacityUnit !== 'credits') continue;
+        seen = true;
+        total += Number(item.CapacitySize) || 0;
+        remain += Number(item.CycleCapacityRemain) || 0;
+      }
+      return seen ? { total, remain, known: true } : { total: null, remain: null, known: false };
+    },
+  };
+}
+
+/** 构造上游请求头（对齐官方桌面端/CLI 身份画像；不含 X-Machine-ID/X-Session-ID）。 */
+export function buildUpstreamHeaders(account, auth, config, nowMs = Date.now(), options = {}) {
+  const realm = account.realm === 'global' ? 'global' : 'cn';
+  const mode = options.mode === 'cli' ? 'cli' : 'daemon';
+  const version = CLIENT_VERSIONS[realm];
+  const headers = {
+    'content-type': 'application/json',
+    accept: 'application/json',
+    authorization: `Bearer ${auth?.accessToken || ''}`,
+    'x-requested-with': 'XMLHttpRequest',
+    'x-request-id': randomHex(16),
+    'x-product': DEPLOYMENT_TYPE,
+    'user-agent': (mode === 'cli' ? CLI_USER_AGENTS : DAEMON_USER_AGENTS)[realm],
+    'x-client-version': version,
+    'x-client-platform': DEVICE_OS_PLATFORM,
+    'x-client-product': PRODUCT_NAMES[realm],
+    'x-domain': String(auth?.domain || DEFAULT_DOMAIN[realm]),
+  };
+  if (account.uid) headers['x-user-id'] = String(account.uid);
+  if (account.enterpriseId) {
+    headers['x-enterprise-id'] = String(account.enterpriseId);
+    headers['x-tenant-id'] = String(account.enterpriseId);
+  }
+  if (account.departmentFullName) headers['x-department-info'] = String(account.departmentFullName);
+  return headers;
+}
+
+export function shouldRefreshAuth(auth, nowMs = Date.now(), skewMs = 60_000) {
+  const expiresAt = authExpiresAt(auth);
+  if (!expiresAt) return false;
+  return nowMs >= expiresAt - skewMs;
+}

@@ -1,0 +1,11 @@
+{
+  "name": "subdeck-plugin-workbuddy-adapter",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Subdeck WorkBuddy 适配器插件（host.v1 预研/半成品）",
+  "engines": { "node": ">=26" },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  }
+}

@@ -1,0 +1,94 @@
+{
+  "apiVersion": "host.v1",
+  "id": "workbuddy-adapter",
+  "name": "WorkBuddy 适配器",
+  "version": "0.1.0",
+  "type": "ai-adapter",
+  "description": "WorkBuddy 账号池与 OpenAI 兼容网关（对外入口/流式能力待宿主平台接入）",
+  "entry": "src/index.js",
+  "ui": { "entry": "ui/index.html" },
+  "menu": { "label": "WorkBuddy 适配器", "icon": "cloud", "path": "/plugins/workbuddy-adapter" },
+  "compatibility": { "subdeck": ">=4.24.0" },
+  "dataVersion": 1,
+  "configReload": "live",
+  "permissions": {
+    "network": [
+      "copilot.tencent.com",
+      "*.codebuddy.cn",
+      "*.workbuddy.cn",
+      "*.workbuddy.ai",
+      "*.codebuddy.ai"
+    ],
+    "allowPrivateNetwork": false,
+    "hostApi": ["config.read", "http.request", "log.write"]
+  },
+  "configSchema": [
+    {
+      "key": "credentialKey",
+      "label": "凭据加密密钥",
+      "type": "password",
+      "required": true,
+      "help": "用于加密账号登录态与敏感字段；更换后已有账号需重新导入或重新授权"
+    },
+    {
+      "key": "defaultRealm",
+      "label": "默认区服",
+      "type": "select",
+      "default": "cn",
+      "options": [
+        { "value": "cn", "label": "国内版" },
+        { "value": "global", "label": "国际版" }
+      ]
+    },
+    {
+      "key": "cnBackend",
+      "label": "国内版上游地址",
+      "type": "url",
+      "default": "https://www.workbuddy.cn",
+      "help": "国内版 WorkBuddy 后端（默认 www.workbuddy.cn）；需在插件网络白名单内"
+    },
+    {
+      "key": "globalBackend",
+      "label": "国际版上游地址",
+      "type": "url",
+      "default": "https://www.workbuddy.ai",
+      "help": "国际版 WorkBuddy 后端；需在插件网络白名单内"
+    },
+    {
+      "key": "sessionAffinity",
+      "label": "启用会话亲和",
+      "type": "boolean",
+      "default": true,
+      "help": "同一会话与模型尽量固定到同一账号，命中上游前缀缓存"
+    },
+    {
+      "key": "autoSwitchOn429",
+      "label": "限流/额度不足时自动切换账号",
+      "type": "boolean",
+      "default": true,
+      "help": "仅在向客户端输出有效内容之前生效；输出后不会重放"
+    },
+    {
+      "key": "maxAccountsPerRequest",
+      "label": "单请求最多尝试账号数",
+      "type": "number",
+      "default": 3,
+      "min": 1,
+      "max": 10
+    },
+    {
+      "key": "defaultCooldownSeconds",
+      "label": "默认冷却秒数",
+      "type": "number",
+      "default": 300,
+      "min": 10,
+      "max": 86400
+    },
+    {
+      "key": "publicBaseUrlOverride",
+      "label": "对外 Base URL（可选）",
+      "type": "url",
+      "help": "平台公共入口接入后可填；当前仅展示，不改变宿主路由"
+    }
+  ]
+}

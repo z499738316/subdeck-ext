@@ -1,0 +1,12 @@
+node_modules/
+**/node_modules/
+.claude/
+*.log
+.DS_Store
+.env
+.testdata/
+.tmp-*
+coverage/
+/test-results/
+/playwright-report/
+**/.cache/

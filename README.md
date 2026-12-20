@@ -2,12 +2,38 @@
 
 Sub-Deck 扩展与插件仓库，用于承载：
 
-- 插件宿主与插件规范
-- 外部服务连接器（如 3x-ui 管理等）
+- 插件开发规范、模板与校验脚手架
+- 外部服务连接器（如 3x-ui 管理）
 - 第三方 AI 服务适配（如 WorkBuddy 账号转 API 等）
 
 主仓库：
 - GitHub: https://github.com/z499738316/subdeck
 - Gitee: https://gitee.com/God-of-War/subdeck
 
-当前为初始化仓库，插件规范与代码待补充。
+## 当前内容
+
+| 路径 | 说明 |
+| --- | --- |
+| `docs/plugin-development-guide.md` | 插件开发规范（`host.v1`：manifest、生命周期、宿主 API、UI 协议、安全、测试、发布、检查清单） |
+| `docs/plugin-system-requirements.md` | 插件系统与 3x-ui 插件产品需求基线 |
+| `docs/architecture.md` | 仓库结构、运行模型与边界 |
+| `docs/coding-standards.md` | 插件编码、安全与测试规范 |
+| `templates/plugin-template/` | 新插件模板 |
+| `scripts/` | 插件脚手架、manifest 校验、全量测试运行器 |
+| `plugins/xui-connector/` | 3x-ui 管理连接器插件（MVP 0.1.0，多面板/节点/客户端/订阅映射） |
+| `plugins/workbuddy-adapter/` | WorkBuddy 适配器插件半成品（账号池/OAuth/额度/调度/对外 Key；公共入口与流式网关待宿主平台接入） |
+
+## 命令
+
+```bash
+npm run validate       # 校验所有插件包（manifest/入口/UI/锁文件）
+npm test               # 运行所有插件测试
+npm run check          # validate + test
+npm run new-plugin -- --id my-plugin --name "我的插件" --type connector
+```
+
+## 插件安装
+
+在 Subdeck 插件管理页从 Git 仓库（本仓库 + 路径 `plugins/<id>` + 分支/Tag/Commit）或上传打包文件安装。插件运行在 Subdeck 现有容器内的独立 Node 子进程，不新建容器；权限、配置、日志与更新由宿主统一管理。
+
+宿主能力说明：宿主 4.26.0 起 `host.v1` 订阅 API 支持写入订阅内容/来源（`subscriptions.content.write`）；`plugins/xui-connector` v0.2.0 已接入订阅内容写入。

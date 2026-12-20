@@ -1,0 +1,72 @@
+{
+  "apiVersion": "host.v1",
+  "id": "xui-connector",
+  "name": "3x-ui 管理",
+  "version": "0.2.0",
+  "type": "connector",
+  "description": "管理多个 3x-ui 面板、节点与客户端，并按客户端映射 Subdeck 代理订阅（含订阅内容同步）",
+  "entry": "src/index.js",
+  "ui": { "entry": "ui/index.html" },
+  "menu": { "label": "3x-ui 管理", "icon": "server", "path": "/plugins/xui-connector" },
+  "compatibility": { "subdeck": ">=4.26.0" },
+  "dataVersion": 1,
+  "configReload": "live",
+  "permissions": {
+    "network": ["*"],
+    "allowPrivateNetwork": true,
+    "hostApi": [
+      "config.read",
+      "storage.kv",
+      "http.request",
+      "subscriptions.read",
+      "subscriptions.write",
+      "subscriptions.content.write",
+      "log.write"
+    ]
+  },
+  "configSchema": [
+    {
+      "key": "credentialKey",
+      "label": "凭据加密密钥",
+      "type": "password",
+      "required": true,
+      "help": "用于在插件存储中加密面板凭据；请妥善保存，更换后需重新录入已有面板凭据"
+    },
+    {
+      "key": "syncInterval",
+      "label": "自动同步周期",
+      "type": "select",
+      "default": "off",
+      "options": [
+        { "value": "off", "label": "关闭" },
+        { "value": "5m", "label": "每 5 分钟" },
+        { "value": "15m", "label": "每 15 分钟" },
+        { "value": "60m", "label": "每 60 分钟" }
+      ]
+    },
+    {
+      "key": "defaultTimeoutMs",
+      "label": "面板请求超时（毫秒）",
+      "type": "number",
+      "default": 10000,
+      "min": 1000,
+      "max": 30000
+    },
+    {
+      "key": "offlineClientPolicy",
+      "label": "面板中客户端消失时的订阅策略",
+      "type": "select",
+      "default": "disable",
+      "options": [
+        { "value": "disable", "label": "停用已映射的 Subdeck 订阅" },
+        { "value": "keep", "label": "仅标记为孤立，不改订阅状态" }
+      ]
+    },
+    {
+      "key": "autoCreateSubscription",
+      "label": "新建客户端后自动建立订阅映射",
+      "type": "boolean",
+      "default": true
+    }
+  ]
+}

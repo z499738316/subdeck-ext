@@ -1,0 +1,133 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import test from 'node:test';
+
+const pluginRoot = path.resolve(import.meta.dirname, '..');
+const read = (name) => fs.readFileSync(path.join(pluginRoot, name), 'utf8');
+
+test('插件 UI 静态约定：握手协议、仅走 /plugin-api、token 不落存储', () => {
+  const html = read('ui/index.html');
+  const js = read('ui/app.js');
+  const css = read('ui/styles.css');
+
+  assert.match(js, /source: 'plugin', type: 'subdeck:ready'/);
+  assert.match(js, /type: 'subdeck:token-request'/);
+  assert.match(js, /subdeck:init/);
+  assert.match(js, /subdeck:theme/);
+  assert.match(js, /subdeck:token/);
+  assert.match(js, /\/plugin-api\/\$\{PLUGIN_ID\}/);
+  assert.doesNotMatch(js, /\/api\/v1\//);
+  assert.doesNotMatch(js, /localStorage|sessionStorage|document\.cookie/);
+  assert.doesNotMatch(js, /window\.top\.document/);
+  assert.doesNotMatch(js, /\.innerHTML\s*=|outerHTML|document\.write/);
+  assert.doesNotMatch(js, /eval\(|new Function/);
+  // 默认打开客户端与订阅 tab
+  assert.match(js, /tab: 'clients'/);
+
+  assert.doesNotMatch(html, /<aside|<iframe|class="[^"]*sidebar/);
+  assert.match(html, /id="stats"/);
+  assert.match(html, /data-tab="panels"/);
+  assert.match(html, /data-tab="clients"/);
+  assert.match(html, /data-tab="nodes"/);
+  assert.match(css, /\[data-theme='light'\]/);
+  assert.match(css, /\[hidden\]\s*\{\s*display:\s*none\s*!important;/);
+  assert.match(css, /@media \(max-width: 720px\)/);
+  assert.match(css, /@media \(max-width: 480px\)/);
+  // fixed 只允许用于 iframe 内的弹窗遮罩与 toast
+  const fixedRules = [...css.matchAll(/([^{}]+)\{[^}]*position:\s*fixed;/g)].map((m) => m[1].trim());
+  for (const selector of fixedRules) {
+    assert.match(selector, /\.(modal-backdrop|toast-root)/, `不允许对页面壳层使用 fixed：${selector}`);
+  }
+});
+
+test('S-03 握手符合宿主 4.26.0 契约：nonce + sessionKey + load 后 ready', () => {
+  const js = read('ui/app.js');
+  // ready 只在 load 后发送且携带 URL nonce
+  assert.match(js, /addEventListener\('load', sendReady\)/);
+  assert.match(js, /type: 'subdeck:ready', nonce: handshake\.nonce/);
+  // token-request 携带 nonce 与 sessionKey
+  assert.match(js, /type: 'subdeck:token-request',\s*\n\s*nonce: handshake\.nonce,\s*\n\s*sessionKey: handshake\.sessionKey/);
+  // nonce 只读自 URL query；sessionKey 只来自 subdeck:init payload
+  assert.match(js, /new URLSearchParams\(location\.search\)\.get\('nonce'\)/);
+  assert.match(js, /data\.payload\?\.sessionKey/);
+  // 不从 URL/存储读取 token；token 只存内存
+  assert.doesNotMatch(js, /token\s*=\s*new URLSearchParams/);
+  assert.doesNotMatch(js, /localStorage|sessionStorage|document\.cookie/);
+});
+
+test('AC-07 内容同步状态展示：四态文案、重试入口、过时文案清除、无敏感值', () => {
+  const js = read('ui/app.js');
+  const css = read('ui/styles.css');
+  // 三态徽标 + 处理中 + aria-busy
+  for (const needle of ['内容已同步', '内容未同步', '同步中', 'aria-busy', '刷新内容', '未映射']) {
+    assert.ok(js.includes(needle), `app.js 缺少 ${needle}`);
+  }
+  // 过时文案清除
+  assert.doesNotMatch(js, /待宿主|只开放订阅名称|内容同步待宿主支持/);
+  // 订阅名不可变提示与新帮助文案
+  assert.ok(js.includes('创建后不可修改'));
+  assert.ok(js.includes('创建后自动建立订阅并同步内容'));
+  // 徽标/反馈区分
+  for (const needle of ['订阅已创建，内容已同步', '订阅映射已更新，内容已同步', '但内容未同步：']) {
+    assert.ok(js.includes(needle), `app.js 缺少反馈文案 ${needle}`);
+  }
+  // 表格滚动区可聚焦（建议 H）
+  assert.match(js, /role: 'region', 'aria-label': '数据表格，可横向滚动'/);
+  // 样式：warn toast、sub-cell 限宽、浅色主题对齐后的状态色
+  assert.match(css, /\.toast\.warn/);
+  assert.match(css, /\.sub-cell/);
+  assert.match(css, /--warn: #7a5200/);
+  assert.match(css, /--success: #176743/);
+  assert.match(css, /color-scheme: light/);
+  assert.match(css, /color-scheme: dark/);
+  // 页面不出现订阅地址形态与内容正文（无 /sub/ 拼接、无内容渲染点）
+  assert.doesNotMatch(js, /\/sub\//);
+});
+
+test('插件 manifest 与包结构符合 host.v1 约定', () => {
+  const manifest = JSON.parse(read('plugin.json'));
+  assert.equal(manifest.apiVersion, 'host.v1');
+  assert.equal(manifest.id, 'xui-connector');
+  assert.equal(manifest.type, 'connector');
+  assert.match(manifest.id, /^[a-z][a-z0-9-]{0,38}[a-z0-9]$/);
+  assert.equal(manifest.entry, 'src/index.js');
+  assert.ok(fs.existsSync(path.join(pluginRoot, manifest.entry)));
+  assert.ok(fs.existsSync(path.join(pluginRoot, manifest.ui.entry)));
+  assert.equal(manifest.menu.path, '/plugins/xui-connector');
+  assert.ok(manifest.permissions.allowPrivateNetwork);
+  assert.ok(manifest.permissions.network.includes('*'));
+  for (const token of manifest.permissions.hostApi) {
+    assert.ok(
+      [
+        'config.read',
+        'storage.kv',
+        'http.request',
+        'subscriptions.read',
+        'subscriptions.write',
+        'subscriptions.content.write',
+        'aggregates.read',
+        'aggregates.write',
+        'resources.read',
+        'notifications.emit',
+        'log.write',
+      ].includes(token),
+      `未知 hostApi token ${token}`,
+    );
+  }
+  const pkg = JSON.parse(read('package.json'));
+  assert.equal(pkg.type, 'module');
+  assert.ok(pkg.scripts.test);
+  assert.ok(fs.existsSync(path.join(pluginRoot, 'package-lock.json')));
+});
+
+test('入口模块导出 host.v1 生命周期函数', async () => {
+  const mod = await import('../src/index.js');
+  assert.equal(typeof mod.activate, 'function');
+  assert.equal(typeof mod.deactivate, 'function');
+  assert.equal(typeof mod.configChanged, 'function');
+  assert.equal(typeof mod.migrate, 'function');
+  assert.equal(typeof mod.handleApi, 'function');
+  const notReady = await mod.handleApi({ method: 'GET', path: '/meta', query: {}, body: '' });
+  assert.equal(notReady.status, 503);
+});
