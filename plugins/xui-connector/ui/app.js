@@ -133,6 +133,8 @@ function receiveToken(value) {
 }
 
 window.addEventListener('message', (event) => {
+  // 只接受宿主父窗口的消息：忽略同页其它框架（如别的插件 iframe）投递的伪造 init/token。
+  if (event.source !== window.parent) return;
   const data = event.data;
   if (!data || data.source !== 'subdeck') return;
   if (data.type === 'subdeck:init') {
@@ -1573,7 +1575,7 @@ async function openClientModal(mode, client = null) {
       if (result.syncWarning) notes.push(`同步告警：${result.syncWarning}`);
       if (result.mappingError) notes.push(`订阅映射失败：${result.mappingError}`);
       if (notes.length) showToast(notes.join('；'), 'error');
-      else if (result.mapping && result.contentSynced === false && result.contentError) {
+      else if ((result.mapping || result.client?.mapping) && result.contentSynced === false && result.contentError) {
         showToast(
           `${editing ? '客户端已更新' : '客户端已创建'}，但订阅内容未同步：${result.contentError.message}`,
           'warn',
@@ -1886,7 +1888,7 @@ async function openBindModal(node) {
         const result = await api('PUT', `/clients/${change.client.panelId}/${change.client.emailKey}`, {
           inboundIds: change.inboundIds,
         });
-        if (result.mapping && result.contentSynced === false && result.contentError) {
+        if ((result.mapping || result.client?.mapping) && result.contentSynced === false && result.contentError) {
           contentIssue = result.contentError;
         }
       } catch (err) {

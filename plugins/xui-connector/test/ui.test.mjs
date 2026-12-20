@@ -131,3 +131,16 @@ test('入口模块导出 host.v1 生命周期函数', async () => {
   const notReady = await mod.handleApi({ method: 'GET', path: '/meta', query: {}, body: '' });
   assert.equal(notReady.status, 503);
 });
+
+test('返工 F-4：握手只接受宿主父窗口消息；编辑/绑定响应兼容顶层 mapping 与 client.mapping', () => {
+  const js = read('ui/app.js');
+  // event.source 校验必须先于消息体判断
+  const listener = js.slice(js.indexOf("window.addEventListener('message'"), js.indexOf("window.addEventListener('message'") + 400);
+  const sourceCheck = listener.indexOf('event.source !== window.parent');
+  const bodyCheck = listener.indexOf("data.source !== 'subdeck'");
+  assert.ok(sourceCheck >= 0, '缺少 event.source === window.parent 校验');
+  assert.ok(bodyCheck >= 0 && sourceCheck < bodyCheck, 'event.source 校验须先于消息体判断');
+  // 编辑 / 节点绑定的「内容未同步」warn 分支数据源兼容两种响应形状
+  const tolerant = js.match(/result\.mapping \|\| result\.client\?\.mapping/g) || [];
+  assert.equal(tolerant.length, 2, '编辑弹窗与绑定弹窗各应有一处');
+});

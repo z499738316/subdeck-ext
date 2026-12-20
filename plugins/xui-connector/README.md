@@ -22,6 +22,8 @@ Subdeck L2 连接器插件（`apiVersion: host.v1`）：管理多个 3x-ui 面�
 | `http.request` | 访问 3x-ui 面板 API |
 | `subscriptions.read` / `subscriptions.write` | 创建/更新/停用 Subdeck 订阅映射 |
 | `subscriptions.content.write` | 写入代理订阅内容与来源：映射建立/刷新时把从面板拉取的订阅内容写入 Subdeck 本地订阅。订阅内容由面板决定，安装确认时请审慎（该权限可修改公开订阅输出） |
+
+**残余风险（请知情接受）**：`network: ["*"]` + 内网放行 + 宿主 `http.request` 自动跟随重定向（≤3 跳，插件无法关闭）意味着恶意或被劫持的面板可借 30x 让插件读取内网 HTTP 响应，并在对应订阅已发布时经公开订阅端点外显。缓解：订阅拉取 URL 只由插件按「面板 base + `/sub/` + 白名单 `sub_id`」集中构造、拉取不带任何面板凭据、非订阅形态响应不写入；这些是缓解而非消除。
 | `log.write` | 写插件日志（已脱敏） |
 
 ## 配置项
@@ -36,11 +38,24 @@ Subdeck L2 连接器插件（`apiVersion: host.v1`）：管理多个 3x-ui 面�
 
 ## 安装
 
-1. 在 Subdeck 插件管理页选择 Git 仓库：本仓库 + 路径 `plugins/xui-connector` + 分支/Tag/Commit；或上传打包文件（从已提交的 git commit 导出，避免把测试/临时文件打进包）：
+1. 在 Subdeck 插件管理页选择 Git 仓库：本仓库 + 路径 `plugins/xui-connector` + 分支/Tag/Commit；或上传打包文件。打包必须从**已提交的 commit** 导出并按白名单组装，使 `plugin.json` 位于**包根**（宿主只接受包根或唯一顶层目录），且不含 `test/`、`node_modules/`、点文件、符号/硬链接：
 
 ```bash
-git archive --format=tar.gz -o /tmp/xui-connector.tgz <commit> plugins/xui-connector
+set -euo pipefail
+COMMIT=<commit-sha>                      # 已通过 npm run check 的本地提交
+WORK=$(mktemp -d); STAGE=$(mktemp -d)     # 每次全新目录，避免残留文件混入
+git archive --format=tar "$COMMIT" plugins/xui-connector | tar -xf - -C "$WORK"
+cp -r "$WORK/plugins/xui-connector/plugin.json" "$WORK/plugins/xui-connector/package.json" \
+      "$WORK/plugins/xui-connector/package-lock.json" "$WORK/plugins/xui-connector/README.md" \
+      "$WORK/plugins/xui-connector/src" "$WORK/plugins/xui-connector/ui" "$STAGE/"
+tar -C "$STAGE" --sort=name --mtime='2026-01-01 00:00:00Z' --owner=0 --group=0 --numeric-owner \
+    -c plugin.json package.json package-lock.json README.md src ui | gzip -n > /tmp/xui-connector.tgz
+tar -tvzf /tmp/xui-connector.tgz          # 核对：plugin.json 在包根，仅白名单条目
+sha256sum /tmp/xui-connector.tgz          # 与管理页预览返回的 archiveSha256 逐字符比对后再安装
+rm -rf "$WORK" "$STAGE"
 ```
+
+注意：`git archive … plugins/xui-connector` 直接产出的包是 `plugins/xui-connector/…` **两层嵌套**且含 `test/`，宿主会判 `invalid_package`，不要直接上传。
 
 2. 确认权限（含访问内网面板，以及新增的「写入代理订阅内容与来源」）并安装启动。
 3. 在插件配置中设置「凭据加密密钥」。
@@ -55,6 +70,8 @@ git archive --format=tar.gz -o /tmp/xui-connector.tgz <commit> plugins/xui-conne
 ## 已知限制（重要）
 
 - **订阅内容写入（0.2.0）**：建立/刷新映射时从面板订阅内容端点拉取订阅内容并写入 Subdeck 本地内容订阅（`source: 'local'`），拉取失败不阻塞映射并如实标注 `contentSynced=false` 与固定原因；插件侧写入上限 1 MiB（UTF-8 字节，达到即不写入）；内容只在宿主写入 Subdeck 订阅，不在插件侧存储、记录或回显；订阅端点路径固定为面板 base + `/sub/<sub_id>`，不使用面板返回的订阅地址（自定义订阅路径的面板会拉取失败并如实标注）。
+- **同名订阅重建**：Subdeck 订阅 ID 由名称派生。若管理员删除本插件建立的订阅后，在 Subdeck 以**相同名称**手工重建一条本地订阅，插件映射仍指向同一 ID，下一次内容变化时会覆盖该手工订阅的内容。需要避免时请先在插件中删除对应映射。
+- **编辑客户端 / 节点绑定只刷新内容**：编辑客户端或变更节点绑定后，插件只对「映射正常、客户端与订阅均启用、订阅未删除」的映射刷新内容；不会自动接受面板侧 `sub_id` 变化（保持「待同步」）、不会改动订阅启停、不会重建已删除的订阅（页面显示「内容未同步：订阅已不存在」）。需要重建或接受变化时请显式点击「刷新映射 / 创建订阅」。
 - **Hysteria2**：3x-ui 的 Hysteria2（`protocol: hysteria` + `version: 2`）需要面板所在服务器可用的 TLS 证书/私钥路径；字段与协议参数以 3x-ui 版本校验为准。旧版 2.x 的客户端管理通过 `inbounds/update` 写回 `settings.clients`，建议优先使用 3.x + API Token。
 - **删除面板**：删除面板会清理插件配置、缓存与映射，但不会删除 Subdeck 中已创建的订阅；如需清理请先在对应映射中勾选删除订阅或到 Subdeck 手动处理。
 - 3x-ui 面板返回的订阅链接/完整 `sub_id` 不展示、不落盘（缓存只存 `sub_id` 哈希与掩码，完整 `sub_id` 仅在同步周期内存中用于拉取订阅内容）；订阅内容仅经宿主 `subscriptions.create/update` 写入 Subdeck 订阅，不在插件侧存储、记录或回显。

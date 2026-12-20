@@ -776,24 +776,30 @@ export function createService(options) {
    * 把已校验内容写入既有 Subdeck 订阅（安全红线 R-14/R-15/R-17）：
    * update 键 = {content}；写前校验投影 source === 'local'；CAS 失败重读重试一次；
    * not_found 标注「订阅已不存在」，不自动重建。
+   * knownCurrent：调用方已读取的当前投影（用于避免重复读取）；冲突重试时置空重读。
    */
-  async function writeContentToSubscription(subscriptionId, content) {
+  async function writeContentToSubscription(subscriptionId, content, knownCurrent = null) {
     const at = toIso(now());
+    let current = knownCurrent;
     for (let attempt = 0; attempt < 2; attempt += 1) {
-      let current;
-      try {
-        current = await fetchSubscription(subscriptionId);
-      } catch (error) {
-        return hostContentErrorOf(normalizeError(error), at);
+      if (!current) {
+        try {
+          current = await fetchSubscription(subscriptionId);
+        } catch (error) {
+          return hostContentErrorOf(normalizeError(error), at);
+        }
+        if (!current) return { result: contentResultOf('sub_missing', at) };
+        if (current.source !== 'local') return { result: contentResultOf('sub_modified', at) };
       }
-      if (!current) return { result: contentResultOf('sub_missing', at) };
-      if (current.source !== 'local') return { result: contentResultOf('sub_modified', at) };
       try {
         const updated = await host.subscriptions.update(subscriptionId, { content }, current.revision);
         return { ok: true, subscription: updated };
       } catch (error) {
         const mapped = mapHostError(error);
-        if (mapped.code === 'revision_conflict' && attempt === 0) continue;
+        if (mapped.code === 'revision_conflict' && attempt === 0) {
+          current = null;
+          continue;
+        }
         return hostContentErrorOf(mapped, at);
       }
     }
@@ -801,17 +807,27 @@ export function createService(options) {
   }
 
   /**
-   * 刷新单条映射的订阅内容：拉取 → 形态/上限 → SHA-256 比对（未变化不写宿主）→ 写入。
+   * 刷新单条映射的订阅内容：先核对订阅仍存在且为本地来源（内容刷新仅限未删除映射，R-17）
+   * → 拉取 → 形态/上限 → SHA-256 比对（未变化不写宿主）→ 写入。
    * 返回 { ok, unchanged?, bytes?, hash?, result?, rateLimited? }；调用方负责把结果落到映射记录。
    */
   async function refreshMappingContent(xuiClient, mapping, subId) {
+    const at = toIso(now());
+    let current;
+    try {
+      current = await fetchSubscription(mapping.subscriptionId);
+    } catch (error) {
+      return { result: hostContentErrorOf(normalizeError(error), at).result };
+    }
+    if (!current) return { result: contentResultOf('sub_missing', at) };
+    if (current.source !== 'local') return { result: contentResultOf('sub_modified', at) };
     const fetched = await fetchPanelSubscriptionContent(xuiClient, subId);
     if (!fetched.ok) return { result: fetched.result };
     const hash = sha256Hex(fetched.content);
     if (mapping.contentHash === hash) {
       return { ok: true, unchanged: true, bytes: fetched.bytes, hash };
     }
-    const written = await writeContentToSubscription(mapping.subscriptionId, fetched.content);
+    const written = await writeContentToSubscription(mapping.subscriptionId, fetched.content, current);
     if (!written.ok) return { ...written };
     return {
       ok: true,
@@ -820,6 +836,52 @@ export function createService(options) {
       hash,
       subscription: written.subscription,
     };
+  }
+
+  /**
+   * 用户编辑客户端 / 变更节点绑定后的「仅内容刷新」（01 §3 不做项与 R-17 的字面收敛）：
+   * - 只对「映射存在、未孤立、sub_id 未变化、客户端启用、订阅（按映射记录）启用、订阅未删除」的映射刷新内容；
+   * - 不接受 sub_id 变化（保持「待同步」）、不改订阅启停、不重建已删除的订阅（标注「订阅已不存在」）；
+   * - 需要重建或接受变化时，由用户显式「刷新映射 / 创建订阅」（subscribeClient）。
+   * 返回更新后的映射记录；任何失败都不抛出（由同步告警/内容状态体现）。
+   */
+  async function refreshMappingContentAfterEdit(panel, emailKey) {
+    const mapping = await store.getMapping(panel.id, emailKey);
+    if (!mapping || !mapping.subscriptionId || mapping.status === SYNC_STATUS.ORPHANED) return mapping;
+    let xuiClient;
+    let subId = '';
+    try {
+      const creds = await credentialsFor(panel);
+      xuiClient = clientFor(panel, creds);
+      const inbounds = await xuiClient.listInbounds();
+      const fresh = deriveSnapshot(inbounds).clients.find((item) => item.emailKey === emailKey) || null;
+      if (!fresh) return mapping;
+      if (fresh.subIdHash !== mapping.subIdHash) return mapping;
+      if (fresh.enable === false || mapping.subscriptionEnabled === false) return mapping;
+      subId = subIdIndexFromInbounds(inbounds).get(emailKey) || '';
+    } catch {
+      return mapping;
+    }
+    try {
+      const outcome = await refreshMappingContent(xuiClient, mapping, subId);
+      if (applyContentOutcome(mapping, outcome, toIso(now()))) await store.saveMapping(mapping);
+      if (outcome.result) {
+        log('warn', 'subscription content refresh after edit failed', {
+          panelId: panel.id,
+          subscriptionId: mapping.subscriptionId,
+          category: outcome.result.code,
+        });
+      } else if (!outcome.unchanged) {
+        log('info', 'subscription content refreshed after edit', {
+          panelId: panel.id,
+          subscriptionId: mapping.subscriptionId,
+          bytes: outcome.bytes,
+        });
+      }
+    } catch {
+      /* 内容刷新失败不影响已完成的客户端编辑；状态由下一轮同步或手动刷新修正。 */
+    }
+    return mapping;
   }
 
   /** 把内容结果落到映射记录（安全红线 R-07 字段白名单），返回是否有字段变化。 */
@@ -1468,23 +1530,19 @@ export function createService(options) {
     }
     const freshCache = getPanelCache(panelId);
     const updated = freshCache?.snapshot?.clients?.find((item) => item.emailKey === emailKey) || null;
+    // 编辑 / 节点绑定路径只做「仅内容刷新」：不隐式调用 subscribeClient ——
+    // 不自动接受 sub_id 变化（保持「待同步」）、不改订阅启停、不重建已删除的订阅（R-17）。
     let mapping = await store.getMapping(panelId, emailKey);
-    let mappingError = null;
+    const mappingError = null;
     if (mapping && updated && config.autoCreateSubscription) {
-      try {
-        // 编辑客户端/节点绑定后返回前完成一次映射与内容刷新；失败不使操作整体失败。
-        await subscribeClient(panelId, emailKey, {
-          subscriptionName: mapping.subscriptionName || undefined,
-        });
-        mapping = await store.getMapping(panelId, emailKey);
-      } catch (error) {
-        mappingError = normalizeError(error).message;
-      }
+      mapping = await refreshMappingContentAfterEdit(panel, emailKey);
     }
     log('info', 'client updated', { panelId, attach: attach.length, detach: detach.length });
     const contentFields = publicContentOf(mapping || {});
     return {
       client: updated ? publicClient(panel, updated, mapping) : null,
+      // 与创建响应同构：页面据顶层 mapping + 内容状态区分「已更新」与「已更新但内容未同步」。
+      mapping: updated && mapping ? publicMapping(mapping, updated) : null,
       syncWarning,
       mappingError,
       ...contentFields,

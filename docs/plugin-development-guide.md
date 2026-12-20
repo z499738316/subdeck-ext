@@ -60,11 +60,23 @@ npm test                 # node --test test/*.test.mjs
 宿主插件管理页支持两种来源：
 
 1. **Git 仓库**：公开 GitHub / Gitee 仓库，填写仓库 URL、仓库内路径（如 `plugins/<id>`）、分支/Tag/Commit；推荐固定 Tag 或 Commit。
-2. **本地上传**：zip 或 `.tar` / `.tar.gz` / `.tgz`。可用：
+2. **本地上传**：zip 或 `.tar` / `.tar.gz` / `.tgz`。`plugin.json` 必须位于包根或唯一顶层目录；包内只放白名单文件（不含 `test/`、`node_modules/`、点文件、符号/硬链接）。从已提交的 commit 导出并组装：
 
 ```bash
-tar -czf /tmp/<id>.tgz -C plugins/<id> .
+set -euo pipefail
+COMMIT=<commit-sha>; ID=<plugin-id>
+WORK=$(mktemp -d); STAGE=$(mktemp -d)     # 每次全新目录
+git archive --format=tar "$COMMIT" "plugins/$ID" | tar -xf - -C "$WORK"
+# 按插件实际具备的文件取舍（如无 ui/ 或 package-lock.json 则去掉对应项）
+cp -r "$WORK/plugins/$ID/plugin.json" "$WORK/plugins/$ID/package.json" "$WORK/plugins/$ID/package-lock.json" \
+      "$WORK/plugins/$ID/README.md" "$WORK/plugins/$ID/src" "$WORK/plugins/$ID/ui" "$STAGE/"
+tar -C "$STAGE" --sort=name --mtime='2026-01-01 00:00:00Z' --owner=0 --group=0 --numeric-owner \
+    -c plugin.json package.json package-lock.json README.md src ui | gzip -n > "/tmp/$ID.tgz"
+tar -tvzf "/tmp/$ID.tgz"                  # 核对条目；上传后把预览返回的 archiveSha256 与本地 sha256sum 逐字符比对
+rm -rf "$WORK" "$STAGE"
 ```
+
+不要直接上传 `tar -C plugins/<id> .` 或 `git archive … plugins/<id>` 的产物：前者会把 `test/`、本地依赖目录打进包，后者是两层嵌套（宿主判 `invalid_package`）。
 
 上传包限制：压缩包 ≤20 MiB；解压后（不含依赖）≤100 MiB、≤2000 文件；含依赖安装后版本目录 ≤300 MiB、≤20000 文件；禁止符号链接、硬链接、路径穿越、隐藏文件依赖等。
 

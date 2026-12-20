@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { createService } from '../src/service.js';
+import { sha256Hex } from '../src/crypto.js';
 import {
   apiCall,
   assertNoSecretsInValue,
@@ -21,6 +22,7 @@ const PANEL_TOKEN = 'tok-content-abc';
 const CONTENT_BODY_A = 'vless://uuid-alice@www.example.com:443?type=tcp&security=reality#node-a';
 const CONTENT_BODY_B = 'vless://uuid-alice@www.example.com:446?type=tcp&security=reality#node-b';
 const MAX_CONTENT_BYTES = 1024 * 1024;
+const CREDENTIAL_KEY = 'test-credential-key-sample';
 
 function bodyOfBytes(bytes) {
   // 生成精确 UTF-8 字节数的单行内容（ASCII），形态校验可通过。
@@ -42,7 +44,7 @@ async function setupContent(t, {
     password: 'pass-123',
     ...backendOptions,
   });
-  const fake = createFakeHost({ config, permissions, failSubscriptionMethods });
+  const fake = createFakeHost({ config: { credentialKey: CREDENTIAL_KEY, ...config }, permissions, failSubscriptionMethods });
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xui-content-'));
   let failMode = null;
   const httpRequest = async (req) => {
@@ -111,10 +113,26 @@ async function setupContent(t, {
     return apiCall(service, 'POST', `/clients/${panelId}/${client.emailKey}/subscribe`, body);
   }
 
+  /** 递归读取临时数据目录下全部文件内容（用于落盘不包含断言）。 */
+  function dataDirText() {
+    const parts = [];
+    const walk = (dir) => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) walk(full);
+        else parts.push(fs.readFileSync(full, 'utf8'));
+      }
+    };
+    walk(dataDir);
+    return parts.join('\n');
+  }
+
   return {
     backend,
     fake,
     service,
+    dataDir,
+    dataDirText,
     getClient,
     subscribe,
     addAndSync,
@@ -768,4 +786,300 @@ test('SEC-090/SEC-091 全链路不包含敏感值；拉取请求不带凭据且 
   assertNoSecretsInValue(panels.data, [PANEL_TOKEN]);
   void cacheDir;
   void fs;
+});
+
+/* ---------- 返工 F-2：编辑 / 节点绑定路径收敛为「仅内容刷新」（R-17 字面） ---------- */
+
+async function mappingRecord(ctx) {
+  const entry = [...ctx.fake.state.kv.entries()].find(([key]) => key.startsWith('mapping:'));
+  return entry ? entry[1] : null;
+}
+
+test('F2-01 编辑/节点绑定路径不接受 sub_id 变化：保持待同步、零内容写入，显式刷新映射后才接受', async (t) => {
+  const ctx = await setupContent(t);
+  const panel = await ctx.addAndSync();
+  ctx.backend.addTestInbound({
+    remark: '节点A2',
+    port: 1443,
+    clients: [{ email: 'alice@example.com', subId: ALICE_SUB_ID }],
+  });
+  await apiCall(ctx.service, 'POST', `/panels/${panel.id}/sync`, {});
+  const mapped = await ctx.subscribe(panel.id, 'alice@example.com');
+  assert.equal(mapped.data.contentSynced, true);
+  const subscriptionId = mapped.data.mapping.subscriptionId;
+  const oldHash = sha256Hex(ALICE_SUB_ID);
+
+  // 面板侧 sub_id 变化
+  ctx.backend.changeSubId('alice@example.com', 'alice-sub-changed-002');
+  const subRequestsBefore = ctx.backend.subRequests.length;
+  const writesBefore = ctx.contentWrites().length;
+  const createsBefore = ctx.fake.state.subCalls.filter((call) => call.method === 'create').length;
+
+  // 节点绑定变更（PUT inboundIds）——编辑路径不得隐式接受 sub_id 变化
+  const client = await ctx.getClient(panel.id, 'alice@example.com');
+  const bound = await apiCall(ctx.service, 'PUT', `/clients/${panel.id}/${client.emailKey}`, {
+    inboundIds: [1, 2],
+  });
+  assert.equal(bound.status, 200, JSON.stringify(bound.data));
+  assert.equal(bound.data.client.syncStatus, 'pending');
+  assert.equal(bound.data.client.mapping.subscriptionId, subscriptionId);
+  const record = await mappingRecord(ctx);
+  assert.equal(record.subIdHash, oldHash, '映射不得记录新 sub_id 的哈希');
+  assert.equal(record.status, 'synced');
+  // 字段编辑路径同样不接受
+  const edited = await apiCall(ctx.service, 'PUT', `/clients/${panel.id}/${client.emailKey}`, { totalGb: 7 });
+  assert.equal(edited.status, 200);
+  assert.equal(edited.data.client.syncStatus, 'pending');
+  // 零 /sub/ 请求、零内容写入、零新建
+  assert.equal(ctx.backend.subRequests.length, subRequestsBefore);
+  assert.equal(ctx.backend.subRequests.some((item) => item.url.includes('alice-sub-changed-002')), false);
+  assert.equal(ctx.contentWrites().length, writesBefore);
+  assert.equal(ctx.fake.state.subCalls.filter((call) => call.method === 'create').length, createsBefore);
+
+  // 显式「刷新映射」才接受变化并写入新内容
+  const refreshed = await ctx.subscribe(panel.id, 'alice@example.com');
+  assert.equal(refreshed.data.mapping.status, 'synced');
+  assert.equal(refreshed.data.contentSynced, true);
+  assert.equal((await mappingRecord(ctx)).subIdHash, sha256Hex('alice-sub-changed-002'));
+  assert.ok(ctx.backend.subRequests.some((item) => item.url.endsWith('/sub/alice-sub-changed-002')));
+  assert.equal(ctx.fake.state.subscriptions.length, 1);
+});
+
+test('F2-02 编辑路径不重建已删除订阅：标注 sub_missing、映射保留；显式刷新映射才重建', async (t) => {
+  const ctx = await setupContent(t);
+  const panel = await ctx.addAndSync();
+  const mapped = await ctx.subscribe(panel.id, 'alice@example.com');
+  assert.equal(mapped.data.contentSynced, true);
+  const subscriptionId = mapped.data.mapping.subscriptionId;
+  // 管理员在 Subdeck 中删除该订阅
+  ctx.fake.state.subscriptions.length = 0;
+  const createsBefore = ctx.fake.state.subCalls.filter((call) => call.method === 'create').length;
+
+  const client = await ctx.getClient(panel.id, 'alice@example.com');
+  const edited = await apiCall(ctx.service, 'PUT', `/clients/${panel.id}/${client.emailKey}`, { totalGb: 5 });
+  assert.equal(edited.status, 200, JSON.stringify(edited.data));
+  assert.equal(ctx.fake.state.subscriptions.length, 0, '编辑路径不得重建已删除订阅');
+  assert.equal(ctx.fake.state.subCalls.filter((call) => call.method === 'create').length, createsBefore);
+  assert.equal(edited.data.contentSynced, false);
+  assert.equal(edited.data.contentError.code, 'sub_missing');
+  assert.equal(edited.data.client.mapping.subscriptionId, subscriptionId);
+  const record = await mappingRecord(ctx);
+  assert.equal(record.subscriptionId, subscriptionId);
+  assert.notEqual(record.status, 'orphaned');
+  assert.equal(record.contentError.code, 'sub_missing');
+
+  // 显式「刷新映射」→ 允许重建（R-17 第一种情形）
+  const refreshed = await ctx.subscribe(panel.id, 'alice@example.com');
+  assert.equal(refreshed.data.contentSynced, true);
+  assert.equal(ctx.fake.state.subscriptions.length, 1);
+  assert.notEqual(refreshed.data.mapping.subscriptionId, subscriptionId);
+});
+
+test('F2-03 编辑路径不覆盖手工停用：订阅保持停用，只刷新内容不改启停', async (t) => {
+  const ctx = await setupContent(t);
+  const panel = await ctx.addAndSync();
+  await ctx.subscribe(panel.id, 'alice@example.com');
+  // 管理员在 Subdeck 中手工停用该订阅（插件记录仍为启用）
+  ctx.fake.state.subscriptions[0].enabled = false;
+  const enabledWritesBefore = ctx.fake.state.subCalls.filter(
+    (call) => call.method === 'update' && Object.hasOwn(call.input, 'enabled'),
+  ).length;
+
+  ctx.backend.setSubscriptionBody('alice@example.com', CONTENT_BODY_B);
+  const client = await ctx.getClient(panel.id, 'alice@example.com');
+  const edited = await apiCall(ctx.service, 'PUT', `/clients/${panel.id}/${client.emailKey}`, { totalGb: 5 });
+  assert.equal(edited.status, 200, JSON.stringify(edited.data));
+  assert.equal(ctx.fake.state.subscriptions[0].enabled, false, '编辑不得重新启用手工停用的订阅');
+  assert.equal(
+    ctx.fake.state.subCalls.filter((call) => call.method === 'update' && Object.hasOwn(call.input, 'enabled')).length,
+    enabledWritesBefore,
+  );
+  // 内容仍按 A-3 刷新（订阅停用不影响写入内容，仅不改启停）
+  assert.equal(ctx.fake.state.subscriptions[0].content, CONTENT_BODY_B);
+  assert.equal(edited.data.contentSynced, true);
+
+  // 客户端在面板中停用后，编辑恢复启用 → 订阅恢复启用属于既有验收行为（AC-04.5），保持不变
+  ctx.backend.disableClient('alice@example.com');
+  await apiCall(ctx.service, 'POST', `/panels/${panel.id}/sync`, {});
+  assert.equal(ctx.fake.state.subscriptions[0].enabled, false);
+});
+
+test('F2-04 编辑响应带顶层 mapping，内容未同步时如实带出（页面 warn 分支数据源）', async (t) => {
+  const ctx = await setupContent(t);
+  const panel = await ctx.addAndSync();
+  const mapped = await ctx.subscribe(panel.id, 'alice@example.com');
+  const emailKey = mapped.data.client.emailKey;
+  ctx.backend.setSubscriptionMode('status');
+  ctx.backend.setSubscriptionBody('alice@example.com', CONTENT_BODY_B);
+  const edited = await apiCall(ctx.service, 'PUT', `/clients/${panel.id}/${emailKey}`, { totalGb: 5 });
+  assert.equal(edited.status, 200);
+  assert.ok(edited.data.mapping, '编辑响应应带顶层 mapping');
+  assert.equal(edited.data.mapping.contentSynced, false);
+  assert.equal(edited.data.contentSynced, false);
+  assert.equal(edited.data.contentError.code, 'fetch_status');
+  assert.equal(edited.data.mappingError, null);
+  assert.equal(edited.data.client.mapping.contentSynced, false);
+  assert.equal(ctx.fake.state.subscriptions[0].content, CONTENT_BODY_A, '失败时既有内容不清空');
+});
+
+test('F2-05 内容未变化但订阅已被外部删除/改写：不再因指纹短路误报已同步', async (t) => {
+  // 订阅被删除、面板内容未变 → 标注 sub_missing（而非保持 contentSynced=true）
+  {
+    const ctx = await setupContent(t);
+    const panel = await ctx.addAndSync();
+    await ctx.subscribe(panel.id, 'alice@example.com');
+    ctx.fake.state.subscriptions.length = 0;
+    await apiCall(ctx.service, 'POST', `/panels/${panel.id}/sync`, {});
+    const alice = await ctx.getClient(panel.id, 'alice@example.com');
+    assert.equal(alice.contentSynced, false);
+    assert.equal(alice.contentError.code, 'sub_missing');
+    assert.equal(ctx.fake.state.subscriptions.length, 0);
+  }
+  // 订阅被改为远程来源、内容未变 → 标注 sub_modified，且不发起内容拉取
+  {
+    const ctx = await setupContent(t);
+    const panel = await ctx.addAndSync();
+    await ctx.subscribe(panel.id, 'alice@example.com');
+    ctx.fake.state.subscriptions[0].source = 'remote';
+    ctx.fake.state.subscriptions[0].url = 'https://remote.example.com/sub';
+    const subRequestsBefore = ctx.backend.subRequests.length;
+    await apiCall(ctx.service, 'POST', `/panels/${panel.id}/sync`, {});
+    const alice = await ctx.getClient(panel.id, 'alice@example.com');
+    assert.equal(alice.contentSynced, false);
+    assert.equal(alice.contentError.code, 'sub_modified');
+    assert.equal(ctx.backend.subRequests.length, subRequestsBefore);
+  }
+});
+
+/* ---------- 返工 F-5：三条安全断言补齐（R-11 字面） ---------- */
+
+test('SEC-092 落盘缓存与数据目录不含完整 sub_id 与订阅 URL（仅哈希与掩码）', async (t) => {
+  const ctx = await setupContent(t, { withBob: true });
+  const panel = await ctx.addAndSync();
+  await ctx.subscribe(panel.id, 'alice@example.com');
+  await ctx.subscribe(panel.id, 'bob@example.com');
+  await apiCall(ctx.service, 'POST', `/panels/${panel.id}/sync`, {});
+  const cacheDir = path.join(ctx.dataDir, 'cache');
+  assert.ok(fs.existsSync(cacheDir), '同步后应有缓存目录');
+  const cacheFiles = fs.readdirSync(cacheDir).filter((name) => name.endsWith('.json'));
+  assert.equal(cacheFiles.length, 1);
+  const cacheText = fs.readFileSync(path.join(cacheDir, cacheFiles[0]), 'utf8');
+  const parsed = JSON.parse(cacheText);
+  assert.ok(Array.isArray(parsed.snapshot?.clients) && parsed.snapshot.clients.length === 2);
+  assert.ok(parsed.snapshot.clients.every((item) => typeof item.subIdHash === 'string' && item.subIdHash.length === 64));
+  assert.ok(parsed.snapshot.clients.every((item) => item.subIdMasked.includes('*')));
+  assert.ok(parsed.snapshot.clients.every((item) => !Object.hasOwn(item, 'subId')));
+  const diskText = ctx.dataDirText();
+  for (const secret of [ALICE_SUB_ID, BOB_SUB_ID, '/sub/', `${BASE_URL}/sub`, CONTENT_BODY_A, PANEL_TOKEN, CREDENTIAL_KEY]) {
+    assert.equal(diskText.includes(secret), false, `落盘文件泄露 ${secret.slice(0, 16)}…`);
+    assert.equal(cacheText.includes(secret), false, `缓存文件泄露 ${secret.slice(0, 16)}…`);
+  }
+  const stat = fs.statSync(path.join(cacheDir, cacheFiles[0]));
+  assert.equal(stat.mode & 0o777, 0o600, '缓存文件应为 0600');
+});
+
+test('SEC-093 恶意 sub_id 端到端被拒：零 /sub/ 请求、零内容写入，不影响已有映射', async (t) => {
+  const ctx = await setupContent(t, { withBob: true });
+  const panel = await ctx.addAndSync();
+  // 先为 bob 建立正常映射
+  const bob = await ctx.subscribe(panel.id, 'bob@example.com');
+  assert.equal(bob.data.contentSynced, true);
+  const bobSubscriptionId = bob.data.mapping.subscriptionId;
+  const bobContent = ctx.fake.state.subscriptions[0].content;
+  const writesBefore = ctx.contentWrites().length;
+  const createsBefore = ctx.fake.state.subCalls.filter((call) => call.method === 'create').length;
+
+  const malicious = [
+    '../../panel/api/inbounds/list',
+    'a/b?x=1#y',
+    'x'.repeat(65),
+    'a b',
+    'a%2fb',
+    '..',
+  ];
+  for (const bad of malicious) {
+    ctx.backend.changeSubId('alice@example.com', bad);
+    await apiCall(ctx.service, 'POST', `/panels/${panel.id}/sync`, {});
+    const mapped = await ctx.subscribe(panel.id, 'alice@example.com');
+    assert.equal(mapped.status, 200, JSON.stringify(mapped.data));
+    assert.equal(mapped.data.mapping.status, 'synced');
+    assert.equal(mapped.data.contentSynced, false, `恶意 sub_id 应被拒：${bad}`);
+    assert.equal(mapped.data.contentError.code, 'sub_id_invalid');
+    assert.ok(mapped.data.contentError.message.length <= 14);
+    assert.equal(JSON.stringify(mapped.data).includes(bad), false, '响应不得回显恶意 sub_id');
+  }
+  // 全程零 /sub/ 请求、内容写入计数不变、仅新建 alice 一条订阅（无内容）
+  assert.equal(ctx.backend.subRequests.some((item) => /(\.\.|%2f|inbounds\/list)/i.test(item.url)), false);
+  assert.equal(ctx.backend.subRequests.some((item) => item.url.includes('xxx')), false);
+  assert.equal(ctx.contentWrites().length, writesBefore);
+  assert.equal(ctx.fake.state.subCalls.filter((call) => call.method === 'create').length, createsBefore + 1);
+  const aliceCreate = ctx.fake.state.subCalls
+    .filter((call) => call.method === 'create')
+    .map((call) => call.input)
+    .find((input) => input.name.includes('alice'));
+  assert.equal(aliceCreate.source, 'local');
+  assert.equal(Object.hasOwn(aliceCreate, 'content'), false);
+  // bob 的映射与订阅内容不受影响
+  assert.equal(ctx.fake.state.subscriptions.find((item) => item.id === bobSubscriptionId).content, bobContent);
+  const bobAfter = await ctx.getClient(panel.id, 'bob@example.com');
+  assert.equal(bobAfter.contentSynced, true);
+  // KV 与日志不含恶意 sub_id
+  const kvText = JSON.stringify([...ctx.fake.state.kv.entries()]);
+  const logsText = JSON.stringify(ctx.fake.state.logs);
+  for (const bad of malicious) {
+    assert.equal(kvText.includes(bad), false);
+    assert.equal(logsText.includes(bad), false);
+  }
+  // 恢复合法 sub_id 后可正常同步
+  ctx.backend.changeSubId('alice@example.com', 'alice-sub-restored-01');
+  const restored = await ctx.subscribe(panel.id, 'alice@example.com');
+  assert.equal(restored.data.contentSynced, true);
+});
+
+test('SEC-094 credentialKey 样例在 KV / 日志 / 落盘 / 错误回显全路径不出现', async (t) => {
+  const ctx = await setupContent(t);
+  const panel = await ctx.addAndSync();
+  await ctx.subscribe(panel.id, 'alice@example.com');
+  const responses = [];
+  // 错误路径 1：错误 Token → 401
+  await apiCall(ctx.service, 'PUT', `/panels/${panel.id}`, { authType: 'token', apiToken: 'wrong-token' });
+  responses.push(await apiCall(ctx.service, 'POST', `/panels/${panel.id}/test`, {}));
+  assert.equal(responses.at(-1).status, 401);
+  await apiCall(ctx.service, 'PUT', `/panels/${panel.id}`, { authType: 'token', apiToken: PANEL_TOKEN });
+  // 错误路径 2：凭据密钥被更换 → 409 credential_key_mismatch
+  ctx.fake.state.config.credentialKey = 'another-credential-key-sample';
+  await ctx.service.configChanged(ctx.fake.host);
+  responses.push(await apiCall(ctx.service, 'POST', `/panels/${panel.id}/test`, {}));
+  assert.equal(responses.at(-1).status, 409);
+  assert.equal(responses.at(-1).data.error.code, 'credential_key_mismatch');
+  ctx.fake.state.config.credentialKey = CREDENTIAL_KEY;
+  await ctx.service.configChanged(ctx.fake.host);
+  // 正常路径响应
+  responses.push(await apiCall(ctx.service, 'GET', '/panels'));
+  responses.push(await apiCall(ctx.service, 'GET', '/meta'));
+  responses.push(await apiCall(ctx.service, 'GET', '/clients'));
+
+  const secrets = [CREDENTIAL_KEY, 'another-credential-key-sample'];
+  const kvText = JSON.stringify([...ctx.fake.state.kv.entries()]);
+  assert.ok(kvText.includes('"iv"') && kvText.includes('"tag"'), '面板凭据应为密文');
+  const logsText = JSON.stringify(ctx.fake.state.logs);
+  const diskText = ctx.dataDirText();
+  const responseText = JSON.stringify(responses.map((item) => item.data));
+  for (const secret of secrets) {
+    assert.equal(kvText.includes(secret), false, `KV 泄露凭据密钥 ${secret.slice(0, 8)}…`);
+    assert.equal(logsText.includes(secret), false, `日志泄露凭据密钥 ${secret.slice(0, 8)}…`);
+    assert.equal(diskText.includes(secret), false, `落盘泄露凭据密钥 ${secret.slice(0, 8)}…`);
+    assert.equal(responseText.includes(secret), false, `响应泄露凭据密钥 ${secret.slice(0, 8)}…`);
+  }
+  // 错误路径 3：缺少凭据密钥 → config_required（独立实例）
+  const ctx2 = await setupContent(t, { config: { credentialKey: '' } });
+  const missing = await apiCall(ctx2.service, 'POST', '/panels', {
+    name: 'p',
+    baseUrl: BASE_URL,
+    authType: 'token',
+    apiToken: PANEL_TOKEN,
+  });
+  assert.equal(missing.status, 409);
+  assert.equal(missing.data.error.code, 'config_required');
+  assert.equal(JSON.stringify(missing.data).includes(CREDENTIAL_KEY), false);
 });
