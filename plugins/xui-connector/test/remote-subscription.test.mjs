@@ -651,12 +651,13 @@ test('MG-071/072 migrate：v0.3.1 形态补 mode=local、幂等、零网络、�
   const panelRecord = fake.state.kv.get('panel:p_0123456789abcdef');
   assert.equal(Object.hasOwn(panelRecord, 'subscriptionMode'), false, 'migrate 不写面板记录');
   // 读侧缺省：面板缺字段读作 remote（MG-072），映射缺字段读作 local
-  const service = createService({ host: fake.host, dataDir: fs.mkdtempSync(path.join(os.tmpdir(), 'xui-mg-')) });
+  const mgDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xui-mg-'));
+  t.after(() => fs.rmSync(mgDataDir, { recursive: true, force: true }));
+  const service = createService({ host: fake.host, dataDir: mgDataDir });
   await service.activate();
   const panels = await apiCall(service, 'GET', '/panels');
   assert.equal(panels.data.items[0].subscriptionMode, 'remote');
   await service.deactivate();
-  fs.rmSync(path.join(os.tmpdir(), 'xui-mg-'), { recursive: true, force: true });
   // 空映射集：无操作
   const empty = createFakeHost({});
   const emptyResult = await migrate(empty.host, { from: 1, to: 2 });
