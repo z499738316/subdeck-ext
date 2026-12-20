@@ -1,6 +1,6 @@
 /* 插件常量与默认配置。 */
 export const PLUGIN_ID = 'xui-connector';
-export const PLUGIN_VERSION = '0.4.0';
+export const PLUGIN_VERSION = '0.4.1';
 
 export const DEFAULT_TIMEOUT_MS = 10000;
 export const MAX_TIMEOUT_MS = 30000;
@@ -62,9 +62,15 @@ export const SUBSCRIPTION_CONTENT_WRITABLE = true;
  * - UA 为固定常量，拉取请求不带任何面板凭据头。
  */
 export const SUBSCRIPTION_PATH = '/sub';
+/**
+ * 远程订阅实时抓取（裁决 06-decision-01 / S-1）：remote 映射创建、地址更新与转为远程时写入 noCache:true，
+ * 订阅输出每次访问实时抓取面板地址、内容严格跟随面板（不再依赖 triggerSync 清缓存——生产实证 triggerSync 只清
+ * 聚合引用快照，不清引擎侧按地址的远程抓取缓存）。转本地内容时显式写回 noCache:false；local 模式从不携带。
+ */
+export const REMOTE_NO_CACHE = true;
 export const MAX_CONTENT_BYTES = 1024 * 1024;
 export const CONTENT_FETCH_TIMEOUT_MS = 10000;
-export const SUB_FETCH_USER_AGENT = 'Subdeck-xui-connector/0.4.0';
+export const SUB_FETCH_USER_AGENT = 'Subdeck-xui-connector/0.4.1';
 
 /**
  * 内容同步失败原因：固定枚举 + 固定文案（不含订阅地址、完整 sub_id、响应正文、凭据），

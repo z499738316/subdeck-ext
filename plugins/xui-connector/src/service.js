@@ -14,6 +14,7 @@ import {
   SUBSCRIPTION_MODE_LOCAL,
   PANEL_SUBSCRIPTION_MODE_DEFAULT,
   MAPPING_SUBSCRIPTION_MODE_DEFAULT,
+  REMOTE_NO_CACHE,
   PANEL_STATUS,
   SYNC_STATUS,
   SYNC_INTERVAL_MS,
@@ -110,8 +111,8 @@ function contentNoteOf(mode, contentSynced, contentError, refreshRequested = fal
         : `远程订阅未更新：${reason}。映射保持原状，可稍后重试。`;
     }
     return refreshRequested
-      ? '远程订阅地址已就绪，已请求 Subdeck 刷新（内容新鲜度由 Subdeck 缓存策略决定）。'
-      : '远程订阅地址已写入 Subdeck，内容由 Subdeck 按地址自行获取。';
+      ? '远程订阅地址已写入（实时抓取），并已请求 Subdeck 刷新。'
+      : '远程订阅地址已写入 Subdeck（实时抓取），内容由 Subdeck 每次访问按地址获取。';
   }
   if (contentSynced) return '订阅内容已同步至 Subdeck 本地订阅。';
   const reason = contentError?.message || CONTENT_ERRORS.not_synced;
@@ -1194,7 +1195,8 @@ export function createService(options) {
 
   /**
    * 远程映射的刷新请求（R-17/R-28）：先读投影核对 source==='remote' 与存在性，
-   * 再对映射登记的 subscriptionId 发起一次 triggerSync（清引用内容快照，下一次公开访问按 url 重抓）。
+   * 再对映射登记的 subscriptionId 发起一次 triggerSync（只清空引用该订阅的聚合内容快照；
+   * 普通订阅的实时抓取由写入 noCache:true 保证——生产实证 triggerSync 不清引擎侧按地址的远程抓取缓存）。
    */
   async function triggerSubscriptionRefresh(panel, mapping) {
     const at = toIso(now());
@@ -1441,7 +1443,7 @@ export function createService(options) {
       }
       const subIdChanged = !mapping || mapping.subIdHash !== client.subIdHash;
       if (isCreate || !existingSub) {
-        // 创建 / 显式重建（R-17 第一种情形）：恰四键，无 content。
+        // 创建 / 显式重建（R-17 第一种情形）：恰五键（noCache:true = 实时抓取，裁决 06-decision-01），无 content。
         // D-2：宿主拒绝地址（invalid_params：本地/私网字面量、userinfo 等）→ 固定原因 host_rejected_url + 引导，
         // 不回显地址；其它宿主错误按既有映射抛出。创建失败发生在任何 KV 写入之前，无半写状态。
         try {
@@ -1450,6 +1452,7 @@ export function createService(options) {
             enabled: Boolean(client.enable),
             source: SUBSCRIPTION_MODE_REMOTE,
             url,
+            noCache: REMOTE_NO_CACHE,
           });
         } catch (error) {
           const mapped = mapHostError(error);
@@ -1477,16 +1480,31 @@ export function createService(options) {
           };
           switchFailed = 'sub_modified';
         } else {
-          const needUrlWrite = isModeSwitch || subIdChanged || mappingBaseStale(mapping, panel);
-          if (needUrlWrite) {
+          // R-10：与 local 分支一致，显式刷新先把订阅启停对齐客户端启用状态（v0.4.0 remote 分支遗漏，
+          // 导致「客户端恢复后经显式刷新再启用」不生效）；对齐返回的投影带最新 revision，供地址写入 CAS 使用。
+          const aligned = await setSubscriptionEnabled(mapping.subscriptionId, Boolean(client.enable));
+          if (!aligned) {
+            // 对齐期间订阅被删除：按「显式刷新可重建」语义重建（R-17 第一种情形）。
+            subscription = await host.subscriptions.create({
+              name: subName,
+              enabled: Boolean(client.enable),
+              source: SUBSCRIPTION_MODE_REMOTE,
+              url,
+              noCache: REMOTE_NO_CACHE,
+            });
+            urlWritten = true;
+          }
+          const base = aligned;
+          // 地址写入体携带 noCache:true：v0.4.0 建立的远程订阅经一次显式刷新即升级为实时抓取
+          //（地址未变但 noCache 未置时也写一次；宿主同值幂等）。
+          const needUrlWrite = Boolean(aligned)
+            && (isModeSwitch || subIdChanged || mappingBaseStale(mapping, panel) || aligned.noCache !== REMOTE_NO_CACHE);
+          if (aligned && needUrlWrite) {
+            const body = isModeSwitch
+              ? { source: SUBSCRIPTION_MODE_REMOTE, url, content: '', noCache: REMOTE_NO_CACHE } // Q-10：清旧本地内容
+              : { url, noCache: REMOTE_NO_CACHE };
             try {
-              subscription = await host.subscriptions.update(
-                mapping.subscriptionId,
-                isModeSwitch
-                  ? { source: SUBSCRIPTION_MODE_REMOTE, url, content: '' } // Q-10：清旧本地内容
-                  : { url },
-                existingSub.revision,
-              );
+              subscription = await host.subscriptions.update(mapping.subscriptionId, body, base.revision);
               urlWritten = true;
             } catch (error) {
               const mapped = mapHostError(error);
@@ -1494,13 +1512,7 @@ export function createService(options) {
                 // CAS 冲突：重读一次再试（仅核对存在性）；仍失败按失败处理（不半转换）。
                 const again = await fetchSubscription(mapping.subscriptionId);
                 if (again) {
-                  subscription = await host.subscriptions.update(
-                    mapping.subscriptionId,
-                    isModeSwitch
-                      ? { source: SUBSCRIPTION_MODE_REMOTE, url, content: '' }
-                      : { url },
-                    again.revision,
-                  );
+                  subscription = await host.subscriptions.update(mapping.subscriptionId, body, again.revision);
                   urlWritten = true;
                 } else {
                   contentState = {
@@ -1523,8 +1535,8 @@ export function createService(options) {
                 switchFailed = hostContentErrorOf(mapped, timestamp).result.code;
               }
             }
-          } else {
-            subscription = existingSub; // 地址已对齐：不写宿主（宿主同值幂等）
+          } else if (aligned) {
+            subscription = aligned; // 地址与 noCache 均已对齐：不写宿主（宿主同值幂等）
           }
           if (subscription && !contentState) {
             contentState = {
@@ -1573,7 +1585,8 @@ export function createService(options) {
             try {
               const updated = await host.subscriptions.update(
                 mapping.subscriptionId,
-                { source: SUBSCRIPTION_MODE_LOCAL, content: contentOutcome.content, url: '' },
+                // Q-10 + 06-decision-01：清含 sub_id 的地址，并把远程时期的 noCache 显式写回 false（不留两态）
+                { source: SUBSCRIPTION_MODE_LOCAL, content: contentOutcome.content, url: '', noCache: false },
                 subscription.revision,
               );
               subscription = updated;
@@ -1585,7 +1598,7 @@ export function createService(options) {
                 if (again && again.source === SUBSCRIPTION_MODE_LOCAL) {
                   const updated = await host.subscriptions.update(
                     mapping.subscriptionId,
-                    { source: SUBSCRIPTION_MODE_LOCAL, content: contentOutcome.content, url: '' },
+                    { source: SUBSCRIPTION_MODE_LOCAL, content: contentOutcome.content, url: '', noCache: false },
                     again.revision,
                   );
                   subscription = updated;

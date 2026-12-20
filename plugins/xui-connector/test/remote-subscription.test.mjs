@@ -120,7 +120,7 @@ async function setup(t, {
 
 /* ---------- AC-01 远程模式（默认）创建映射 ---------- */
 
-test('RM-010 remote 默认创建：create 入参恰四键、url=订阅地址+/sub/+白名单 subId（端口分离 host 不同）、零代拉零刷新', async (t) => {
+test('RM-010 remote 默认创建：create 入参恰五键（含 noCache:true）、url=订阅地址+/sub/+白名单 subId（端口分离 host 不同）、零代拉零刷新', async (t) => {
   const ctx = await setup(t); // 面板不显式设模式 → 读作 remote
   await ctx.resync();
   const mapped = await ctx.subscribe('alice@example.com');
@@ -128,9 +128,10 @@ test('RM-010 remote 默认创建：create 入参恰四键、url=订阅地址+/su
   const creates = ctx.fake.state.subCalls.filter((call) => call.method === 'create');
   assert.equal(creates.length, 1);
   const input = creates[0].input;
-  assert.deepEqual(Object.keys(input).sort(), ['enabled', 'name', 'source', 'url']);
+  assert.deepEqual(Object.keys(input).sort(), ['enabled', 'name', 'noCache', 'source', 'url']);
   assert.equal(input.source, 'remote');
   assert.equal(input.enabled, true);
+  assert.equal(input.noCache, true, '06-decision-01：远程订阅实时抓取');
   const url = new URL(input.url);
   assert.equal(input.url, `${SUB_BASE}/sub/${SUB_ID_A}`);
   assert.equal(url.host, new URL(SUB_BASE).host, 'url host 取订阅内容地址（≠面板 API 域名）');
@@ -139,7 +140,7 @@ test('RM-010 remote 默认创建：create 入参恰四键、url=订阅地址+/su
   assert.equal(url.hash, '');
   assert.equal(url.username, '');
   assert.equal(Object.hasOwn(input, 'content'), false);
-  for (const key of ['ua', 'mergeSources', 'noCache', 'noFlow', 'subUserinfo', 'process']) {
+  for (const key of ['ua', 'mergeSources', 'noFlow', 'subUserinfo', 'process']) {
     assert.equal(Object.hasOwn(input, key), false, `不应携带 ${key}`);
   }
   // 零代拉：任意 base 的 /sub/ 请求均为零（含面板 base 与订阅 base）
@@ -257,7 +258,7 @@ test('NM-023 补填订阅内容地址后再创建 → 按 RM-010 成立', async 
 
 /* ---------- AC-03 sub_id 变化 ---------- */
 
-test('SC-030/031 subId 变化→待同步（零写入零刷新）；显式刷新→update 恰 {url}、CAS、写入后恰一次 triggerSync', async (t) => {
+test('SC-030/031 subId 变化→待同步（零写入零刷新）；显式刷新→update 恰 {url,noCache:true}、CAS、写入后恰一次 triggerSync', async (t) => {
   const ctx = await setup(t);
   await ctx.resync();
   const mapped = await ctx.subscribe('alice@example.com');
@@ -281,7 +282,8 @@ test('SC-030/031 subId 变化→待同步（零写入零刷新）；显式刷新
   assert.equal(refreshed.status, 200, JSON.stringify(refreshed.data));
   const updateCalls = ctx.hostWrites().filter((call) => call.method === 'update');
   assert.equal(updateCalls.length, 1);
-  assert.deepEqual(Object.keys(updateCalls[0].input), ['url']);
+  assert.deepEqual(Object.keys(updateCalls[0].input).sort(), ['noCache', 'url']);
+  assert.equal(updateCalls[0].input.noCache, true);
   assert.equal(updateCalls[0].input.url, `${SUB_BASE}/sub/${newSubId}`);
   assert.ok(updateCalls[0].input.url.startsWith(`${SUB_BASE}/sub/`));
   assert.equal(typeof updateCalls[0].expectedRevision, 'string');
@@ -497,9 +499,11 @@ test('MC-060 remote→local：后台同步不改模式照常刷新请求；显�
   assert.equal(converted.status, 200, JSON.stringify(converted.data));
   const updateCalls = ctx.hostWrites().filter((call) => call.method === 'update');
   assert.equal(updateCalls.length, 1);
-  assert.deepEqual(Object.keys(updateCalls[0].input).sort(), ['content', 'source', 'url']);
+  assert.deepEqual(Object.keys(updateCalls[0].input).sort(), ['content', 'noCache', 'source', 'url']);
   assert.equal(updateCalls[0].input.source, 'local');
   assert.equal(updateCalls[0].input.url, '', '含 sub_id 的地址从宿主记录移除');
+  assert.equal(updateCalls[0].input.noCache, false, '远程时期的 noCache 显式写回 false');
+  assert.equal(ctx.fake.state.subscriptions[0].noCache, false);
   assert.equal(updateCalls[0].input.content, CONTENT_B);
   assert.equal(ctx.fake.state.subscriptions[0].url, '', '替身记录 url 已清空');
   assert.equal(ctx.fake.state.subscriptions[0].content, CONTENT_B);
@@ -530,10 +534,12 @@ test('MC-061 local→remote：显式刷新单次 update（source+url+content 空
   assert.equal(converted.status, 200, JSON.stringify(converted.data));
   const updateCalls = ctx.hostWrites().filter((call) => call.method === 'update');
   assert.equal(updateCalls.length, 1);
-  assert.deepEqual(Object.keys(updateCalls[0].input).sort(), ['content', 'source', 'url']);
+  assert.deepEqual(Object.keys(updateCalls[0].input).sort(), ['content', 'noCache', 'source', 'url']);
   assert.equal(updateCalls[0].input.source, 'remote');
   assert.equal(updateCalls[0].input.url, `${SUB_BASE}/sub/${SUB_ID_A}`);
   assert.equal(updateCalls[0].input.content, '', '旧本地内容显式清空（Q-10 裁决）');
+  assert.equal(updateCalls[0].input.noCache, true, '转为远程即实时抓取');
+  assert.equal(ctx.fake.state.subscriptions[0].noCache, true);
   assert.equal(ctx.fake.state.subscriptions[0].content, '');
   assert.equal(ctx.fake.state.subscriptions[0].source, 'remote');
   assert.equal(converted.data.mapping.subscriptionMode, 'remote');
@@ -686,9 +692,9 @@ test('MG-070/S-080 manifest 与版本常量（静态）', () => {
   const manifest = JSON.parse(fs.readFileSync(new URL('../plugin.json', import.meta.url), 'utf8'));
   const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
   const lock = JSON.parse(fs.readFileSync(new URL('../package-lock.json', import.meta.url), 'utf8'));
-  assert.equal(manifest.version, '0.4.0');
-  assert.equal(pkg.version, '0.4.0');
-  assert.equal(lock.version, '0.4.0');
+  assert.equal(manifest.version, '0.4.1');
+  assert.equal(pkg.version, '0.4.1');
+  assert.equal(lock.version, '0.4.1');
   assert.equal(manifest.dataVersion, 2);
   assert.equal(manifest.compatibility.subdeck, '>=4.26.0');
   assert.equal(manifest.permissions.hostApi.length, 7);
@@ -832,15 +838,20 @@ test('SEC-110/111/113/114/115/116 全链路不包含与写入目标约束', asyn
   // SEC-114：写负载键白名单（按模式与路径）
   for (const call of ctx.fake.state.subCalls) {
     if (call.method === 'create') {
-      assert.deepEqual(Object.keys(call.input).sort(), ['enabled', 'name', 'source', 'url']);
+      assert.deepEqual(Object.keys(call.input).sort(), ['enabled', 'name', 'noCache', 'source', 'url']);
       assert.equal(call.input.source, 'remote');
+      assert.equal(call.input.noCache, true);
     } else if (call.method === 'update') {
       const keys = Object.keys(call.input).sort();
       assert.ok(
-        JSON.stringify(keys) === JSON.stringify(['url'])
-          || JSON.stringify(keys) === JSON.stringify(['content', 'source', 'url']),
+        JSON.stringify(keys) === JSON.stringify(['enabled'])
+          || JSON.stringify(keys) === JSON.stringify(['noCache', 'url'])
+          || JSON.stringify(keys) === JSON.stringify(['content', 'noCache', 'source', 'url']),
         `update 键超出白名单：${keys}`,
       );
+      if (Object.hasOwn(call.input, 'noCache')) {
+        assert.equal(call.input.noCache, call.input.source !== 'local', 'noCache 仅在 remote 写入体为 true');
+      }
     } else if (call.method === 'triggerSync') {
       assert.deepEqual(Object.keys(call.input), ['id']);
     }
@@ -1127,5 +1138,144 @@ test('A-2 映射模式缺失（缺字段读作 local）编辑后仍走 v0.3.1 �
     assert.equal(ctx.fake.state.subscriptions.length, 1, '不新建订阅');
     const panels = await apiCall(ctx.service, 'GET', '/panels');
     assert.equal(panels.data.items[0].subscriptionMode, 'remote', '视图按缺省读作 remote（不猜测为 local）');
+  }
+});
+
+/* ---------- noCache 返工（v0.4.1，裁决 06-decision-01）---------- */
+
+test('NC-1 v0.4.0 建立的远程订阅（无 noCache）：地址未变，显式刷新也写一次 {url,noCache:true} 升级为实时抓取；之后幂等', async (t) => {
+  const ctx = await setup(t);
+  await ctx.resync();
+  const mapped = await ctx.subscribe('alice@example.com');
+  const subId = mapped.data.mapping.subscriptionId;
+  // 模拟 v0.4.0 形态：宿主记录无 noCache
+  ctx.fake.state.subscriptions[0].noCache = false;
+  const projection = await ctx.fake.host.subscriptions.get(subId);
+  assert.equal(projection.noCache, false);
+  const updatesBefore = ctx.hostWrites().filter((call) => call.method === 'update').length;
+
+  // 地址未变（subId/地址前缀均未变化），仅 noCache 未置 → 写入一次
+  const upgraded = await ctx.subscribe('alice@example.com');
+  assert.equal(upgraded.status, 200, JSON.stringify(upgraded.data));
+  assert.equal(upgraded.data.contentSynced, true);
+  const updates = ctx.hostWrites().filter((call) => call.method === 'update');
+  assert.equal(updates.length, updatesBefore + 1, '应恰写入一次');
+  assert.deepEqual(Object.keys(updates.at(-1).input).sort(), ['noCache', 'url']);
+  assert.equal(updates.at(-1).input.noCache, true);
+  assert.equal(updates.at(-1).input.url, `${SUB_BASE}/sub/${SUB_ID_A}`);
+  assert.equal(ctx.fake.state.subscriptions[0].noCache, true);
+  assert.equal(ctx.fake.state.subscriptions[0].source, 'remote');
+
+  // 再次显式刷新：地址与 noCache 均已对齐 → 不写宿主（同值幂等），但按 AC-03.2 仍追加一次刷新请求
+  const again = await ctx.subscribe('alice@example.com');
+  assert.equal(again.status, 200);
+  assert.equal(ctx.hostWrites().filter((call) => call.method === 'update').length, updatesBefore + 1, '幂等：不再写');
+  assert.equal(ctx.triggerCalls().length, 2, '两次显式刷新各恰一次');
+});
+
+test('NC-2 local 模式写入体从不携带 noCache（零变化）；转 local 后不再携带（显式 false）', async (t) => {
+  const ctx = await setup(t, { panelMode: 'local' });
+  await ctx.resync();
+  const mapped = await ctx.subscribe('alice@example.com');
+  assert.equal(mapped.data.mapping.subscriptionMode, 'local');
+  // local 创建体：无 noCache 键
+  const creates = ctx.fake.state.subCalls.filter((call) => call.method === 'create');
+  assert.equal(Object.hasOwn(creates[0].input, 'noCache'), false);
+  // local 同步轮内容刷新：update 恰 {content}
+  ctx.backend.setSubscriptionBody('alice@example.com', CONTENT_B);
+  await ctx.resync();
+  const contentUpdates = ctx.fake.state.subCalls.filter((call) => call.method === 'update');
+  assert.ok(contentUpdates.length >= 1);
+  for (const call of contentUpdates) {
+    assert.deepEqual(Object.keys(call.input), ['content']);
+  }
+  // 转 remote（noCache:true）→ 再转 local：写入体显式 noCache:false，宿主记录不残留
+  await apiCall(ctx.service, 'PUT', `/panels/${ctx.getPanel().id}`, { subscriptionMode: 'remote' });
+  const toRemote = await ctx.subscribe('alice@example.com');
+  assert.equal(toRemote.data.mapping.subscriptionMode, 'remote');
+  assert.equal(ctx.fake.state.subscriptions[0].noCache, true);
+  await apiCall(ctx.service, 'PUT', `/panels/${ctx.getPanel().id}`, { subscriptionMode: 'local' });
+  const toLocal = await ctx.subscribe('alice@example.com');
+  assert.equal(toLocal.data.mapping.subscriptionMode, 'local');
+  const last = ctx.fake.state.subCalls.filter((call) => call.method === 'update').at(-1);
+  assert.deepEqual(Object.keys(last.input).sort(), ['content', 'noCache', 'source', 'url']);
+  assert.equal(last.input.noCache, false);
+  assert.equal(ctx.fake.state.subscriptions[0].noCache, false, '宿主记录不再携带 noCache');
+  assert.equal(ctx.fake.state.subscriptions[0].source, 'local');
+});
+
+test('R-10 remote 显式刷新对齐订阅启停：客户端恢复启用后一次显式刷新即再启用（v0.4.0 遗漏修正）', async (t) => {
+  const ctx = await setup(t);
+  await ctx.resync();
+  const mapped = await ctx.subscribe('alice@example.com');
+  const subId = mapped.data.mapping.subscriptionId;
+  assert.equal(ctx.fake.state.subscriptions[0].enabled, true);
+  // 客户端停用 → 同步 → 插件停用订阅（autoDisabled）
+  ctx.backend.disableClient('alice@example.com');
+  await ctx.resync();
+  assert.equal(ctx.fake.state.subscriptions[0].enabled, false);
+  // 客户端恢复启用（不经同步）→ 直接显式刷新：应再启用
+  for (const inbound of ctx.backend.inbounds) {
+    const settings = typeof inbound.settings === 'string' ? JSON.parse(inbound.settings) : inbound.settings;
+    for (const item of settings.clients) {
+      if (item.email === 'alice@example.com') item.enable = true;
+    }
+    inbound.settings = settings;
+  }
+  const refreshed = await ctx.subscribe('alice@example.com');
+  assert.equal(refreshed.status, 200, JSON.stringify(refreshed.data));
+  assert.equal(ctx.fake.state.subscriptions[0].enabled, true, '一次显式刷新即再启用');
+  assert.equal(refreshed.data.mapping.subscriptionEnabled, true);
+  assert.equal(refreshed.data.mapping.autoDisabled, false);
+  // 写入序列：同步轮 {enabled:false}（随客户端停用）+ 显式刷新 {enabled:true}（启停对齐）；地址/noCache 未变 → 零地址写入
+  const updates = ctx.fake.state.subCalls.filter((call) => call.method === 'update');
+  assert.deepEqual(updates.map((call) => Object.keys(call.input).sort()), [['enabled'], ['enabled']]);
+  assert.deepEqual(updates.map((call) => call.input.enabled), [false, true]);
+  assert.equal(ctx.fake.state.subscriptions[0].url, `${SUB_BASE}/sub/${SUB_ID_A}`, '地址未改写');
+  assert.equal(ctx.fake.state.subscriptions[0].id, subId, '订阅 ID 不变');
+  // 反向：客户端停用后显式刷新 → 订阅停用
+  ctx.backend.disableClient('alice@example.com');
+  const disabled = await ctx.subscribe('alice@example.com');
+  assert.equal(disabled.status, 200);
+  assert.equal(ctx.fake.state.subscriptions[0].enabled, false);
+});
+
+test('R-10 CAS 边界：启停对齐与地址写入连续两次冲突 → 如实失败不静默返回旧值；对齐期间订阅被删 → 按显式刷新重建', async (t) => {
+  // 连续冲突（update 前两次都 revision_conflict）→ setSubscriptionEnabled 抛出 → 显式刷新返回 409
+  {
+    const ctx = await setup(t, { failSubscriptionMethods: { update: (n) => (n <= 2 ? 'revision_conflict' : false) } });
+    await ctx.resync();
+    await ctx.subscribe('alice@example.com');
+    ctx.backend.changeSubId('alice@example.com', 'alice-r10-a-00001');
+    const res = await ctx.subscribe('alice@example.com');
+    assert.equal(res.status, 409, JSON.stringify(res.data));
+    assert.equal(res.data.error.code, 'revision_conflict', '不静默返回旧值');
+    assert.equal(ctx.fake.state.subscriptions[0].url, `${SUB_BASE}/sub/${SUB_ID_A}`, '地址未被改写');
+  }
+  // 对齐期间订阅被删除（首次 get 后、启停写入前消失）：显式刷新按 remote 重建
+  {
+    let ctxRef = null;
+    const ctx = await setup(t, {
+      failSubscriptionMethods: {
+        update: (n) => {
+          if (n === 1) {
+            ctxRef.fake.state.subscriptions.length = 0;
+            return 'revision_conflict';
+          }
+          return false;
+        },
+      },
+    });
+    ctxRef = ctx;
+    await ctx.resync();
+    const first = await ctx.subscribe('alice@example.com');
+    ctx.backend.disableClient('alice@example.com');
+    const rebuilt = await ctx.subscribe('alice@example.com');
+    assert.equal(rebuilt.status, 200, JSON.stringify(rebuilt.data));
+    assert.equal(ctx.fake.state.subscriptions.length, 1, '重建一条');
+    assert.notEqual(rebuilt.data.mapping.subscriptionId, first.data.mapping.subscriptionId);
+    const creates = ctx.fake.state.subCalls.filter((call) => call.method === 'create');
+    assert.equal(creates.at(-1).input.noCache, true);
+    assert.equal(creates.at(-1).input.enabled, false, '重建时启用状态与（已停用的）客户端一致');
   }
 });

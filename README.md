@@ -20,7 +20,7 @@ Sub-Deck 扩展与插件仓库，用于承载：
 | `docs/coding-standards.md` | 插件编码、安全与测试规范 |
 | `templates/plugin-template/` | 新插件模板 |
 | `scripts/` | 插件脚手架、manifest 校验、全量测试运行器 |
-| `plugins/xui-connector/` | 3x-ui 管理连接器插件（0.4.0，多面板/节点/客户端/订阅映射：远程订阅默认、本地内容回退） |
+| `plugins/xui-connector/` | 3x-ui 管理连接器插件（0.4.1，多面板/节点/客户端/订阅映射：远程订阅默认（实时抓取）、本地内容回退） |
 | `plugins/workbuddy-adapter/` | WorkBuddy 适配器插件半成品（账号池/OAuth/额度/调度/对外 Key；公共入口与流式网关待宿主平台接入） |
 
 ## 命令
@@ -36,4 +36,4 @@ npm run new-plugin -- --id my-plugin --name "我的插件" --type connector
 
 在 Subdeck 插件管理页从 Git 仓库（本仓库 + 路径 `plugins/<id>` + 分支/Tag/Commit）或上传打包文件安装。插件运行在 Subdeck 现有容器内的独立 Node 子进程，不新建容器；权限、配置、日志与更新由宿主统一管理。
 
-宿主能力说明：宿主 4.26.0 起 `host.v1` 订阅 API 支持写入订阅内容/来源（`subscriptions.content.write`）；`plugins/xui-connector` v0.4.0 起订阅映射默认远程订阅（插件写入来源与地址，内容由 Subdeck 按地址获取），本地内容为回退模式。
+宿主能力说明：宿主 4.26.0 起 `host.v1` 订阅 API 支持写入订阅内容/来源（`subscriptions.content.write`）；`plugins/xui-connector` v0.4.0 起订阅映射默认远程订阅（插件写入来源与地址，内容由 Subdeck 按地址获取；v0.4.1 起写入 noCache 实时抓取），本地内容为回退模式。

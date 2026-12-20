@@ -531,7 +531,7 @@ function tableNode(columns, rows) {
 }
 
 /** 订阅单元格：未映射 / 处理中 / 内容已同步 / 内容未同步（02 §4 四态；最多 1 枚徽标，不显示地址与内容）。 */
-const REMOTE_BADGE_TITLE = '内容由 Subdeck 按订阅地址获取，新鲜度取决于 Subdeck 缓存策略';
+const REMOTE_BADGE_TITLE = '远程订阅输出实时抓取面板（noCache），内容严格跟随面板';
 
 function panelModeOf(panel) {
   return panel?.subscriptionMode === 'local' ? 'local' : 'remote';
@@ -1509,7 +1509,7 @@ function openPanelModal(panel = null) {
       h(
         'p',
         { class: 'muted small full' },
-        '面板凭据会使用插件配置中的“凭据加密密钥”加密保存，不会回显。内网地址需要插件拥有访问内网权限；自签 HTTPS 证书不受支持。远程订阅的内容由 Subdeck 自行获取，新鲜度取决于 Subdeck 的缓存策略，插件不承诺实时。',
+        '面板凭据会使用插件配置中的“凭据加密密钥”加密保存，不会回显。内网地址需要插件拥有访问内网权限；自签 HTTPS 证书不受支持。远程订阅输出实时抓取面板（noCache），内容严格跟随面板；每次订阅访问会请求一次面板订阅地址。',
       ),
     ),
     h('div', { class: 'modal-foot' }, cancel, submit),

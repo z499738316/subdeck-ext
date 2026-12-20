@@ -5,8 +5,8 @@ Subdeck Ext 是 Subdeck 的插件扩展仓库，承载插件包（`plugins/<id>/
 ## 当前状态
 
 - 插件宿主 L2（`host.v1`：安装、启停、升级、配置、日志、插件管理页、`/plugins/<id>` 内容框 iframe、`/plugin-api/<id>/*`、白名单宿主 API）由主仓库 Subdeck 实现；权威契约见 Subdeck 仓库 `docs/plugin-host.md`、`docs/api-reference.md`、`contracts/openapi.json`（宿主 4.26.0 已发布：HOST_API_TOKENS 共 11 个，含 `subscriptions.content.write`）。本仓库负责插件包、开发规范与模板工具。
-- 已落地插件：`plugins/xui-connector/`（3x-ui 管理连接器，v0.4.0：订阅映射默认远程订阅（写入来源与地址，内容由 Subdeck 按地址获取），本地内容为回退模式）；`plugins/workbuddy-adapter/`（WorkBuddy 适配器预研半成品：账号池/加密存储/OAuth 与登录态导入/Token 刷新/积分与模型同步/调度与冷却/会话亲和/对外 API Key/UI 已实现，公共插件路由与流式网关待宿主平台能力接入，见其 README）。
-- 已知宿主边界：`host.v1` 订阅 API 已支持写入内容/来源（`subscriptions.content.write`，内容上限 4 MiB）；`subscriptions.triggerSync` 不主动抓取远程地址，只清空引用该订阅的聚合内容快照（订阅输出为「访问时 + 缓存」模型，缓存清除后下一次公开访问按地址重抓）；插件尚无公共 HTTP 路由、流式响应与 `host.http.stream`，WorkBuddy 对外 OpenAI 网关数据面留作接口与 501 占位。
+- 已落地插件：`plugins/xui-connector/`（3x-ui 管理连接器，v0.4.1：订阅映射默认远程订阅（写入来源、地址与 noCache，远程订阅输出实时抓取面板），本地内容为回退模式）；`plugins/workbuddy-adapter/`（WorkBuddy 适配器预研半成品：账号池/加密存储/OAuth 与登录态导入/Token 刷新/积分与模型同步/调度与冷却/会话亲和/对外 API Key/UI 已实现，公共插件路由与流式网关待宿主平台能力接入，见其 README）。
+- 已知宿主边界：`host.v1` 订阅 API 已支持写入内容/来源（`subscriptions.content.write`，内容上限 4 MiB）；`subscriptions.triggerSync` 不主动抓取远程地址，只清空引用该订阅的聚合内容快照，不清除引擎侧按地址的远程抓取缓存（普通订阅公开输出在引擎缓存 TTL 内不反映面板变更；需写入 `noCache:true` 才实时抓取——xui-connector v0.4.1 据此对远程订阅写入 noCache）；插件尚无公共 HTTP 路由、流式响应与 `host.http.stream`，WorkBuddy 对外 OpenAI 网关数据面留作接口与 501 占位。
 - 插件开发规范以 `docs/plugin-development-guide.md` 为准；`docs/plugin-system-requirements.md` 为产品需求基线，技术契约与宿主冲突时以宿主为准并同步修正本仓库文档。
 
 ## 插件包形态（约定）
