@@ -321,6 +321,7 @@ export function createService(options) {
     return sha256Hex(
       JSON.stringify([
         panel.baseUrl,
+        panel.subscriptionBaseUrl || '',
         creds.authType,
         creds.apiToken || '',
         creds.username || '',
@@ -336,6 +337,7 @@ export function createService(options) {
     if (!fresh && cached && cached.sig === sig) return cached.client;
     const client = createXuiClient({
       baseUrl: panel.baseUrl,
+      subscriptionBaseUrl: panel.subscriptionBaseUrl || '',
       credentials: creds,
       timeoutMs: config.defaultTimeoutMs,
       httpRequest,
@@ -499,6 +501,7 @@ export function createService(options) {
       id: panel.id,
       name: panel.name,
       baseUrl: panel.baseUrl,
+      subscriptionBaseUrl: panel.subscriptionBaseUrl || '',
       authType: panel.authType,
       region: panel.region || '',
       note: panel.note || '',
@@ -549,6 +552,7 @@ export function createService(options) {
       id,
       name: fields.name,
       baseUrl: fields.baseUrl,
+      subscriptionBaseUrl: fields.subscriptionBaseUrl || '',
       authType: fields.authType,
       region: fields.region || '',
       note: fields.note || '',
@@ -620,14 +624,22 @@ export function createService(options) {
 
     const baseUrlChanged =
       fields.baseUrl !== undefined && fields.baseUrl !== existing.baseUrl;
-    if (credsChanged || baseUrlChanged) {
-      await store.saveSecret(config.credentialKey, existing.id, credentials);
+    const subscriptionBaseUrlChanged =
+      fields.subscriptionBaseUrl !== undefined
+      && fields.subscriptionBaseUrl !== (existing.subscriptionBaseUrl || '');
+    if (credsChanged || baseUrlChanged || subscriptionBaseUrlChanged) {
+      if (credsChanged || baseUrlChanged) {
+        await store.saveSecret(config.credentialKey, existing.id, credentials);
+      }
       invalidateSession(existing.id);
     }
     const next = {
       ...existing,
       ...(fields.name !== undefined ? { name: fields.name } : {}),
       ...(fields.baseUrl !== undefined ? { baseUrl: fields.baseUrl } : {}),
+      ...(fields.subscriptionBaseUrl !== undefined
+        ? { subscriptionBaseUrl: fields.subscriptionBaseUrl }
+        : {}),
       ...(fields.region !== undefined ? { region: fields.region } : {}),
       ...(fields.note !== undefined ? { note: fields.note } : {}),
       ...(fields.enabled !== undefined ? { enabled: fields.enabled } : {}),

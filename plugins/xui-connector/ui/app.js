@@ -642,7 +642,10 @@ function renderPanelRows() {
     if (state.filters.panelStatus === 'online' && panel.lastStatus !== 'online') return false;
     if (state.filters.panelStatus === 'offline' && panel.lastStatus === 'online') return false;
     if (!keyword) return true;
-    return [panel.name, panel.baseUrl, panel.region, panel.note].join(' ').toLowerCase().includes(keyword);
+    return [panel.name, panel.baseUrl, panel.subscriptionBaseUrl || '', panel.region, panel.note]
+      .join(' ')
+      .toLowerCase()
+      .includes(keyword);
   });
   if (state.panels.length === 0) {
     return emptyState('还没有 3x-ui 面板', '添加第一个面板后即可同步节点与客户端。', '+ 添加面板', () => openPanelModal());
@@ -665,7 +668,15 @@ function renderPanelRows() {
           `v${panel.version || '?'} · ${panel.flavor === 'v3' ? '3.x API' : panel.flavor === 'legacy' ? '旧版 API' : '未探测'}`,
         ),
       ),
-      h('td', {}, h('div', { class: 'mono', text: panel.baseUrl }), panel.region ? h('div', { class: 'cell-sub', text: panel.region }) : null),
+      h(
+        'td',
+        {},
+        h('div', { class: 'mono', text: panel.baseUrl }),
+        panel.subscriptionBaseUrl
+          ? h('div', { class: 'cell-sub', text: `订阅内容地址 ${panel.subscriptionBaseUrl}` })
+          : null,
+        panel.region ? h('div', { class: 'cell-sub', text: panel.region }) : null,
+      ),
       h('td', { text: String(panel.stats.nodes) }),
       h('td', { text: String(panel.stats.clients) }),
       h('td', {}, h('div', { text: formatTime(panel.lastSyncAt) }), panel.lastError ? h('div', { class: 'cell-sub', text: panel.lastError.message }) : null),
@@ -1157,13 +1168,13 @@ function showModal({ title, subtitle = '', wide = false, content }) {
   return { setError, modal };
 }
 
-function field(label, control, { full = false, help } = {}) {
+function field(label, control, { full = false, help, helpId } = {}) {
   return h(
     'div',
     { class: `field${full ? ' full' : ''}` },
     h('label', {}, label),
     control,
-    help ? h('span', { class: 'help', text: help }) : null,
+    help ? h('span', { class: 'help', text: help, ...(helpId ? { id: helpId } : {}) }) : null,
   );
 }
 
@@ -1218,6 +1229,15 @@ function openPanelModal(panel = null) {
     required: true,
     maxlength: 500,
     placeholder: 'https://panel.example.com:2053 或 http://内网地址:2053/路径',
+  });
+  const subBaseUrlInput = h('input', {
+    class: 'input',
+    name: 'subscriptionBaseUrl',
+    value: panel?.subscriptionBaseUrl || '',
+    maxlength: 500,
+    autocomplete: 'off',
+    placeholder: '选填：订阅端口与面板不同时填写，如 https://sub.example.com:2096',
+    'aria-describedby': 'help-subscription-base-url',
   });
   const authSelect = h(
     'select',
@@ -1291,6 +1311,11 @@ function openPanelModal(panel = null) {
       { class: 'form-grid' },
       field('面板名称', nameInput, { required: true }),
       field('面板地址', urlInput, { required: true }),
+      field('订阅内容地址（选填，端口与面板不同时填写）', subBaseUrlInput, {
+        full: true,
+        help: '留空时按「面板地址 + 默认订阅路径」拉取订阅内容；填写后仅订阅内容从该地址拉取，面板 API 仍使用面板地址。',
+        helpId: 'help-subscription-base-url',
+      }),
       field('认证方式', authSelect),
       field('地区 / 标签', regionInput),
       authFields,
@@ -1323,6 +1348,7 @@ function openPanelModal(panel = null) {
     const payload = {
       name: nameInput.value.trim(),
       baseUrl: urlInput.value.trim(),
+      subscriptionBaseUrl: subBaseUrlInput.value.trim(),
       authType: authSelect.value,
       region: regionInput.value.trim(),
       note: noteInput.value.trim(),

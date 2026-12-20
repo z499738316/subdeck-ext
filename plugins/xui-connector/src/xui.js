@@ -73,6 +73,21 @@ export function validatePanelFields(raw, { partial = false, existing = null } = 
     }
   }
 
+  // 可选：订阅内容拉取地址（面板 web 端口与订阅端口分离的面板填写）；空串/空白/null 等同未设置。
+  // 与 baseUrl 同规格校验（同一信任级：管理员配置，非面板返回数据）。
+  if (raw.subscriptionBaseUrl !== undefined) {
+    const rawSub = raw.subscriptionBaseUrl;
+    if (rawSub === null || (typeof rawSub === 'string' && rawSub.trim() === '')) {
+      out.subscriptionBaseUrl = '';
+    } else {
+      try {
+        out.subscriptionBaseUrl = normalizeBaseUrl(rawSub, { label: '订阅内容地址' });
+      } catch (err) {
+        fieldErrors.push({ field: 'subscriptionBaseUrl', message: err.message });
+      }
+    }
+  }
+
   if (!partial || raw.region !== undefined) {
     if (raw.region !== undefined && raw.region !== null && raw.region !== '') {
       const region = String(raw.region).trim();
@@ -154,24 +169,28 @@ export function validatePanelFields(raw, { partial = false, existing = null } = 
   return out;
 }
 
-export function normalizeBaseUrl(raw) {
-  if (typeof raw !== 'string') throw badRequest('面板地址不能为空');
+/**
+ * 面板地址 / 订阅内容地址共用校验：http/https、允许路径、禁凭据/查询串/片段/非 http 协议。
+ * label 仅用于错误文案中的字段名。
+ */
+export function normalizeBaseUrl(raw, { label = '面板地址' } = {}) {
+  if (typeof raw !== 'string') throw badRequest(`${label}不能为空`);
   const text = raw.trim();
-  if (!text || text.length > MAX_URL_LENGTH) throw badRequest('面板地址长度无效');
-  if (CONTROL_PATTERN.test(text)) throw badRequest('面板地址包含非法字符');
+  if (!text || text.length > MAX_URL_LENGTH) throw badRequest(`${label}长度无效`);
+  if (CONTROL_PATTERN.test(text)) throw badRequest(`${label}包含非法字符`);
   let url;
   try {
     url = new URL(text);
   } catch {
-    throw badRequest('面板地址格式无效');
+    throw badRequest(`${label}格式无效`);
   }
   if (url.protocol !== 'http:' && url.protocol !== 'https:') {
-    throw badRequest('面板地址仅支持 http/https');
+    throw badRequest(`${label}仅支持 http/https`);
   }
-  if (url.username || url.password) throw badRequest('面板地址不能包含账号密码');
-  if (url.search || url.hash) throw badRequest('面板地址不能包含查询串或片段');
+  if (url.username || url.password) throw badRequest(`${label}不能包含账号密码`);
+  if (url.search || url.hash) throw badRequest(`${label}不能包含查询串或片段`);
   const pathname = url.pathname.replace(/\/+$/, '');
-  if (pathname.includes('..') || pathname.includes('//')) throw badRequest('面板路径无效');
+  if (pathname.includes('..') || pathname.includes('//')) throw badRequest(`${label}路径无效`);
   return `${url.protocol}//${url.host}${pathname}`;
 }
 
@@ -191,7 +210,8 @@ const SUB_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
  * 集中构造订阅内容拉取 URL（安全红线 R-01）：
  * - sub_id 必须匹配 ^[A-Za-z0-9_-]{1,64}$，不满足即拒绝（不发起请求）；
  * - 订阅路径为常量 SUBSCRIPTION_PATH（禁止使用面板返回的 subURI/绝对订阅地址/外部代理地址）；
- * - 拼接后用 new URL() 解析并断言 protocol/host（含端口）与面板 base 完全相等；
+ * - 拼接后用 new URL() 解析并断言 protocol/host（含端口）与「本次拉取所用 base」完全相等
+ *   （面板 base，或管理员为该面板配置的订阅内容地址；两者同为管理员配置、写入前已归一化校验）；
  * - 禁止 new URL(面板提供的值, base) 形式；解析失败一律转固定文案 ApiError，不回显原始 URL。
  */
 export function buildSubscriptionUrl(baseUrl, subId) {
@@ -528,6 +548,7 @@ function redactPanelMessage(msg) {
 
 export function createXuiClient({
   baseUrl,
+  subscriptionBaseUrl = '',
   credentials,
   timeoutMs = DEFAULT_TIMEOUT_MS,
   httpRequest,
@@ -535,6 +556,16 @@ export function createXuiClient({
 }) {
   if (typeof httpRequest !== 'function') throw new Error('httpRequest is required');
   const base = normalizeBaseUrl(baseUrl);
+  // 订阅内容拉取所用 base：未设置时与面板 base 相同；设置时重新归一化校验，
+  // 非法存量值回退面板 base（绝不向未经校验的 origin 发请求）。面板 API/登录/探测始终使用 base。
+  let subscriptionBase = base;
+  if (typeof subscriptionBaseUrl === 'string' && subscriptionBaseUrl.trim()) {
+    try {
+      subscriptionBase = normalizeBaseUrl(subscriptionBaseUrl, { label: '订阅内容地址' });
+    } catch {
+      subscriptionBase = base;
+    }
+  }
   const timeout = Math.min(
     MAX_TIMEOUT_MS,
     Math.max(MIN_TIMEOUT_MS, Number(timeoutMs) || DEFAULT_TIMEOUT_MS),
@@ -575,12 +606,12 @@ export function createXuiClient({
     return match[2] !== undefined ? `${match[1]}=${match[2]}` : `3x-ui=${match[1]}`;
   }
 
-  async function sendHttp(method, path, { headers = {}, body, timeoutOverride } = {}) {
+  async function sendHttp(method, path, { headers = {}, body, timeoutOverride, url = null } = {}) {
     const reqHeaders = { accept: 'application/json', ...headers };
     let text;
     try {
       const response = await httpRequest({
-        url: `${base}${path}`,
+        url: url || `${base}${path}`,
         method,
         headers: reqHeaders,
         ...(body !== undefined ? { body: typeof body === 'string' ? body : JSON.stringify(body) } : {}),
@@ -730,18 +761,21 @@ export function createXuiClient({
   /**
    * 拉取面板订阅内容（安全红线 R-02/R-03）：
    * - 请求头只允许 accept 与固定常量 user-agent，不携带 Authorization/Cookie/x-csrf-token，不触发登录；
-   * - URL 由 buildSubscriptionUrl 集中构造（白名单 sub_id + 常量路径 + origin 断言）；
+   * - URL 由 buildSubscriptionUrl 集中构造（白名单 sub_id + 常量路径 + 与本次拉取所用 base 的 origin 断言）；
+   *   base = 管理员配置的订阅内容地址（未设置时为面板 base）；
    * - 只返回原始 { status, text }，由调用方判定完整成功响应后才能进入写入流程。
    */
   async function fetchSubscriptionContent(subId, { timeoutMs } = {}) {
-    const url = buildSubscriptionUrl(base, subId);
-    const path = url.startsWith(base) ? url.slice(base.length) : null;
-    if (!path) throw new ApiError(502, 'fetch_failed', '面板订阅内容拉取失败');
+    const url = buildSubscriptionUrl(subscriptionBase, subId);
+    if (!url.startsWith(`${subscriptionBase}${SUBSCRIPTION_PATH}/`)) {
+      throw new ApiError(502, 'fetch_failed', '面板订阅内容拉取失败');
+    }
     const override = Math.min(
       MAX_TIMEOUT_MS,
       Math.max(MIN_TIMEOUT_MS, Number(timeoutMs) || DEFAULT_TIMEOUT_MS),
     );
-    const res = await sendHttp('GET', path, {
+    const res = await sendHttp('GET', '', {
+      url,
       headers: { accept: 'text/plain, */*', 'user-agent': SUB_FETCH_USER_AGENT },
       timeoutOverride: override,
     });

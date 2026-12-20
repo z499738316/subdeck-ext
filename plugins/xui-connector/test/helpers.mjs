@@ -426,7 +426,12 @@ export function createXuiBackend({
   subPath = '/sub',
   subscriptionMode = 'ok',
   subscriptionBody = null,
+  // 订阅内容端点所在 base（忠实还原「面板端口 / 订阅端口分离」的面板）：
+  // 未设置时与面板 base 相同；设置时面板 base 下的 /sub/ 返回 404，仅 subscriptionBaseUrl 下的 /sub/ 提供内容。
+  subscriptionBaseUrl = null,
 } = {}) {
+  const subBase = subscriptionBaseUrl || baseUrl;
+  const isRead = (req) => ['GET', 'HEAD'].includes(String(req.method || 'GET').toUpperCase());
   const inbounds = [];
   const stats = new Map(); // `${inboundId}:${email}` -> {up, down}
   let nextInboundId = 1;
@@ -622,12 +627,25 @@ export function createXuiBackend({
 
   async function handle(req) {
     calls.push(clone(req));
-    if (!req.url.startsWith(baseUrl)) return text(404, 'wrong base');
-    const path = req.url.slice(baseUrl.length).split('?')[0];
     const method = String(req.method || 'GET').toUpperCase();
+    if (!req.url.startsWith(baseUrl)) {
+      // 端口分离的面板：订阅内容只在 subscriptionBaseUrl 下提供
+      if (
+        subscriptionBaseUrl
+        && req.url.startsWith(`${subBase}${subPath}/`)
+        && isRead(req)
+      ) {
+        const result = handleSubscription(req, req.url.slice(subBase.length).split('?')[0]);
+        return result || text(404, 'not found');
+      }
+      return text(404, 'wrong base');
+    }
+    const path = req.url.slice(baseUrl.length).split('?')[0];
     const segments = path.split('/').filter(Boolean).map((item) => decodeURIComponent(item));
 
-    if (path.startsWith(`${subPath}/`) && ['GET', 'HEAD'].includes(method)) {
+    if (path.startsWith(`${subPath}/`) && isRead(req)) {
+      // 面板端口不提供订阅内容（端口分离时与生产一致返回 404）
+      if (subscriptionBaseUrl) return text(404, 'not found');
       const result = handleSubscription(req, path);
       return result || text(404, 'not found');
     }
@@ -842,7 +860,8 @@ export function createXuiBackend({
       }
       return failure('Wrong username or password');
     }
-    if (path && path.startsWith(`${subPath}/`) && ['GET', 'HEAD'].includes(String(req.method || 'GET').toUpperCase())) {
+    // 记录所有命中订阅路径的请求（无论落在面板 base 还是订阅 base），供「拉取走哪个 base / 不带凭据」断言
+    if (new URL(req.url).pathname.startsWith(`${subPath}/`) && isRead(req)) {
       subRequests.push({ url: clone(req.url), headers: clone(req.headers || {}) });
     }
     return handle(req);

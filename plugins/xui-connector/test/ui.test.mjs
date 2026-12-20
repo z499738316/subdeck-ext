@@ -144,3 +144,17 @@ test('返工 F-4：握手只接受宿主父窗口消息；编辑/绑定响应兼
   const tolerant = js.match(/result\.mapping \|\| result\.client\?\.mapping/g) || [];
   assert.equal(tolerant.length, 2, '编辑弹窗与绑定弹窗各应有一处');
 });
+
+test('v0.3.0 面板表单含可选「订阅内容地址」输入，列表仅在设置时显示一行小字；页面不拼接订阅路径', () => {
+  const js = read('ui/app.js');
+  assert.ok(js.includes("name: 'subscriptionBaseUrl'"));
+  assert.ok(js.includes('订阅内容地址（选填，端口与面板不同时填写）'));
+  assert.ok(js.includes('订阅内容地址 ${panel.subscriptionBaseUrl}'));
+  // 提交时始终携带（空串 = 清除/未设置），编辑态预填
+  assert.ok(js.includes('subscriptionBaseUrl: subBaseUrlInput.value.trim()'));
+  assert.ok(js.includes("value: panel?.subscriptionBaseUrl || ''"));
+  // 帮助文案带 aria-describedby 关联；页面仍不出现 /sub/ 拼接
+  assert.ok(js.includes("'aria-describedby': 'help-subscription-base-url'"));
+  assert.ok(js.includes('helpId'));
+  assert.doesNotMatch(js, /\/sub\//);
+});

@@ -1,6 +1,6 @@
 /* 插件常量与默认配置。 */
 export const PLUGIN_ID = 'xui-connector';
-export const PLUGIN_VERSION = '0.2.0';
+export const PLUGIN_VERSION = '0.3.0';
 
 export const DEFAULT_TIMEOUT_MS = 10000;
 export const MAX_TIMEOUT_MS = 30000;
@@ -45,6 +45,7 @@ export const SUBSCRIPTION_CONTENT_WRITABLE = true;
 /**
  * 订阅内容拉取与写入边界：
  * - 订阅端点路径为常量（不取面板返回的 subURI/绝对地址），实际 URL 由 buildSubscriptionUrl 集中构造；
+ *   拉取所用 base 为面板记录的 subscriptionBaseUrl（管理员可选配置，端口分离的面板使用），未设置时为面板 base；
  * - 插件侧内容写入上限 1 MiB（UTF-8 字节），达到或超过即不写入并如实标注（宿主硬上限为 4 MiB，1 MiB 仅为通道分界）；
  * - 拉取超时独立且不超过面板请求超时；
  * - UA 为固定常量，拉取请求不带任何面板凭据头。
@@ -52,7 +53,7 @@ export const SUBSCRIPTION_CONTENT_WRITABLE = true;
 export const SUBSCRIPTION_PATH = '/sub';
 export const MAX_CONTENT_BYTES = 1024 * 1024;
 export const CONTENT_FETCH_TIMEOUT_MS = 10000;
-export const SUB_FETCH_USER_AGENT = 'Subdeck-xui-connector/0.2.0';
+export const SUB_FETCH_USER_AGENT = 'Subdeck-xui-connector/0.3.0';
 
 /**
  * 内容同步失败原因：固定枚举 + 固定文案（不含订阅地址、完整 sub_id、响应正文、凭据），

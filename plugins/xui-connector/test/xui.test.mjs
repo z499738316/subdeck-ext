@@ -417,3 +417,93 @@ test('R-06 subIdIndexFromInbounds：emailKey → 完整 sub_id 仅内存索引',
   assert.equal(snapshot.clients[0].subIdHash.length, 64);
   assert.ok(snapshot.clients[0].subIdMasked.includes('*'));
 });
+
+/* ---------- v0.3.0：每面板可选订阅内容拉取地址 ---------- */
+
+test('v0.3.0 validatePanelFields：subscriptionBaseUrl 与 baseUrl 同规格校验，空值等同未设置', () => {
+  const base = { name: 'p', baseUrl: 'https://panel.example.com:51022/web', authType: 'token', apiToken: 't' };
+  // 合法：归一化（去尾斜杠、保留路径）
+  assert.equal(
+    validatePanelFields({ ...base, subscriptionBaseUrl: ' https://sub.example.com:2096/sub-root/ ' }).subscriptionBaseUrl,
+    'https://sub.example.com:2096/sub-root',
+  );
+  // 未提供：不输出该字段
+  assert.equal(Object.hasOwn(validatePanelFields(base), 'subscriptionBaseUrl'), false);
+  // 空串 / 空白 / null → ''
+  for (const empty of ['', '  ', null]) {
+    assert.equal(validatePanelFields({ ...base, subscriptionBaseUrl: empty }).subscriptionBaseUrl, '');
+  }
+  // 非法：定位到 subscriptionBaseUrl 字段，文案不回显输入
+  for (const bad of [
+    'https://u:p@sub.example.com:2096',
+    'https://sub.example.com:2096/?a=1',
+    'https://sub.example.com:2096/#x',
+    'ftp://sub.example.com:2096',
+    'https://sub.example.com:2096/a..b',
+  ]) {
+    assert.throws(
+      () => validatePanelFields({ ...base, subscriptionBaseUrl: bad }),
+      (error) =>
+        error.code === 'validation_failed'
+        && error.extra.fieldErrors.some((item) => item.field === 'subscriptionBaseUrl' && item.message.startsWith('订阅内容地址'))
+        && !JSON.stringify(error.extra).includes('u:p'),
+    );
+  }
+  // 非字符串（数字/对象）→ 拒绝
+  assert.throws(
+    () => validatePanelFields({ ...base, subscriptionBaseUrl: 123 }),
+    (error) => error.extra.fieldErrors.some((item) => item.field === 'subscriptionBaseUrl'),
+  );
+});
+
+test('v0.3.0 buildSubscriptionUrl：以传入的拉取 base 构造并做 origin 断言（订阅端口分离）', () => {
+  assert.equal(
+    buildSubscriptionUrl('https://sub.example.com:2096', 'abc123'),
+    'https://sub.example.com:2096/sub/abc123',
+  );
+  assert.equal(
+    buildSubscriptionUrl('https://sub.example.com:2096/root/', 'abc123'),
+    'https://sub.example.com:2096/root/sub/abc123',
+  );
+  // 非法 sub_id 在任意 base 下都拒绝
+  assert.throws(() => buildSubscriptionUrl('https://sub.example.com:2096', '../x'), /sub_id 无效/);
+  assert.throws(() => buildSubscriptionUrl('https://sub.example.com:2096', 'a'.repeat(65)), /sub_id 无效/);
+});
+
+test('v0.3.0 createXuiClient：subscriptionBaseUrl 只影响订阅内容拉取；面板 API/登录仍走面板 base；非法存量值回退', async () => {
+  const calls = [];
+  const httpRequest = async (req) => {
+    calls.push(req);
+    if (new URL(req.url).pathname.startsWith('/sub/')) {
+      return { status: 200, headers: { 'content-type': 'text/plain' }, body: 'vless://a@www.example.com:443#n' };
+    }
+    return { status: 200, headers: {}, body: JSON.stringify({ success: true, msg: '', obj: [] }) };
+  };
+  const creds = { authType: 'token', apiToken: 'tok-unit' };
+  const client = createXuiClient({
+    baseUrl: 'https://panel.example.com:51022/web',
+    subscriptionBaseUrl: 'https://sub.example.com:2096',
+    credentials: creds,
+    httpRequest,
+  });
+  const content = await client.fetchSubscriptionContent('abc123');
+  assert.equal(content.status, 200);
+  assert.equal(calls.at(-1).url, 'https://sub.example.com:2096/sub/abc123');
+  assert.equal(calls.at(-1).method, 'GET');
+  assert.deepEqual(Object.keys(calls.at(-1).headers).sort(), ['accept', 'user-agent']);
+  await client.listInbounds();
+  assert.equal(calls.at(-1).url, 'https://panel.example.com:51022/web/panel/api/inbounds/list');
+  assert.equal(calls.at(-1).headers.authorization, 'Bearer tok-unit');
+
+  // 非法存量值 / 空值：回退面板 base（不向未校验 origin 发请求）
+  for (const value of ['ftp://sub.example.com:2096', 'https://u:p@sub.example.com:2096', '', '   ', undefined, 123]) {
+    const fallback = createXuiClient({
+      baseUrl: 'https://panel.example.com:51022/web',
+      subscriptionBaseUrl: value,
+      credentials: creds,
+      httpRequest,
+    });
+    await fallback.fetchSubscriptionContent('abc123');
+    assert.equal(calls.at(-1).url, 'https://panel.example.com:51022/web/sub/abc123', `回退失败：${String(value)}`);
+  }
+});
