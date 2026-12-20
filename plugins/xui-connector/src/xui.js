@@ -73,6 +73,16 @@ export function validatePanelFields(raw, { partial = false, existing = null } = 
     }
   }
 
+  // 可选：订阅模式（R-27 闭集枚举 remote/local，缺省 remote）；脏值 422。
+  if (raw.subscriptionMode !== undefined) {
+    const mode = raw.subscriptionMode;
+    if (mode !== 'remote' && mode !== 'local') {
+      fieldErrors.push({ field: 'subscriptionMode', message: '订阅模式仅支持 remote / local' });
+    } else {
+      out.subscriptionMode = mode;
+    }
+  }
+
   // 可选：订阅内容拉取地址（面板 web 端口与订阅端口分离的面板填写）；空串/空白/null 等同未设置。
   // 与 baseUrl 同规格校验（同一信任级：管理员配置，非面板返回数据）。
   if (raw.subscriptionBaseUrl !== undefined) {
@@ -191,7 +201,10 @@ export function normalizeBaseUrl(raw, { label = '面板地址' } = {}) {
   if (url.search || url.hash) throw badRequest(`${label}不能包含查询串或片段`);
   const pathname = url.pathname.replace(/\/+$/, '');
   if (pathname.includes('..') || pathname.includes('//')) throw badRequest(`${label}路径无效`);
-  return `${url.protocol}//${url.host}${pathname}`;
+  // 主机名去尾点（与宿主读取投影 hostOf 的归一化一致；替身对齐前提，见 03-dev）
+  const hostname = url.hostname.toLowerCase().replace(/\.$/, '');
+  const host = url.port ? `${hostname}:${url.port}` : hostname;
+  return `${url.protocol}//${host}${pathname}`;
 }
 
 export function validateEmail(raw) {

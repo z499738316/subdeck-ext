@@ -45,6 +45,7 @@ async function setup(t, { backendOptions = {} } = {}) {
     return apiCall(service, 'POST', '/panels', {
       name: '端口分离面板',
       baseUrl: BASE_URL,
+      subscriptionMode: 'local', // 既有套件前置：显式本地内容模式（不依赖默认值）
       authType: 'token',
       apiToken: PANEL_TOKEN,
       ...extra,

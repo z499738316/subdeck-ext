@@ -67,7 +67,7 @@ test('AC-07 内容同步状态展示：四态文案、重试入口、过时文�
   assert.doesNotMatch(js, /待宿主|只开放订阅名称|内容同步待宿主支持/);
   // 订阅名不可变提示与新帮助文案
   assert.ok(js.includes('创建后不可修改'));
-  assert.ok(js.includes('创建后自动建立订阅并同步内容'));
+  assert.ok(js.includes('创建后自动建立订阅映射')); // v0.4.0：help 改为模式中立文案
   // 徽标/反馈区分
   for (const needle of ['订阅已创建，内容已同步', '订阅映射已更新，内容已同步', '但内容未同步：']) {
     assert.ok(js.includes(needle), `app.js 缺少反馈文案 ${needle}`);
@@ -148,7 +148,7 @@ test('返工 F-4：握手只接受宿主父窗口消息；编辑/绑定响应兼
 test('v0.3.0 面板表单含可选「订阅内容地址」输入，列表仅在设置时显示一行小字；页面不拼接订阅路径', () => {
   const js = read('ui/app.js');
   assert.ok(js.includes("name: 'subscriptionBaseUrl'"));
-  assert.ok(js.includes('订阅内容地址（选填，端口与面板不同时填写）'));
+  assert.ok(js.includes('订阅内容地址（选填）')); // v0.4.0：标签随模式切换（本地内容态）
   assert.ok(js.includes('订阅内容地址 ${panel.subscriptionBaseUrl}'));
   // 提交时始终携带（空串 = 清除/未设置），编辑态预填
   assert.ok(js.includes('subscriptionBaseUrl: subBaseUrlInput.value.trim()'));
@@ -157,4 +157,29 @@ test('v0.3.0 面板表单含可选「订阅内容地址」输入，列表仅在�
   assert.ok(js.includes("'aria-describedby': 'help-subscription-base-url'"));
   assert.ok(js.includes('helpId'));
   assert.doesNotMatch(js, /\/sub\//);
+});
+
+test('v0.4.0 远程订阅模式 UI：模式卡片、远程三态、转换按钮、缺地址引导与脱敏', () => {
+  const js = read('ui/app.js');
+  const css = read('ui/styles.css');
+  // 面板表单：订阅模式选择卡片与文案
+  for (const needle of ['订阅模式', '远程订阅（默认）', '内网面板选此项', '已有映射保持原模式', "role: 'group', 'aria-label': '订阅模式'"]) {
+    assert.ok(js.includes(needle), `app.js 缺少 ${needle}`);
+  }
+  // 订阅单元格远程三态与提示
+  for (const needle of ['远程订阅', '远程订阅 · 待同步', '远程订阅 · 刷新失败', '已请求刷新', '配置面板', '该面板未配置订阅内容地址，无法建立远程订阅']) {
+    assert.ok(js.includes(needle), `app.js 缺少 ${needle}`);
+  }
+  // 行主按钮与反馈
+  for (const needle of ['转为远程订阅', '转为本地内容', '转换中…', '已请求 Subdeck 刷新', '订阅刷新请求失败', '创建后自动建立订阅映射']) {
+    assert.ok(js.includes(needle), `app.js 缺少 ${needle}`);
+  }
+  // remote 行不再使用「刷新内容」语义（仅 local 保留）
+  assert.ok(js.includes("mode === 'local'"));
+  // 警示样式
+  assert.match(css, /\.field \.help\.warn/);
+  assert.match(css, /\.cell-sub \.warn/);
+  // 页面不出现订阅地址拼接 / sub_id 形态
+  assert.doesNotMatch(js, /\/sub\//);
+  assert.doesNotMatch(js, /subIdMasked \+|subscriptionUrl/);
 });

@@ -400,6 +400,10 @@ tbody tr:hover td {
   overflow-wrap: anywhere;
 }
 
+.cell-sub .warn {
+  color: var(--warn);
+}
+
 .actions {
   display: flex;
   gap: 6px;
@@ -667,6 +671,10 @@ tbody tr:hover td {
   border-radius: 10px;
   padding: 8px 10px;
   white-space: pre-wrap;
+}
+
+.field .help.warn {
+  color: var(--warn);
 }
 
 .field-error {

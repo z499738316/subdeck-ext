@@ -89,6 +89,7 @@ async function setupContent(t, {
     const res = await apiCall(service, 'POST', '/panels', {
       name: '日本面板',
       baseUrl: BASE_URL,
+      subscriptionMode: 'local', // 既有套件前置：显式本地内容模式（不依赖默认值）
       authType: 'token',
       apiToken: PANEL_TOKEN,
       ...overrides,

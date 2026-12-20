@@ -8,7 +8,7 @@ import { CACHE_MAX_BYTES } from './constants.js';
 const PANEL_ID_PATTERN = /^p_[a-f0-9]{16}$/;
 const EMAIL_KEY_PATTERN = /^[a-f0-9]{64}$/;
 const PANEL_KEY_PATTERN = /^panel:(p_[a-f0-9]{16})$/;
-const MAPPING_KEY_PATTERN = /^mapping:(p_[a-f0-9]{16}):([a-f0-9]{64})$/;
+export const MAPPING_KEY_PATTERN = /^mapping:(p_[a-f0-9]{16}):([a-f0-9]{64})$/;
 const SALT_KEY = 'crypto:salt';
 
 export function panelKey(id) {

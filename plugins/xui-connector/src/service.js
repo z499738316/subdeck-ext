@@ -10,6 +10,10 @@ import {
   MAX_CONTENT_BYTES,
   CONTENT_FETCH_TIMEOUT_MS,
   CONTENT_ERRORS,
+  SUBSCRIPTION_MODE_REMOTE,
+  SUBSCRIPTION_MODE_LOCAL,
+  PANEL_SUBSCRIPTION_MODE_DEFAULT,
+  MAPPING_SUBSCRIPTION_MODE_DEFAULT,
   PANEL_STATUS,
   SYNC_STATUS,
   SYNC_INTERVAL_MS,
@@ -29,6 +33,7 @@ import {
 } from './errors.js';
 import { randomId, sha256Hex } from './crypto.js';
 import { createStore } from './storage.js';
+import { normalizeBaseUrl as normalizeSubscriptionBaseOf } from './xui.js';
 import {
   createXuiClient,
   deriveSnapshot,
@@ -44,17 +49,67 @@ import {
   subIdIndexFromInbounds,
   findRawClientConfig,
   buildV3UpdateBody,
+  buildSubscriptionUrl,
 } from './xui.js';
 
 const CONTROL_PATTERN = /[\u0000-\u001f\u007f]/;
 const SUB_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 
+/** 面板订阅模式读取（R-27）：缺字段读作 remote；集合以外脏值返回 null（fail-closed，由调用方处理）。 */
+function panelModeOf(panel) {
+  const value = panel?.subscriptionMode;
+  if (value === undefined || value === null || value === '') return PANEL_SUBSCRIPTION_MODE_DEFAULT;
+  return value === SUBSCRIPTION_MODE_REMOTE || value === SUBSCRIPTION_MODE_LOCAL ? value : null;
+}
+
+/** 映射订阅模式读取（R-27）：缺字段读作 local（migrate 语义）；集合以外脏值返回 null。 */
+function mappingModeOf(mapping) {
+  const value = mapping?.subscriptionMode;
+  if (value === undefined || value === null || value === '') return MAPPING_SUBSCRIPTION_MODE_DEFAULT;
+  return value === SUBSCRIPTION_MODE_REMOTE || value === SUBSCRIPTION_MODE_LOCAL ? value : null;
+}
+
+/** 面板记录的订阅内容地址归一化（remote 模式专用分支，R-26b：不使用 createXuiClient 的回退解析）；非法/未配置返回 null。 */
+function normalizedSubscriptionBase(panel) {
+  const raw = panel?.subscriptionBaseUrl;
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  try {
+    return normalizeSubscriptionBaseOf(raw);
+  } catch {
+    return null;
+  }
+}
+
+/** 订阅内容地址指纹（非敏感：管理员配置的 base，不含 subId；Q-11 采纳项，R-07 已登记例外）。 */
+function baseHashOf(panel) {
+  const base = normalizedSubscriptionBase(panel);
+  return base ? sha256Hex(base) : null;
+}
+
+/** remote 映射的地址前缀是否已与面板现值不一致（Q-11/R-31：标记待同步、停止刷新请求）。 */
+function mappingBaseStale(mapping, panel) {
+  if (mappingModeOf(mapping) !== SUBSCRIPTION_MODE_REMOTE) return false;
+  const current = baseHashOf(panel);
+  if (!current) return true;
+  const recorded = typeof mapping.subscriptionBaseHash === 'string' ? mapping.subscriptionBaseHash : '';
+  return !recorded || recorded !== current;
+}
+
 function contentResultOf(code, at) {
   return { code, message: CONTENT_ERRORS[code] || CONTENT_ERRORS.fetch_failed, at };
 }
 
-function contentNoteOf(contentSynced, contentError, hasMapping = true) {
+function contentNoteOf(mode, contentSynced, contentError, refreshRequested = false, hasMapping = true) {
   if (!hasMapping) return '';
+  if (mode === SUBSCRIPTION_MODE_REMOTE) {
+    if (!contentSynced) {
+      const reason = contentError?.message || CONTENT_ERRORS.not_synced;
+      return `远程订阅刷新请求失败：${reason}。映射已保存，可稍后重试。`;
+    }
+    return refreshRequested
+      ? '远程订阅地址已就绪，已请求 Subdeck 刷新（内容新鲜度由 Subdeck 缓存策略决定）。'
+      : '远程订阅地址已写入 Subdeck，内容由 Subdeck 按地址自行获取。';
+  }
   if (contentSynced) return '订阅内容已同步至 Subdeck 本地订阅。';
   const reason = contentError?.message || CONTENT_ERRORS.not_synced;
   return `订阅内容未同步：${reason}。映射已保存，可稍后重试。`;
@@ -374,9 +429,13 @@ export function createService(options) {
     };
   }
 
-  function computeSyncStatus(client, mapping) {
+  function computeSyncStatus(client, mapping, panel = null) {
     if (!mapping) return SYNC_STATUS.PENDING;
     if (mapping.status === SYNC_STATUS.ORPHANED) return SYNC_STATUS.ORPHANED;
+    // Q-11/R-31：remote 映射的地址前缀与面板现值不一致 → 待同步（地址待更新），停止自动刷新请求。
+    if (panel && mappingModeOf(mapping) === SUBSCRIPTION_MODE_REMOTE && mappingBaseStale(mapping, panel)) {
+      return SYNC_STATUS.PENDING;
+    }
     return mapping.subIdHash === client.subIdHash ? SYNC_STATUS.SYNCED : SYNC_STATUS.PENDING;
   }
 
@@ -407,10 +466,11 @@ export function createService(options) {
     };
   }
 
-  function publicMapping(mapping, client) {
+  function publicMapping(mapping, client, panel = null) {
     if (!mapping) return null;
     return {
-      status: computeSyncStatus(client, mapping),
+      status: computeSyncStatus(client, mapping, panel),
+      subscriptionMode: mappingModeOf(mapping) || MAPPING_SUBSCRIPTION_MODE_DEFAULT,
       subscriptionId: mapping.subscriptionId || null,
       subscriptionName: mapping.subscriptionName || '',
       subscriptionEnabled: mapping.subscriptionEnabled !== false,
@@ -443,8 +503,8 @@ export function createService(options) {
       resetWeekday: client.resetWeekday || 0,
       inboundIds: client.inboundIds || [],
       nodes: client.nodes || [],
-      mapping: publicMapping(mapping, client),
-      syncStatus: computeSyncStatus(client, mapping),
+      mapping: publicMapping(mapping, client, panel),
+      syncStatus: computeSyncStatus(client, mapping, panel),
       ...publicContentOf(mapping),
       lastSyncAt: panel.lastSyncAt || null,
     };
@@ -470,7 +530,7 @@ export function createService(options) {
       resetWeekday: 0,
       inboundIds: [],
       nodes: [],
-      mapping: publicMapping({ ...mapping, status: SYNC_STATUS.ORPHANED }, { subIdHash: mapping.subIdHash }),
+      mapping: publicMapping({ ...mapping, status: SYNC_STATUS.ORPHANED }, { subIdHash: mapping.subIdHash }, panel),
       syncStatus: SYNC_STATUS.ORPHANED,
       ...publicContentOf(mapping),
       lastSyncAt: panel.lastSyncAt || null,
@@ -492,7 +552,7 @@ export function createService(options) {
     let syncedClients = 0;
     let pendingClients = 0;
     for (const client of snapshot.clients) {
-      const status = computeSyncStatus(client, mappingMap.get(client.emailKey));
+      const status = computeSyncStatus(client, mappingMap.get(client.emailKey), panel);
       if (status === SYNC_STATUS.SYNCED) syncedClients += 1;
       else if (status === SYNC_STATUS.PENDING) pendingClients += 1;
     }
@@ -504,6 +564,7 @@ export function createService(options) {
       name: panel.name,
       baseUrl: panel.baseUrl,
       subscriptionBaseUrl: panel.subscriptionBaseUrl || '',
+      subscriptionMode: panelModeOf(panel) || PANEL_SUBSCRIPTION_MODE_DEFAULT,
       authType: panel.authType,
       region: panel.region || '',
       note: panel.note || '',
@@ -555,6 +616,7 @@ export function createService(options) {
       name: fields.name,
       baseUrl: fields.baseUrl,
       subscriptionBaseUrl: fields.subscriptionBaseUrl || '',
+      subscriptionMode: fields.subscriptionMode || PANEL_SUBSCRIPTION_MODE_DEFAULT,
       authType: fields.authType,
       region: fields.region || '',
       note: fields.note || '',
@@ -639,6 +701,7 @@ export function createService(options) {
       ...existing,
       ...(fields.name !== undefined ? { name: fields.name } : {}),
       ...(fields.baseUrl !== undefined ? { baseUrl: fields.baseUrl } : {}),
+      ...(fields.subscriptionMode !== undefined ? { subscriptionMode: fields.subscriptionMode } : {}),
       ...(fields.subscriptionBaseUrl !== undefined
         ? { subscriptionBaseUrl: fields.subscriptionBaseUrl }
         : {}),
@@ -862,6 +925,8 @@ export function createService(options) {
   async function refreshMappingContentAfterEdit(panel, emailKey) {
     const mapping = await store.getMapping(panel.id, emailKey);
     if (!mapping || !mapping.subscriptionId || mapping.status === SYNC_STATUS.ORPHANED) return mapping;
+    // remote 映射：编辑客户端不自动接受 sub_id 变化（A-4），也不代发刷新请求（刷新请求只在同步周期与显式刷新）。
+    if (mappingModeOf(mapping) === SUBSCRIPTION_MODE_REMOTE) return mapping;
     let xuiClient;
     let subId = '';
     try {
@@ -1045,7 +1110,19 @@ export function createService(options) {
    * 的映射；孤立、待同步（sub_id 变化）、停用的映射不自动刷新。
    * 单条失败只影响该条；遇宿主写限流即停止本轮余下刷新。
    */
+  /**
+   * 同步周期内的映射刷新（按模式分流，R-27/R-28）：
+   * - local 模式：v0.3.1 内容刷新路径（拉取 → 形态/上限/指纹 → 写 content）；
+   * - remote 模式：读投影核对 source==='remote'（R-17）后发起 subscriptions.triggerSync 恰一次；
+   *   成功 → contentSynced=true + 最近刷新时间；失败只影响该条；rate_limited 停止本轮余下；
+   * - 模式脏值 / 地址前缀变更（待同步）/ 孤立 / 客户端或订阅停用：一律跳过；后台不改动映射模式（A-2）。
+   * 面板模式脏值：整体跳过本面板的模式驱动刷新（不写宿主、不拉取、不 triggerSync）。
+   */
   async function refreshContentsForPanel(panel, snapshot, subIdIndex, xuiClient) {
+    if (panelModeOf(panel) === null) {
+      log('warn', 'panel subscription mode invalid, refresh skipped', { panelId: panel.id });
+      return { refreshed: 0, failed: 0, rateLimited: false, skippedInvalidMode: true };
+    }
     const mappings = await store.listMappings(panel.id);
     const clientByKey = new Map(snapshot.clients.map((client) => [client.emailKey, client]));
     let refreshed = 0;
@@ -1055,15 +1132,19 @@ export function createService(options) {
       if (rateLimited) break;
       const client = clientByKey.get(mapping.emailKey);
       if (!client) continue;
-      if (computeSyncStatus(client, mapping) !== SYNC_STATUS.SYNCED) continue;
+      if (computeSyncStatus(client, mapping, panel) !== SYNC_STATUS.SYNCED) continue;
       if (client.enable === false) continue;
       if (mapping.subscriptionEnabled === false) continue;
       if (!mapping.subscriptionId) continue;
-      const outcome = await refreshMappingContent(
-        xuiClient,
-        mapping,
-        subIdIndex.get(mapping.emailKey) || '',
-      );
+      const mode = mappingModeOf(mapping);
+      if (mode === null) continue; // 模式脏值：跳过（R-27）
+      const outcome = mode === SUBSCRIPTION_MODE_REMOTE
+        ? await triggerSubscriptionRefresh(panel, mapping)
+        : await refreshMappingContent(
+            xuiClient,
+            mapping,
+            subIdIndex.get(mapping.emailKey) || '',
+          );
       const timestamp = toIso(now());
       const changed = applyContentOutcome(mapping, outcome, timestamp);
       if (outcome.ok && !outcome.unchanged) refreshed += 1;
@@ -1071,20 +1152,44 @@ export function createService(options) {
       if (outcome.rateLimited) rateLimited = true;
       if (changed) await store.saveMapping(mapping);
       if (outcome.result) {
-        log('warn', 'subscription content refresh failed', {
+        log('warn', mode === SUBSCRIPTION_MODE_REMOTE ? 'subscription refresh request failed' : 'subscription content refresh failed', {
           panelId: panel.id,
           subscriptionId: mapping.subscriptionId,
           category: outcome.result.code,
         });
       } else if (!outcome.unchanged) {
-        log('info', 'subscription content refreshed', {
+        log('info', mode === SUBSCRIPTION_MODE_REMOTE ? 'subscription refresh requested' : 'subscription content refreshed', {
           panelId: panel.id,
           subscriptionId: mapping.subscriptionId,
-          bytes: outcome.bytes,
+          ...(mode === SUBSCRIPTION_MODE_REMOTE ? {} : { bytes: outcome.bytes }),
         });
       }
     }
     return { refreshed, failed, rateLimited };
+  }
+
+  /**
+   * 远程映射的刷新请求（R-17/R-28）：先读投影核对 source==='remote' 与存在性，
+   * 再对映射登记的 subscriptionId 发起一次 triggerSync（清引用内容快照，下一次公开访问按 url 重抓）。
+   */
+  async function triggerSubscriptionRefresh(panel, mapping) {
+    const at = toIso(now());
+    let current;
+    try {
+      current = await fetchSubscription(mapping.subscriptionId);
+    } catch (error) {
+      return hostContentErrorOf(normalizeError(error), at);
+    }
+    if (!current) return { result: contentResultOf('sub_missing', at) };
+    if (current.source !== SUBSCRIPTION_MODE_REMOTE) {
+      return { result: contentResultOf('sub_modified', at) };
+    }
+    try {
+      await host.subscriptions.triggerSync(mapping.subscriptionId);
+      return { ok: true, unchanged: false };
+    } catch (error) {
+      return hostContentErrorOf(mapHostError(error), at);
+    }
   }
 
 
@@ -1227,15 +1332,32 @@ export function createService(options) {
    * - 内容拉取失败不阻塞映射：订阅以 source:'local'（必要时无 content）建立，contentSynced=false 带原因；
    * - 完整 sub_id 只在本调用内存周期内使用（R-06）；拉取请求不带面板凭据（R-02）。
    */
+  /**
+   * 建立/刷新「面板客户端 ↔ Subdeck 订阅」映射（按面板当前订阅模式，A-2）：
+   * - remote（默认）：地址 = 面板订阅内容地址 + /sub/<白名单 sub_id>（R-01 集中构造，base 只取
+   *   subscriptionBaseUrl 的显式解析，不回退面板地址、不使用 createXuiClient 的回退分支，R-26）；
+   *   不拉取内容、对 /sub/ 零请求（AC-01）；创建后不额外发起刷新请求（宿主写地址已使快照失效）；
+   *   显式刷新（已有订阅）在地址写入/对齐后追加恰一次 triggerSync（AC-03.2）；
+   *   未配置订阅内容地址 → 固定原因失败，不写宿主、不留半写映射（AC-02/裁决 2）。
+   * - local：v0.3.1 路径原样（拉取 → 形态/上限/指纹 → 写 content，失败不阻塞映射）。
+   * - 模式互转（Q-10）：单次 update 完成；转 local 必须显式 url:''（移除含 sub_id 的地址），
+   *   转 remote 必须显式 content:''（旧本地内容不再参与输出）；拉取失败不执行转本地（R-29）。
+   * - 后台同步不改映射模式；sub_id 变化仅显式刷新时接受（A-4）。
+   */
   async function subscribeClient(panelId, emailKey, body = {}) {
     const panel = await requirePanel(panelId);
+    const panelMode = panelModeOf(panel);
+    if (panelMode === null) {
+      throw new ApiError(422, 'mode_invalid', CONTENT_ERRORS.mode_invalid);
+    }
     const cache = getPanelCache(panelId);
     const cachedClient = cache?.snapshot?.clients?.find((item) => item.emailKey === emailKey) || null;
 
-    // 先从面板取新鲜数据（含完整 sub_id）；面板不可达时退回缓存继续建立映射。
+    // 先从面板取新鲜数据（含完整 sub_id）；面板不可达时 local 退回缓存继续建立映射，remote 需要新鲜 sub_id。
     let freshClient = null;
     let subIdIndex = null;
     let xuiClient = null;
+    let panelFetchError = null;
     try {
       const creds = await credentialsFor(panel);
       xuiClient = clientFor(panel, creds);
@@ -1243,16 +1365,23 @@ export function createService(options) {
       subIdIndex = subIdIndexFromInbounds(inbounds);
       const snapshot = deriveSnapshot(inbounds);
       freshClient = snapshot.clients.find((item) => item.emailKey === emailKey) || null;
-    } catch {
+    } catch (error) {
       freshClient = null;
       subIdIndex = null;
+      panelFetchError = error;
     }
     const client = freshClient || cachedClient;
     if (!client) throw notFound('客户端不存在或尚无同步缓存，请先同步面板');
 
     let mapping = await store.getMapping(panelId, emailKey);
+    const mappingMode = mappingModeOf(mapping);
+    if (mapping && mappingMode === null) {
+      throw new ApiError(422, 'mode_invalid', CONTENT_ERRORS.mode_invalid);
+    }
     const existingSub = mapping?.subscriptionId ? await fetchSubscription(mapping.subscriptionId) : null;
     const isCreate = !existingSub;
+    const isModeSwitch = !isCreate && mappingMode !== panelMode;
+    const timestamp = toIso(now());
 
     // 订阅名：仅创建时生效；对已有映射传入新名称不报错也不改名（宿主订阅名不可变）。
     let subName = mapping?.subscriptionName || (await uniqueSubscriptionName(panel, client));
@@ -1260,63 +1389,246 @@ export function createService(options) {
       subName = validateSubscriptionName(body.subscriptionName);
     }
 
-    // 拉取面板订阅内容（失败不阻塞映射）。
-    let contentOutcome;
-    if (subIdIndex) {
-      const subId = subIdIndex.get(emailKey) || '';
-      contentOutcome = xuiClient
-        ? await fetchPanelSubscriptionContent(xuiClient, subId)
-        : { ok: false, result: contentResultOf('fetch_failed', toIso(now())) };
-    } else {
-      contentOutcome = { ok: false, result: contentResultOf('fetch_failed', toIso(now())) };
-    }
-
     let subscription = null;
-    let writeOutcome = null;
-    if (!isCreate) {
-      subscription = await setSubscriptionEnabled(existingSub.id, Boolean(client.enable));
-      if (!subscription) {
-        // 订阅已消失：用户显式刷新映射时允许重建（R-17），重建不带旧内容状态。
-        subscription = null;
-      } else if (contentOutcome.ok) {
-        writeOutcome = await writeContentToSubscription(existingSub.id, contentOutcome.content);
-      }
-    }
-    if (!subscription) {
-      const createInput = {
-        name: subName,
-        enabled: Boolean(client.enable),
-        source: 'local',
-      };
-      if (contentOutcome.ok) createInput.content = contentOutcome.content;
-      subscription = await host.subscriptions.create(createInput);
-      if (contentOutcome.ok) {
-        writeOutcome = { ok: true, subscription };
-      }
-    }
+    let contentState = null;
+    let refreshedAfterWrite = false;
+    let switchFailed = null;
 
-    const timestamp = toIso(now());
-    let contentState;
-    if (writeOutcome && writeOutcome.ok) {
-      contentState = {
-        contentSynced: true,
-        contentError: null,
-        contentSyncedAt: timestamp,
-        contentBytes: contentOutcome.bytes,
-        contentHash: sha256Hex(contentOutcome.content),
-      };
-    } else if (writeOutcome && writeOutcome.result) {
-      contentState = {
-        contentSynced: false,
-        contentError: { code: writeOutcome.result.code, at: writeOutcome.result.at },
-      };
+    if (panelMode === SUBSCRIPTION_MODE_REMOTE) {
+      // ---- remote 分支（R-26：base 只取订阅内容地址的显式解析；不回退、不探测）----
+      const base = normalizedSubscriptionBase(panel);
+      if (!base) {
+        throw new ApiError(422, 'sub_base_missing', CONTENT_ERRORS.sub_base_missing);
+      }
+      if (!subIdIndex || !xuiClient) {
+        // remote 需要新鲜 sub_id 构造地址；面板不可达时不猜测（AC-03.4：保持待同步、可读失败）。
+        throw panelFetchError
+          ? normalizeError(panelFetchError)
+          : notFound('客户端不存在或尚无同步缓存，请先同步面板');
+      }
+      const subId = subIdIndex.get(emailKey) || '';
+      let url;
+      try {
+        url = buildSubscriptionUrl(base, subId);
+      } catch (error) {
+        if (error instanceof ApiError && error.code === 'sub_id_invalid') throw error;
+        throw new ApiError(502, 'fetch_failed', CONTENT_ERRORS.fetch_failed);
+      }
+      const subIdChanged = !mapping || mapping.subIdHash !== client.subIdHash;
+      if (isCreate || !existingSub) {
+        // 创建 / 显式重建（R-17 第一种情形）：恰四键，无 content。
+        subscription = await host.subscriptions.create({
+          name: subName,
+          enabled: Boolean(client.enable),
+          source: SUBSCRIPTION_MODE_REMOTE,
+          url,
+        });
+        contentState = {
+          contentSynced: true,
+          contentError: null,
+          contentSyncedAt: timestamp,
+        };
+      } else {
+        // 同模式刷新：写前核对投影来源（R-17）——订阅被管理员改为其它来源 → 「订阅已被外部修改」不动。
+        // 模式转换是显式重写（01 §5 第 13 项已接受覆盖同名订阅的来源与地址），不做该核对（见 03-dev R-17 扩展口径）。
+        if (!isModeSwitch && existingSub.source !== SUBSCRIPTION_MODE_REMOTE) {
+          contentState = {
+            contentSynced: false,
+            contentError: { code: 'sub_modified', at: timestamp },
+          };
+          switchFailed = 'sub_modified';
+        } else {
+          const needUrlWrite = isModeSwitch || subIdChanged || mappingBaseStale(mapping, panel);
+          if (needUrlWrite) {
+            try {
+              subscription = await host.subscriptions.update(
+                mapping.subscriptionId,
+                isModeSwitch
+                  ? { source: SUBSCRIPTION_MODE_REMOTE, url, content: '' } // Q-10：清旧本地内容
+                  : { url },
+                existingSub.revision,
+              );
+            } catch (error) {
+              const mapped = mapHostError(error);
+              if (mapped.code === 'revision_conflict') {
+                // CAS 冲突：重读一次再试（仅核对存在性）；仍失败按失败处理（不半转换）。
+                const again = await fetchSubscription(mapping.subscriptionId);
+                if (again) {
+                  subscription = await host.subscriptions.update(
+                    mapping.subscriptionId,
+                    isModeSwitch
+                      ? { source: SUBSCRIPTION_MODE_REMOTE, url, content: '' }
+                      : { url },
+                    again.revision,
+                  );
+                } else {
+                  contentState = {
+                    contentSynced: false,
+                    contentError: { code: 'sub_missing', at: timestamp },
+                  };
+                  switchFailed = 'sub_missing';
+                }
+              } else if (mapped.code === 'invalid_params') {
+                contentState = {
+                  contentSynced: false,
+                  contentError: { code: 'host_rejected_url', at: timestamp },
+                };
+                switchFailed = 'host_rejected_url';
+              } else {
+                contentState = {
+                  contentSynced: false,
+                  contentError: { code: hostContentErrorOf(mapped, timestamp).result.code, at: timestamp },
+                };
+                switchFailed = hostContentErrorOf(mapped, timestamp).result.code;
+              }
+            }
+          } else {
+            subscription = existingSub; // 地址已对齐：不写宿主（宿主同值幂等）
+          }
+          if (subscription && !contentState) {
+            contentState = {
+              contentSynced: true,
+              contentError: null,
+              contentSyncedAt: timestamp,
+            };
+          }
+          // 显式刷新（含转换）在写入/对齐后追加恰一次刷新请求（AC-03.2）；仅对 remote 订阅发起（R-17）。
+          if (subscription && !switchFailed && subscription.source === SUBSCRIPTION_MODE_REMOTE) {
+            try {
+              await host.subscriptions.triggerSync(subscription.id);
+              refreshedAfterWrite = true;
+            } catch (error) {
+              const mapped = mapHostError(error);
+              const outcome = hostContentErrorOf(mapped, timestamp);
+              contentState = {
+                contentSynced: false,
+                contentError: { code: outcome.result.code, at: timestamp },
+              };
+            }
+          }
+        }
+      }
     } else {
-      contentState = {
-        contentSynced: false,
-        contentError: { code: contentOutcome.result.code, at: contentOutcome.result.at },
+      // ---- local 分支（v0.3.1 原样）----
+      let contentOutcome;
+      if (subIdIndex) {
+        const subId = subIdIndex.get(emailKey) || '';
+        contentOutcome = xuiClient
+          ? await fetchPanelSubscriptionContent(xuiClient, subId)
+          : { ok: false, result: contentResultOf('fetch_failed', toIso(now())) };
+      } else {
+        contentOutcome = { ok: false, result: contentResultOf('fetch_failed', toIso(now())) };
+      }
+
+      let writeOutcome = null;
+      const switchingToRemote = isModeSwitch; // remote → local 的转换
+      if (!isCreate) {
+        subscription = await setSubscriptionEnabled(existingSub.id, Boolean(client.enable));
+        if (!subscription) {
+          subscription = null; // 订阅已消失：显式刷新映射允许重建（R-17）
+        } else if (contentOutcome.ok) {
+          if (switchingToRemote) {
+            // remote → local 转换：单次 update 写 source+content 并显式清 url（Q-10/R-29），拉取成功才发起。
+            try {
+              const updated = await host.subscriptions.update(
+                mapping.subscriptionId,
+                { source: SUBSCRIPTION_MODE_LOCAL, content: contentOutcome.content, url: '' },
+                subscription.revision,
+              );
+              subscription = updated;
+              writeOutcome = { ok: true, subscription: updated };
+            } catch (error) {
+              const mapped = mapHostError(error);
+              if (mapped.code === 'revision_conflict') {
+                const again = await fetchSubscription(mapping.subscriptionId);
+                if (again && again.source === SUBSCRIPTION_MODE_LOCAL) {
+                  const updated = await host.subscriptions.update(
+                    mapping.subscriptionId,
+                    { source: SUBSCRIPTION_MODE_LOCAL, content: contentOutcome.content, url: '' },
+                    again.revision,
+                  );
+                  subscription = updated;
+                  writeOutcome = { ok: true, subscription: updated };
+                } else {
+                  contentOutcome = { ok: false, result: contentResultOf(again ? 'sub_modified' : 'sub_missing', toIso(now())) };
+                }
+              } else if (mapped.code === 'invalid_params') {
+                contentOutcome = { ok: false, result: contentResultOf('host_rejected_url', toIso(now())) };
+              } else {
+                contentOutcome = { ok: false, result: hostContentErrorOf(mapped, toIso(now())).result };
+              }
+            }
+          } else {
+            writeOutcome = await writeContentToSubscription(existingSub.id, contentOutcome.content);
+          }
+        }
+      }
+      if (!subscription) {
+        const createInput = {
+          name: subName,
+          enabled: Boolean(client.enable),
+          source: SUBSCRIPTION_MODE_LOCAL,
+        };
+        if (contentOutcome.ok) createInput.content = contentOutcome.content;
+        subscription = await host.subscriptions.create(createInput);
+        if (contentOutcome.ok) {
+          writeOutcome = { ok: true, subscription };
+        }
+      }
+
+      if (writeOutcome && writeOutcome.ok) {
+        contentState = {
+          contentSynced: true,
+          contentError: null,
+          contentSyncedAt: timestamp,
+          contentBytes: contentOutcome.bytes,
+          contentHash: sha256Hex(contentOutcome.content),
+        };
+      } else if (writeOutcome && writeOutcome.result) {
+        contentState = {
+          contentSynced: false,
+          contentError: { code: writeOutcome.result.code, at: writeOutcome.result.at },
+        };
+      } else {
+        contentState = {
+          contentSynced: false,
+          contentError: { code: contentOutcome.result.code, at: contentOutcome.result.at },
+        };
+      }
+      if (switchingToRemote && (!subscription || !contentState.contentSynced)) {
+        // R-29：拉取失败 / 宿主拒绝 / 订阅已删除（不重建为 local）——保持原模式与原状态 + 原因（MC-063）。
+        const failureCode = contentState.contentError?.code || contentOutcome.result?.code || 'fetch_failed';
+        if (!contentState.contentError) {
+          contentState = {
+            contentSynced: false,
+            contentError: { code: failureCode, at: timestamp },
+          };
+        }
+        switchFailed = failureCode;
+      }
+    }
+
+    if (switchFailed) {
+      // 转换/刷新失败：保持原模式与原状态 + 原因（MC-063，不出现半转换）。
+      mapping.contentSynced = contentState.contentSynced;
+      mapping.contentError = contentState.contentError;
+      mapping.updatedAt = timestamp;
+      await store.saveMapping(mapping);
+      log('warn', 'client subscription switch failed', {
+        panelId,
+        subscriptionId: mapping.subscriptionId,
+        category: switchFailed,
+      });
+      const fields = publicContentOf(mapping);
+      return {
+        client: publicClient(panel, client, mapping),
+        mapping: publicMapping(mapping, client, panel),
+        ...fields,
+        note: contentNoteOf(mapping.contentSynced, fields.contentError, Boolean(mapping)),
       };
     }
 
+    const nextMode = panelMode;
     mapping = {
       v: 1,
       panelId,
@@ -1335,21 +1647,33 @@ export function createService(options) {
       updatedAt: timestamp,
       syncedAt: timestamp,
       lastError: null,
+      subscriptionMode: nextMode,
+      ...(nextMode === SUBSCRIPTION_MODE_REMOTE
+        ? { subscriptionBaseHash: sha256Hex(normalizedSubscriptionBase(panel) || '') }
+        : {}),
       ...contentState,
     };
+    if (nextMode !== SUBSCRIPTION_MODE_REMOTE) delete mapping.subscriptionBaseHash;
+    if (nextMode === SUBSCRIPTION_MODE_REMOTE) {
+      delete mapping.contentBytes;
+      delete mapping.contentHash;
+    }
     await store.saveMapping(mapping);
     log('info', 'client subscription mapped', {
       panelId,
       subscriptionId: subscription.id,
+      mode: nextMode,
+      urlWritten: nextMode === SUBSCRIPTION_MODE_REMOTE,
+      refreshRequested: refreshedAfterWrite,
       contentSynced: mapping.contentSynced,
       ...(mapping.contentSynced ? {} : { contentCategory: mapping.contentError.code }),
     });
     const contentFields = publicContentOf(mapping);
     return {
       client: publicClient(panel, client, mapping),
-      mapping: publicMapping(mapping, client),
+      mapping: publicMapping(mapping, client, panel),
       ...contentFields,
-      note: contentNoteOf(mapping.contentSynced, contentFields.contentError),
+      note: contentNoteOf(nextMode, mapping.contentSynced, contentFields.contentError, refreshedAfterWrite),
     };
   }
 
@@ -1441,7 +1765,13 @@ export function createService(options) {
       syncWarning,
       mappingError,
       ...contentFields,
-      note: contentNoteOf(contentFields.contentSynced, contentFields.contentError, hasMapping),
+      note: contentNoteOf(
+        mappingModeOf(currentMapping || {}),
+        contentFields.contentSynced,
+        contentFields.contentError,
+        false,
+        hasMapping,
+      ),
     };
   }
 
@@ -1576,11 +1906,17 @@ export function createService(options) {
     return {
       client: updated ? publicClient(panel, updated, mapping) : null,
       // 与创建响应同构：页面据顶层 mapping + 内容状态区分「已更新」与「已更新但内容未同步」。
-      mapping: updated && mapping ? publicMapping(mapping, updated) : null,
+      mapping: updated && mapping ? publicMapping(mapping, updated, panel) : null,
       syncWarning,
       mappingError,
       ...contentFields,
-      note: contentNoteOf(contentFields.contentSynced, contentFields.contentError, Boolean(mapping)),
+      note: contentNoteOf(
+        mappingModeOf(mapping || {}),
+        contentFields.contentSynced,
+        contentFields.contentError,
+        false,
+        Boolean(mapping),
+      ),
     };
   }
 
@@ -1939,7 +2275,7 @@ export function createService(options) {
       for (const client of snapshot.clients) {
         seen.add(client.emailKey);
         if (client.enable !== false) clientsEnabled += 1;
-        const status = computeSyncStatus(client, mappingMap.get(client.emailKey));
+        const status = computeSyncStatus(client, mappingMap.get(client.emailKey), panel);
         if (status === SYNC_STATUS.SYNCED) synced += 1;
         else if (status === SYNC_STATUS.PENDING) pending += 1;
       }

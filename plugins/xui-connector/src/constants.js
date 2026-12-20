@@ -1,6 +1,6 @@
 /* 插件常量与默认配置。 */
 export const PLUGIN_ID = 'xui-connector';
-export const PLUGIN_VERSION = '0.3.1';
+export const PLUGIN_VERSION = '0.4.0';
 
 export const DEFAULT_TIMEOUT_MS = 10000;
 export const MAX_TIMEOUT_MS = 30000;
@@ -37,6 +37,17 @@ export const SYNC_STATUS = Object.freeze({
   ORPHANED: 'orphaned',
 });
 /**
+ * 面板级「订阅模式」（R-27）：
+ * - 取值闭集 remote（远程订阅，默认）/ local（本地内容，回退）；面板记录缺字段读作 remote；
+ * - 写入只来自 POST/PUT /panels 入参（严格校验）与 migrate 缺省；面板 API 响应与后台同步不得写入；
+ * - 映射记录缺字段读作 local（migrate 语义）；集合以外脏值 fail-closed（后台跳过、显式操作报固定原因）。
+ */
+export const SUBSCRIPTION_MODES = Object.freeze(['remote', 'local']);
+export const SUBSCRIPTION_MODE_REMOTE = 'remote';
+export const SUBSCRIPTION_MODE_LOCAL = 'local';
+export const PANEL_SUBSCRIPTION_MODE_DEFAULT = 'remote';
+export const MAPPING_SUBSCRIPTION_MODE_DEFAULT = 'local';
+/**
  * 宿主 4.26.0 起支持经 subscriptions.content.write 写入订阅内容/来源；
  * 插件在建立/刷新映射时从面板拉取内容写入 Subdeck 本地订阅。
  */
@@ -53,7 +64,7 @@ export const SUBSCRIPTION_CONTENT_WRITABLE = true;
 export const SUBSCRIPTION_PATH = '/sub';
 export const MAX_CONTENT_BYTES = 1024 * 1024;
 export const CONTENT_FETCH_TIMEOUT_MS = 10000;
-export const SUB_FETCH_USER_AGENT = 'Subdeck-xui-connector/0.3.1';
+export const SUB_FETCH_USER_AGENT = 'Subdeck-xui-connector/0.4.0';
 
 /**
  * 内容同步失败原因：固定枚举 + 固定文案（不含订阅地址、完整 sub_id、响应正文、凭据），
@@ -75,4 +86,7 @@ export const CONTENT_ERRORS = Object.freeze({
   sub_missing: '订阅已不存在',
   sub_modified: '订阅已被外部修改',
   not_synced: '尚未同步订阅内容',
+  sub_base_missing: '该面板未配置订阅内容地址，无法建立远程订阅',
+  host_rejected_url: 'Subdeck 拒绝该订阅地址',
+  mode_invalid: '面板订阅模式无效，请重新保存面板',
 });

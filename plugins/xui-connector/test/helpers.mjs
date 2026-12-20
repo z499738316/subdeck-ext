@@ -60,6 +60,7 @@ const CONTROL_PATTERN = /[\u0000-\u001f\u007f]/;
 const CONTENT_CONTROL_PATTERN = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
 const REVISION_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 const SUB_ID_PATTERN = /^sub_[A-Za-z0-9_-]{43}$/;
+const SUB_ID_PATTERN_RE = SUB_ID_PATTERN;
 const CONTENT_MAX = 4 * 1024 * 1024;
 
 function randomSubId() {
@@ -79,7 +80,7 @@ function publicSub(item) {
   let host = '';
   if (urlLines.length > 0) {
     try {
-      host = new URL(urlLines[0]).hostname.toLowerCase();
+      host = new URL(urlLines[0]).hostname.toLowerCase().replace(/\.$/, '');
     } catch {
       host = '';
     }
@@ -109,9 +110,78 @@ function fieldFail(field, message) {
   throw error;
 }
 
+/*
+ * url 形态校验（忠实宿主 input.ts assertSubscriptionUrls + net-guard 主要形态）：
+ * 总长 ≤64 KiB、单行 ≤2048、仅 http/https、禁 userinfo、必须有主机名；
+ * 本地域名（localhost / *.localhost / *.local / *.internal / *.lan，去尾点归一化）与
+ * IP 字面量的私网 / 回环 / 链路本地 / CGNAT / 组播 / 广播 / 保留段拒绝（IPv6 覆盖回环 /
+ * 链路本地 / ULA fc00::/7 / 未指定 / 内嵌私网的 mapped 主要形态）。
+ */
+const URL_LOCAL_SUFFIXES = ['.localhost', '.local', '.internal', '.lan'];
+
+function isLocalIpv4(host) {
+  const parts = host.split('.');
+  if (parts.length !== 4 || parts.some((part) => part === '' || part.length > 3)) return false;
+  const octets = parts.map((part) => (/^\d{1,3}$/.test(part) ? Number(part) : -1));
+  if (octets.some((value) => value < 0 || value > 255)) return false;
+  const [a, b] = octets;
+  if (a === 0 || a === 10 || a === 127) return true; // 未指定 / 私网 / 回环
+  if (a === 169 && b === 254) return true; // 链路本地
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
+  if (a >= 224) return true; // 组播 / 保留 / 广播
+  if (a === 192 && b === 0 && octets[2] === 2) return true; // 192.0.2.0/24 文档段
+  if (a === 198 && b === 51 && octets[2] === 100) return true; // 198.51.100.0/24
+  if (a === 203 && b === 0 && octets[2] === 113) return true; // 203.0.113.0/24
+  return false;
+}
+
+function isLocalIpv6(host) {
+  const value = host.toLowerCase();
+  if (value === '::' || value === '::1') return true;
+  if (/^f[cd][0-9a-f]{2}:/.test(value)) return true; // ULA fc00::/7
+  if (/^fe[89ab][0-9a-f]:/.test(value)) return true; // 链路本地 fe80::/10
+  const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/.exec(value);
+  if (mapped) return isLocalIpv4(mapped[1]);
+  return false;
+}
+
+function assertSubscriptionUrls(url) {
+  const text = typeof url === 'string' ? url : '';
+  if (Buffer.byteLength(text, 'utf8') > 64 * 1024) fieldFail('url', '地址总长超限');
+  for (const line of text.split('\n')) {
+    if (line.length > 2048) fieldFail('url', '单行地址过长');
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    let parsed;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      fieldFail('url', '地址格式无效');
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      fieldFail('url', '地址仅支持 http/https');
+    }
+    if (parsed.username || parsed.password) fieldFail('url', '地址不能包含账号密码');
+    if (!parsed.hostname) fieldFail('url', '地址必须有主机名');
+    const host = parsed.hostname.toLowerCase().replace(/\.$/, '');
+    if (host === 'localhost' || URL_LOCAL_SUFFIXES.some((suffix) => host.endsWith(suffix))) {
+      fieldFail('url', '地址指向本地网络');
+    }
+    if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host) && isLocalIpv4(host)) {
+      fieldFail('url', '地址指向内网地址');
+    }
+    if (host.startsWith('[') && host.endsWith(']') && isLocalIpv6(host.slice(1, -1))) {
+      fieldFail('url', '地址指向内网地址');
+    }
+  }
+}
+
 /** 与宿主 validateSubscriptionState 一致的最终有效状态校验。 */
 function validateEffectiveState({ source, mergeSources, url, content }) {
   if (mergeSources && source === 'local') fieldFail('mergeSources', '本地内容模式不能配置合并来源');
+  if (url) assertSubscriptionUrls(url);
   if (content) {
     if (content.length > CONTENT_MAX) fieldFail('content', `不能超过 ${CONTENT_MAX} 个字符`);
     if (Buffer.byteLength(content, 'utf8') > CONTENT_MAX) fieldFail('content', '内容不能超过 4 MiB');
@@ -197,6 +267,7 @@ export function createFakeHost({
     logs: [],
     subscriptions: [],
     subCalls: [],
+    cacheClears: [],
     httpCalls: [],
     httpHandler,
   };
@@ -384,9 +455,18 @@ export function createFakeHost({
         return { deleted: true, id };
       },
       async triggerSync(id) {
+        // 忠实宿主 host-port.ts triggerSync：权限先于参数；id 形态校验（sub_+43 位 base64url）；
+        // 订阅不存在 → not_found；成功 = 清引用内容快照 → {ok:true,id,synced:true}（不抓取远程地址）。
         if (!perms.hostApi.includes('subscriptions.write')) throw hostError('permission_denied', '缺少权限');
+        state.subCalls.push({ method: 'triggerSync', id: structuredClone(id), input: { id: structuredClone(id) } });
+        if (typeof id !== 'string' || !SUB_ID_PATTERN_RE.test(id)) {
+          throw hostError('invalid_params', '订阅 ID 无效');
+        }
+        const failCode = failCodeOf('triggerSync');
+        if (failCode) throw hostError(failCode, '订阅刷新请求失败');
         const item = state.subscriptions.find((sub) => sub.id === id);
         if (!item) throw hostError('not_found', '订阅不存在');
+        state.cacheClears.push({ id, at: new Date().toISOString() });
         return { ok: true, id, synced: true };
       },
     },

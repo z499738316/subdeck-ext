@@ -531,11 +531,32 @@ function tableNode(columns, rows) {
 }
 
 /** 订阅单元格：未映射 / 处理中 / 内容已同步 / 内容未同步（02 §4 四态；最多 1 枚徽标，不显示地址与内容）。 */
-function subscriptionCell(client, busy) {
+const REMOTE_BADGE_TITLE = '内容由 Subdeck 按订阅地址获取，新鲜度取决于 Subdeck 缓存策略';
+
+function panelModeOf(panel) {
+  return panel?.subscriptionMode === 'local' ? 'local' : 'remote';
+}
+
+function mappingModeOf(mapping) {
+  return mapping?.subscriptionMode === 'remote' ? 'remote' : 'local';
+}
+
+/** 订阅单元格：按映射模式分流（02 §4/§5）；remote 三态 / local 沿用 v0.3.1 / 未映射带原因与「配置面板」。 */
+function subscriptionCell(client, busy, panel = null) {
   const mapping = client.mapping;
   const cell = h('div', { class: 'sub-cell' });
   if (!mapping) {
     cell.append(h('div', { class: 'cell-sub', text: '未映射' }));
+    if (panel && panelModeOf(panel) === 'remote' && !(panel.subscriptionBaseUrl || '').trim()) {
+      cell.append(h('div', { class: 'cell-sub', text: '该面板未配置订阅内容地址，无法建立远程订阅' }));
+      cell.append(
+        h(
+          'button',
+          { class: 'btn sm', type: 'button', onclick: () => openPanelModal(panel) },
+          '配置面板',
+        ),
+      );
+    }
     return cell;
   }
   cell.append(
@@ -557,35 +578,90 @@ function subscriptionCell(client, busy) {
     );
     return cell;
   }
+  const mode = mappingModeOf(mapping);
   const synced = client.contentSynced === true;
-  cell.append(
-    h(
-      'div',
-      { class: 'cell-sub' },
-      mapping.subscriptionEnabled ? '启用' : '停用',
-      ' · ',
-      synced ? badge('内容已同步', 'ok') : badge('内容未同步', 'warn'),
-    ),
-  );
-  if (synced) {
-    if (client.contentSyncedAt) {
-      cell.append(h('div', { class: 'cell-sub', text: `内容同步于 ${formatTime(client.contentSyncedAt)}` }));
+  const pending = client.syncStatus === 'pending';
+  if (mode === 'remote') {
+    const badgeNode = pending
+      ? badge('远程订阅 · 待同步', 'warn')
+      : synced
+        ? badge('远程订阅', 'info')
+        : badge('远程订阅 · 刷新失败', 'warn');
+    badgeNode.title = REMOTE_BADGE_TITLE;
+    cell.append(
+      h(
+        'div',
+        { class: 'cell-sub' },
+        mapping.subscriptionEnabled ? '启用' : '停用',
+        ' · ',
+        badgeNode,
+      ),
+    );
+    if (pending) {
+      cell.append(
+        h('div', { class: 'cell-sub', text: '面板订阅信息已变化，刷新映射后更新订阅地址' }),
+      );
+    } else if (synced) {
+      if (client.contentSyncedAt) {
+        cell.append(h('div', { class: 'cell-sub', text: `已请求刷新 ${formatTime(client.contentSyncedAt)}` }));
+      }
+    } else {
+      cell.append(h('div', { class: 'cell-sub', text: client.contentError?.message || '原因未记录' }));
+      if (client.contentError?.at) {
+        cell.append(h('div', { class: 'cell-sub', text: `最近尝试 ${formatTime(client.contentError.at)}` }));
+      }
     }
   } else {
-    cell.append(h('div', { class: 'cell-sub', text: client.contentError?.message || '原因未记录' }));
-    if (client.contentError?.at) {
-      cell.append(h('div', { class: 'cell-sub', text: `最近尝试 ${formatTime(client.contentError.at)}` }));
+    cell.append(
+      h(
+        'div',
+        { class: 'cell-sub' },
+        mapping.subscriptionEnabled ? '启用' : '停用',
+        ' · ',
+        synced ? badge('内容已同步', 'ok') : badge('内容未同步', 'warn'),
+      ),
+    );
+    if (panel && panelModeOf(panel) === 'remote') {
+      cell.append(
+        h('div', {
+          class: 'cell-sub',
+          text: (panel.subscriptionBaseUrl || '').trim()
+            ? '面板订阅模式已改为远程订阅，刷新映射后转为远程'
+            : '面板订阅模式已改为远程订阅，需先填写订阅内容地址',
+        }),
+      );
+    }
+    if (synced) {
+      if (client.contentSyncedAt) {
+        cell.append(h('div', { class: 'cell-sub', text: `内容同步于 ${formatTime(client.contentSyncedAt)}` }));
+      }
+    } else {
+      cell.append(h('div', { class: 'cell-sub', text: client.contentError?.message || '原因未记录' }));
+      if (client.contentError?.at) {
+        cell.append(h('div', { class: 'cell-sub', text: `最近尝试 ${formatTime(client.contentError.at)}` }));
+      }
     }
   }
   return cell;
 }
 
-/** 行主按钮标签：未映射→创建订阅；待同步→刷新映射；内容未同步→刷新内容；否则→更新映射（02 §5.2）。 */
-function mapActionLabels(client) {
+/** 行主按钮标签（02 §6.1）：未映射→创建订阅；待同步→刷新映射；模式不一致→转为…；上次失败按模式；否则更新映射。 */
+function mapActionLabels(client, panel = null) {
   const mapping = client.mapping;
   if (!mapping) return { label: '创建订阅', busyLabel: '创建中…' };
   if (client.syncStatus === 'pending') return { label: '刷新映射', busyLabel: '刷新中…' };
-  if (client.contentSynced === false) return { label: '刷新内容', busyLabel: '刷新中…' };
+  const mode = mappingModeOf(mapping);
+  const panelMode = panel ? panelModeOf(panel) : mode;
+  if (mode !== panelMode) {
+    return panelMode === 'remote'
+      ? { label: '转为远程订阅', busyLabel: '转换中…' }
+      : { label: '转为本地内容', busyLabel: '转换中…' };
+  }
+  if (client.contentSynced === false) {
+    return mode === 'local'
+      ? { label: '刷新内容', busyLabel: '刷新中…' }
+      : { label: '刷新映射', busyLabel: '刷新中…' };
+  }
   return { label: '更新映射', busyLabel: '更新中…' };
 }
 
@@ -599,17 +675,35 @@ function syncResultToast(result) {
   }
 }
 
-/** 映射操作结果反馈：区分「已保存且内容已同步」与「已保存但内容未同步：原因」（02 §5.3）。 */
-function mapResultToast(result, created) {
+/** 映射操作结果反馈：按模式与是否发生转换分流（02 §6.2）。 */
+function mapResultToast(result, created, previousMode = null) {
   const synced = result.contentSynced === true;
+  const mode = mappingModeOf(result.mapping || {});
+  const converted = previousMode !== null && previousMode !== mode;
+  const reason = result.contentError?.message || '原因未记录';
+  if (mode === 'remote') {
+    if (!synced) {
+      showToast(
+        converted ? `订阅已转为远程订阅，但刷新请求失败：${reason}` : `${created ? '订阅已创建' : '订阅映射已保存'}，但刷新请求失败：${reason}`,
+        'warn',
+      );
+    } else if (converted) {
+      showToast('订阅已转为远程订阅，已请求 Subdeck 刷新', 'success');
+    } else if (created) {
+      showToast('订阅已创建（远程订阅），内容由 Subdeck 自行获取', 'success');
+    } else {
+      showToast('订阅映射已更新，已请求 Subdeck 刷新', 'success');
+    }
+    return;
+  }
+  if (converted) {
+    showToast(synced ? '订阅已转为本地内容，内容已同步' : `订阅已转为本地内容，但内容未同步：${reason}`, synced ? 'success' : 'warn');
+    return;
+  }
   if (synced) {
     showToast(created ? '订阅已创建，内容已同步' : '订阅映射已更新，内容已同步', 'success');
   } else {
-    const reason = result.contentError?.message || '原因未记录';
-    showToast(
-      `${created ? '订阅已创建' : '订阅映射已保存'}，但内容未同步：${reason}`,
-      'warn',
-    );
+    showToast(`${created ? '订阅已创建' : '订阅映射已保存'}，但内容未同步：${reason}`, 'warn');
   }
 }
 
@@ -642,7 +736,14 @@ function renderPanelRows() {
     if (state.filters.panelStatus === 'online' && panel.lastStatus !== 'online') return false;
     if (state.filters.panelStatus === 'offline' && panel.lastStatus === 'online') return false;
     if (!keyword) return true;
-    return [panel.name, panel.baseUrl, panel.subscriptionBaseUrl || '', panel.region, panel.note]
+    return [
+      panel.name,
+      panel.baseUrl,
+      panel.subscriptionBaseUrl || '',
+      panelModeOf(panel) === 'remote' ? '远程订阅' : '本地内容',
+      panel.region,
+      panel.note,
+    ]
       .join(' ')
       .toLowerCase()
       .includes(keyword);
@@ -672,9 +773,18 @@ function renderPanelRows() {
         'td',
         {},
         h('div', { class: 'mono', text: panel.baseUrl }),
-        panel.subscriptionBaseUrl
-          ? h('div', { class: 'cell-sub', text: `订阅内容地址 ${panel.subscriptionBaseUrl}` })
-          : null,
+        (() => {
+          const mode = panelModeOf(panel);
+          const base = (panel.subscriptionBaseUrl || '').trim();
+          const modeLabel = mode === 'remote' ? '远程订阅' : '本地内容';
+          if (base) {
+            return h('div', { class: 'cell-sub', text: `${modeLabel} · 订阅内容地址 ${panel.subscriptionBaseUrl}` });
+          }
+          if (mode === 'remote') {
+            return h('div', { class: 'cell-sub' }, `${modeLabel} · `, h('span', { class: 'warn', text: '未填写订阅内容地址' }));
+          }
+          return h('div', { class: 'cell-sub', text: `${modeLabel} · 未填写时沿用面板地址` });
+        })(),
         panel.region ? h('div', { class: 'cell-sub', text: panel.region }) : null,
       ),
       h('td', { text: String(panel.stats.nodes) }),
@@ -807,7 +917,7 @@ function renderClientRows() {
       nodeChips.push(h('span', { class: 'chip' }, `+${client.nodes.length - 3}`));
     }
     const mapping = client.mapping;
-    const subCell = subscriptionCell(client, busyMap);
+    const subCell = subscriptionCell(client, busyMap, panel);
 
     const actionNodes = [];
     if (client.syncStatus === 'orphaned') {
@@ -838,7 +948,7 @@ function renderClientRows() {
         ),
       );
     } else {
-      const { label: mapLabel, busyLabel: mapBusyLabel } = mapActionLabels(client);
+      const { label: mapLabel, busyLabel: mapBusyLabel } = mapActionLabels(client, panel);
       actionNodes.push(
         h(
           'button',
@@ -849,7 +959,7 @@ function renderClientRows() {
             onclick: () =>
               runAction(`client-map:${client.panelId}:${client.emailKey}`, async () => {
                 const result = await api('POST', `/clients/${client.panelId}/${client.emailKey}/subscribe`, {});
-                mapResultToast(result, !mapping);
+                mapResultToast(result, !mapping, mapping ? mappingModeOf(mapping) : null);
               }),
           },
           busyMap ? mapBusyLabel : mapLabel,
@@ -1236,9 +1346,82 @@ function openPanelModal(panel = null) {
     value: panel?.subscriptionBaseUrl || '',
     maxlength: 500,
     autocomplete: 'off',
-    placeholder: '选填：订阅端口与面板不同时填写，如 https://sub.example.com:2096',
     'aria-describedby': 'help-subscription-base-url',
   });
+  // 订阅模式卡片（02 §4.2，默认远程；编辑态取面板记录，缺字段按远程）
+  let selectedMode = panelModeOf(panel);
+  const originalMode = selectedMode;
+  const modeCards = h(
+    'div',
+    { class: 'radio-cards full', role: 'group', 'aria-label': '订阅模式' },
+    [
+      ['remote', '远程订阅（默认）', 'Subdeck 直接按地址获取，必须填写订阅内容地址'],
+      ['local', '本地内容', '内网面板选此项，插件拉取内容后写入 Subdeck'],
+    ].map(([value, title, hint]) =>
+      h(
+        'button',
+        {
+          class: 'pick-card',
+          type: 'button',
+          'aria-pressed': String(selectedMode === value),
+          'data-mode': value,
+          onclick: () => {
+            selectedMode = value;
+            for (const button of modeCards.querySelectorAll('button')) {
+              const active = button.dataset.mode === selectedMode;
+              button.setAttribute('aria-pressed', String(active));
+              const marker = button.querySelector('.pick-marker');
+              if (marker) marker.textContent = active ? '已选择' : '';
+            }
+            syncModeFields();
+          },
+        },
+        h(
+          'span',
+          {},
+          h('strong', { text: title }),
+          h('div', { class: 'muted small', text: hint }),
+        ),
+        h('span', { class: 'muted small pick-marker', text: selectedMode === value ? '已选择' : '' }),
+      ),
+    ),
+  );
+  const modeChangeHint = h('span', {
+    class: 'help mode-change-hint',
+    text: '已有映射保持原模式，逐条点「刷新映射」后转换',
+    hidden: true,
+  });
+  const subBaseField = field('订阅内容地址（选填）', subBaseUrlInput, {
+    full: true,
+    help: '',
+    helpId: 'help-subscription-base-url',
+  });
+  subBaseField.append(modeChangeHint);
+  function syncModeFields() {
+    const isRemote = selectedMode === 'remote';
+    const filled = Boolean(subBaseUrlInput.value.trim());
+    const label = subBaseField.querySelector('label');
+    if (label) label.textContent = isRemote ? '订阅内容地址' : '订阅内容地址（选填）';
+    subBaseUrlInput.placeholder = isRemote
+      ? '面板的订阅访问地址（http / https，可带端口）'
+      : '选填：订阅端口与面板不同时填写，如 https://sub.example.com:2096';
+    const helpNode = subBaseField.querySelector('.help');
+    if (helpNode) {
+      if (isRemote && !filled) {
+        helpNode.textContent = '远程订阅必须填写订阅内容地址，否则无法建立映射';
+        helpNode.classList.add('warn');
+      } else if (isRemote) {
+        helpNode.textContent = '仅用于拼接订阅地址；面板 API 仍使用面板地址';
+        helpNode.classList.remove('warn');
+      } else {
+        helpNode.textContent = '选填；留空则沿用面板地址拉取内容';
+        helpNode.classList.remove('warn');
+      }
+    }
+    const changedHint = subBaseField.querySelector('.mode-change-hint');
+    if (changedHint) changedHint.hidden = !(editing && selectedMode !== originalMode);
+  }
+  subBaseUrlInput.addEventListener('input', syncModeFields);
   const authSelect = h(
     'select',
     { class: 'select', name: 'authType' },
@@ -1311,11 +1494,8 @@ function openPanelModal(panel = null) {
       { class: 'form-grid' },
       field('面板名称', nameInput, { required: true }),
       field('面板地址', urlInput, { required: true }),
-      field('订阅内容地址（选填，端口与面板不同时填写）', subBaseUrlInput, {
-        full: true,
-        help: '留空时按「面板地址 + 默认订阅路径」拉取订阅内容；填写后仅订阅内容从该地址拉取，面板 API 仍使用面板地址。',
-        helpId: 'help-subscription-base-url',
-      }),
+      modeCards,
+      subBaseField,
       field('认证方式', authSelect),
       field('地区 / 标签', regionInput),
       authFields,
@@ -1329,7 +1509,7 @@ function openPanelModal(panel = null) {
       h(
         'p',
         { class: 'muted small full' },
-        '面板凭据会使用插件配置中的“凭据加密密钥”加密保存，不会回显。内网地址需要插件拥有访问内网权限；自签 HTTPS 证书不受支持。',
+        '面板凭据会使用插件配置中的“凭据加密密钥”加密保存，不会回显。内网地址需要插件拥有访问内网权限；自签 HTTPS 证书不受支持。远程订阅的内容由 Subdeck 自行获取，新鲜度取决于 Subdeck 的缓存策略，插件不承诺实时。',
       ),
     ),
     h('div', { class: 'modal-foot' }, cancel, submit),
@@ -1341,6 +1521,7 @@ function openPanelModal(panel = null) {
     wide: true,
     content: form,
   });
+  syncModeFields();
 
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
@@ -1348,6 +1529,7 @@ function openPanelModal(panel = null) {
     const payload = {
       name: nameInput.value.trim(),
       baseUrl: urlInput.value.trim(),
+      subscriptionMode: selectedMode,
       subscriptionBaseUrl: subBaseUrlInput.value.trim(),
       authType: authSelect.value,
       region: regionInput.value.trim(),
@@ -1365,7 +1547,13 @@ function openPanelModal(panel = null) {
       const saved = editing
         ? await api('PUT', `/panels/${panel.id}`, payload)
         : await api('POST', '/panels', payload);
-      if (testAfterInput.checked && saved?.id) {
+      const remoteWithoutBase = payload.subscriptionMode === 'remote' && !payload.subscriptionBaseUrl;
+      if (remoteWithoutBase) {
+        showToast(
+          `${editing ? '面板已更新' : '面板已添加'}，但未填写订阅内容地址，无法建立远程订阅映射`,
+          'warn',
+        );
+      } else if (testAfterInput.checked && saved?.id) {
         try {
           const tested = await api('POST', `/panels/${saved.id}/test`, {});
           showToast(
@@ -1555,7 +1743,7 @@ async function openClientModal(mode, client = null) {
             'div',
             { class: 'field full' },
             h('label', { class: 'check' }, createSubInput, '创建后在 Subdeck 建立对应订阅映射'),
-            h('span', { class: 'help' }, '创建后自动建立订阅并同步内容'),
+            h('span', { class: 'help map-mode-help', text: '' }),
           ),
         ),
     h('div', { class: 'modal-foot' }, cancel, submit),
@@ -1567,6 +1755,26 @@ async function openClientModal(mode, client = null) {
     wide: true,
     content: form,
   });
+  const syncCreateSubHelp = () => {
+    const helpNode = form.querySelector('.map-mode-help');
+    if (!helpNode) return;
+    const selectedPanel = state.panels.find((item) => item.id === panelSelect.value);
+    const remoteNoBase =
+      selectedPanel
+      && panelModeOf(selectedPanel) === 'remote'
+      && !(selectedPanel.subscriptionBaseUrl || '').trim();
+    if (remoteNoBase) {
+      helpNode.textContent = '该面板未配置订阅内容地址，将无法建立映射';
+      helpNode.classList.add('warn');
+    } else {
+      helpNode.textContent = '创建后自动建立订阅映射';
+      helpNode.classList.remove('warn');
+    }
+  };
+  syncCreateSubHelp();
+  if (!editing) {
+    panelSelect.addEventListener('change', syncCreateSubHelp);
+  }
   void loadNodes();
 
   form.addEventListener('submit', async (event) => {
@@ -1602,8 +1810,12 @@ async function openClientModal(mode, client = null) {
       if (result.mappingError) notes.push(`订阅映射失败：${result.mappingError}`);
       if (notes.length) showToast(notes.join('；'), 'error');
       else if ((result.mapping || result.client?.mapping) && result.contentSynced === false && result.contentError) {
+        const mappingMode = mappingModeOf(result.mapping || result.client.mapping);
+        const reasonText = result.contentError.message;
         showToast(
-          `${editing ? '客户端已更新' : '客户端已创建'}，但订阅内容未同步：${result.contentError.message}`,
+          mappingMode === 'remote'
+            ? `${editing ? '客户端已更新' : '客户端已创建'}，但订阅刷新请求失败：${reasonText}`
+            : `${editing ? '客户端已更新' : '客户端已创建'}，但订阅内容未同步：${reasonText}`,
           'warn',
         );
       } else {
@@ -1915,7 +2127,13 @@ async function openBindModal(node) {
           inboundIds: change.inboundIds,
         });
         if ((result.mapping || result.client?.mapping) && result.contentSynced === false && result.contentError) {
-          contentIssue = result.contentError;
+          contentIssue = {
+            ...result.contentError,
+            message:
+              mappingModeOf(result.mapping || result.client.mapping) === 'remote'
+                ? `订阅刷新请求失败：${result.contentError.message}`
+                : result.contentError.message,
+          };
         }
       } catch (err) {
         errors.push(`${change.client.email}：${err.message}`);
