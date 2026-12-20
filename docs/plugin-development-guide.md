@@ -326,6 +326,7 @@ function error(status, code, message, extra = {}) {
   - iframe 处于 opaque origin：`localStorage`/`sessionStorage`/`document.cookie` 不可用；
   - 不能访问 `window.top` 的 DOM、不能导航顶层页面或弹窗；
   - 只能加载该插件 `ui/` 下静态资源（`script-src 'self' 'unsafe-inline'`）；`connect-src 'self'` 仅允许请求宿主同源 API。
+  - `ui/` 静态资源支持 `<script type="module">` 加载：宿主对 `/plugin-ui/<id>/*` 仅在请求带 `Origin: null`（沙箱 iframe）时反射 `Access-Control-Allow-Origin: null`（宿主 4.26.1 及更早缺该头，模块脚本会整页不执行、页面无响应，需随宿主修复后使用）。`/plugin-api/<id>/*` 的 `fetch` 同样只对 `Origin: null` 放行，均不带凭据。
 - 页面**只渲染内容区**：不绘制第二套侧栏/顶栏/面包屑，不使用 `position: fixed` 全屏覆盖；内容框内独立滚动。
 
 ### 6.2 宿主 ↔ iframe 协议
