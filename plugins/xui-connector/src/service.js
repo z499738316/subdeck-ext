@@ -928,8 +928,29 @@ export function createService(options) {
   async function refreshMappingContentAfterEdit(panel, emailKey) {
     const mapping = await store.getMapping(panel.id, emailKey);
     if (!mapping || !mapping.subscriptionId || mapping.status === SYNC_STATUS.ORPHANED) return mapping;
-    // remote 映射：编辑客户端不自动接受 sub_id 变化（A-4），也不代发刷新请求（刷新请求只在同步周期与显式刷新）。
-    if (mappingModeOf(mapping) === SUBSCRIPTION_MODE_REMOTE) return mapping;
+    // R-27 fail-closed（白名单式）：仅 local 模式走插件拉取路径。
+    // - remote：编辑客户端不自动接受 sub_id 变化（A-4），也不代发刷新请求（刷新请求只在同步周期与显式刷新）；
+    // - 脏值模式：一律不代拉、不写 content，如实标注 mode_invalid（引导重新保存面板 / 刷新映射），不写宿主。
+    const editMode = mappingModeOf(mapping);
+    if (editMode !== SUBSCRIPTION_MODE_LOCAL) {
+      if (editMode === null) {
+        const timestamp = toIso(now());
+        mapping.contentSynced = false;
+        mapping.contentError = { code: 'mode_invalid', at: timestamp };
+        mapping.updatedAt = timestamp;
+        try {
+          await store.saveMapping(mapping);
+        } catch {
+          /* 标注落库失败不影响已完成的客户端编辑；下一轮同步仍按脏值跳过。 */
+        }
+        log('warn', 'mapping subscription mode invalid, edit refresh skipped', {
+          panelId: panel.id,
+          subscriptionId: mapping.subscriptionId,
+          category: 'mode_invalid',
+        });
+      }
+      return mapping;
+    }
     let xuiClient;
     let subId = '';
     try {

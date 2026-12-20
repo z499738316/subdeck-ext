@@ -1026,3 +1026,106 @@ test('N-1 控制字符服务层负例：面板地址含控制字符保存即拒�
   assert.equal(fake.state.subCalls.length, 0);
   assert.equal(backend.subRequests.length, 0);
 });
+
+/* ---------- 安全终审小返工 A（R-27 fail-closed 白名单式） ---------- */
+
+test('A-1 脏值模式映射：编辑客户端后的内容刷新不发起 /sub/、不写 content，如实标注 mode_invalid', async (t) => {
+  const dirtyValues = ['REMOTE', 'remote ', 1, null, 'unknown'];
+  for (const dirty of dirtyValues) {
+    await test(`A-1 脏值 ${JSON.stringify(dirty)}`, async (t2) => {
+      const ctx = await setup(t2);
+      await ctx.resync();
+      // 先以 remote 建立映射（真实订阅存在），再把映射记录的模式写成脏值
+      const mapped = await ctx.subscribe('alice@example.com');
+      assert.equal(mapped.data.mapping.subscriptionMode, 'remote');
+      const emailKey = mapped.data.client.emailKey;
+      const key = [...ctx.fake.state.kv.keys()].find((item) => item.startsWith('mapping:'));
+      const record = ctx.fake.state.kv.get(key);
+      record.subscriptionMode = dirty;
+      ctx.fake.state.kv.set(key, record);
+
+      const subBefore = ctx.subReqs().length;
+      const writesBefore = ctx.hostWrites().length;
+      const triggersBefore = ctx.triggerCalls().length;
+      ctx.backend.setSubscriptionBody('alice@example.com', CONTENT_B); // 若误走 local 路径会写入新内容
+      const edited = await apiCall(ctx.service, 'PUT', `/clients/${ctx.getPanel().id}/${emailKey}`, {
+        limitIp: 0,
+      });
+      assert.equal(edited.status, 200, JSON.stringify(edited.data));
+      // 不代拉、不写 content、不发起刷新请求
+      assert.equal(ctx.subReqs().length, subBefore, '零 /sub/ 请求');
+      assert.equal(ctx.hostWrites().length, writesBefore, '零宿主写入');
+      assert.equal(ctx.triggerCalls().length, triggersBefore, '零刷新请求');
+      assert.equal(ctx.fake.state.subscriptions[0].content, '', '未写入 content');
+      // 响应如实标注（null 按「缺字段读作 local」的 R-27 读侧缺省除外——见下方分支断言）
+      const row = await ctx.client('alice@example.com');
+      if (dirty === null) {
+        // null 是「缺字段」等价形态（R-27 读侧缺省 local）：进入 local 路径，但宿主订阅为 remote 来源，
+        // 写前 source 核对（R-17）在拉取之前拦截为 sub_modified——仍零 /sub/、零写入（与上面断言一致）。
+        assert.equal(row.mapping.subscriptionMode, 'local');
+        assert.equal(edited.data.contentSynced, false);
+        assert.equal(edited.data.contentError.code, 'sub_modified');
+        assert.equal(edited.data.note.includes('已同步'), false);
+      } else {
+        assert.equal(edited.data.contentSynced, false);
+        assert.equal(edited.data.contentError.code, 'mode_invalid');
+        assert.equal(edited.data.contentError.message, '面板订阅模式无效，请重新保存面板');
+        assert.equal(row.contentSynced, false);
+        assert.equal(row.contentError.code, 'mode_invalid');
+        // 映射记录：模式脏值原样保留（不被猜测/改写），仅补内容状态
+        const after = ctx.fake.state.kv.get(key);
+        assert.equal(after.subscriptionMode, dirty);
+        assert.equal(after.contentSynced, false);
+        assert.equal(after.contentError.code, 'mode_invalid');
+        // 日志只记类别码
+        assert.ok(ctx.fake.state.logs.some((entry) => entry.message.includes('mode invalid')));
+        assert.equal(JSON.stringify(ctx.fake.state.logs).includes(SUB_ID_A), false);
+      }
+    });
+  }
+});
+
+test('A-2 映射模式缺失（缺字段读作 local）编辑后仍走 v0.3.1 路径（回归）；面板模式脏值时同步轮零宿主写入', async (t) => {
+  // 映射缺 mode 字段 → 读作 local：编辑后拉取并刷新内容（迁移语义，回归）
+  {
+    const ctx = await setup(t, { panelMode: 'local' });
+    await ctx.resync();
+    await ctx.subscribe('alice@example.com');
+    const emailKey = (await ctx.client('alice@example.com')).emailKey;
+    const key = [...ctx.fake.state.kv.keys()].find((item) => item.startsWith('mapping:'));
+    const record = ctx.fake.state.kv.get(key);
+    delete record.subscriptionMode;
+    ctx.fake.state.kv.set(key, record);
+    ctx.backend.setSubscriptionBody('alice@example.com', CONTENT_B);
+    const subBefore = ctx.subReqs().length;
+    const edited = await apiCall(ctx.service, 'PUT', `/clients/${ctx.getPanel().id}/${emailKey}`, { limitIp: 0 });
+    assert.equal(edited.status, 200, JSON.stringify(edited.data));
+    // 编辑触发的同步轮 1 次 + 编辑后显式内容刷新 1 次（初版 03-dev §R.3 登记的设计行为）
+    assert.equal(ctx.subReqs().length, subBefore + 2);
+    assert.equal(ctx.fake.state.subscriptions[0].content, CONTENT_B);
+    assert.equal(edited.data.contentSynced, true);
+  }
+  // 面板模式脏值：同步轮跳过模式驱动刷新（零宿主写入、零拉取、零 triggerSync），显式操作返回固定原因
+  {
+    const ctx = await setup(t);
+    await ctx.resync();
+    await ctx.subscribe('alice@example.com');
+    const key = [...ctx.fake.state.kv.keys()].find((item) => item.startsWith('panel:') && !item.endsWith(':secret'));
+    const record = ctx.fake.state.kv.get(key);
+    record.subscriptionMode = 'bogus';
+    ctx.fake.state.kv.set(key, record);
+    const writesBefore = ctx.hostWrites().length;
+    const triggersBefore = ctx.triggerCalls().length;
+    const syncRes = await ctx.resync();
+    assert.equal(syncRes.ok, true, '面板同步本身仍成功');
+    assert.equal(ctx.hostWrites().length, writesBefore, '零宿主写入');
+    assert.equal(ctx.triggerCalls().length, triggersBefore, '零刷新请求');
+    assert.equal(ctx.subReqs().length, 0);
+    const res = await ctx.subscribe('bob@example.com');
+    assert.equal(res.status, 422);
+    assert.equal(res.data.error.code, 'mode_invalid');
+    assert.equal(ctx.fake.state.subscriptions.length, 1, '不新建订阅');
+    const panels = await apiCall(ctx.service, 'GET', '/panels');
+    assert.equal(panels.data.items[0].subscriptionMode, 'remote', '视图按缺省读作 remote（不猜测为 local）');
+  }
+});
