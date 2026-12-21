@@ -1,6 +1,6 @@
 /* WorkBuddy 适配器常量与平台能力占位。 */
 export const PLUGIN_ID = 'workbuddy-adapter';
-export const PLUGIN_VERSION = '0.2.3';
+export const PLUGIN_VERSION = '0.2.4';
 
 export const REALMS = Object.freeze(['cn', 'global']);
 export const REALM_LABELS = Object.freeze({ cn: '国内版', global: '国际版' });
@@ -70,6 +70,8 @@ export const UPSTREAM = Object.freeze({
   refreshPath: '/v2/plugin/auth/token/refresh',
   modelsPath: (enterpriseKey) => `/v2/enterprises/${encodeURIComponent(enterpriseKey)}/models`,
   balancePath: '/v2/billing/meter/get-user-resource',
+  checkinStatusPath: '/v2/billing/meter/checkin-activity-status',
+  checkinClaimPath: '/v2/billing/meter/daily-checkin',
 });
 
 /** WorkBuddy 对外网关规格（v0.2.0 起可用）：宿主公共路由 `/plugin-http/<id>/*` + handleHttp + host.http.stream。 */
@@ -133,6 +135,10 @@ export const OUTCOMES = Object.freeze({
   CLIENT_ERROR: 'client_error',
   TRANSPORT: 'transport',
 });
+
+/** 每日自动签到（v0.2.4）：数据文件名（固定常量；路径不含任何用户输入）。阈值常量集中在 src/checkin.js。 */
+export const CHECKIN_RECORDS_FILE = 'checkin-records.json';
+export const CHECKIN_SETTINGS_FILE = 'checkin-settings.json';
 
 export const RETRYABLE_OUTCOMES = Object.freeze([
   OUTCOMES.QUOTA,

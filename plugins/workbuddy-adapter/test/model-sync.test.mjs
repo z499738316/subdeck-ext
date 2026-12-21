@@ -160,8 +160,11 @@ test('KSYNC-05/06 UI 入口与提示（静态断言）；粘贴内容不发送�
   assert.doesNotMatch(js, /api\((['"`])[^'"`]*resourceInput/);
   assert.doesNotMatch(js, /resourceModels\s*=\s*parseResourceLines/);
   // models-sync 是唯一新增 api 调用（GET），POST 只允许既有路径（keys/accounts/bindings）
+  // v0.2.4 每日签到：白名单追加签到接口（POST /checkin/run；单账号签到走既有 /accounts 前缀）
   const posts = [...js.matchAll(/api\(\s*(['"`])POST\1\s*,\s*([`'"])([^'"`]+)\2/g)].map((m) => m[3]);
   for (const p of posts) {
-    assert.match(p, /^(\/accounts|\/keys|\/bindings)/, `POST 只允许既有管理路径：${p}`);
+    assert.match(p, /^(\/accounts|\/keys|\/bindings|\/checkin\/run$)/, `POST 只允许既有管理路径：${p}`);
   }
+  // 签到触发类接口一律 POST/PUT：UI 不得以 GET / DELETE / PATCH 调用 /checkin
+  assert.doesNotMatch(js, /api\(\s*(['"`])(GET|DELETE|PATCH)\1\s*,\s*[`'"]\/checkin/, '签到触发类接口不提供 GET / DELETE 调用');
 });

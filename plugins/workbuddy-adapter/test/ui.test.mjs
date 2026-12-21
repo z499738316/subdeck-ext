@@ -155,7 +155,7 @@ test('插件 manifest（v0.2.1、publicHttp）与网关规格符合 host.v1 约�
   assert.equal(manifest.apiVersion, 'host.v1');
   assert.equal(manifest.id, 'workbuddy-adapter');
   assert.equal(manifest.type, 'ai-adapter');
-  assert.equal(manifest.version, '0.2.3');
+  assert.equal(manifest.version, '0.2.4');
   assert.equal(manifest.compatibility.subdeck, '>=4.25.0');
   assert.match(manifest.id, /^[a-z][a-z0-9-]{0,38}[a-z0-9]$/);
   assert.equal(manifest.entry, 'src/index.js');
@@ -185,7 +185,7 @@ test('插件 manifest（v0.2.1、publicHttp）与网关规格符合 host.v1 约�
 
   const pkg = JSON.parse(read('package.json'));
   assert.equal(pkg.type, 'module');
-  assert.equal(pkg.version, '0.2.3');
+  assert.equal(pkg.version, '0.2.4');
   assert.ok(pkg.scripts.test);
   assert.ok(fs.existsSync(path.join(pluginRoot, 'package-lock.json')));
   assert.equal(Object.keys(pkg.dependencies || {}).length, 0, '零运行时依赖');

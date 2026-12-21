@@ -4,6 +4,7 @@ import path from 'node:path';
 import { randomHex } from './crypto.js';
 import { decryptJson, encryptJson, deriveKey, sha256Hex } from './crypto.js';
 import { ApiError } from './errors.js';
+import { CHECKIN_RECORDS_FILE, CHECKIN_SETTINGS_FILE } from './constants.js';
 
 const ACCOUNT_ID_PATTERN = /^acc_[a-f0-9]{16}$/;
 const KEY_ID_PATTERN = /^key_[a-f0-9]{16}$/;
@@ -347,6 +348,54 @@ export function createStore({ dataDir, getCredentialKey }) {
     });
   }
 
+  // ---------- 每日签到（v0.2.4 追加） ----------
+  // 独立文件（固定文件名常量，路径不含任何用户输入）；不写入 accounts.json、不扩展 GATEWAY_MERGE_FIELDS、不改 migrate。
+  const CHECKIN_FILE_MAX_BYTES = 1024 * 1024;
+
+  /**
+   * 严格读取（T-06.5 / D-7 fail-closed）：文件缺失 → null；
+   * 存在但不可解析 / 非普通文件 / 符号链接 / 顶层不是对象 → storage_corrupt（不缓存，调用方据此停发）。
+   */
+  function readCheckinFile(name) {
+    if (parsedCache.has(name)) return cloneData(parsedCache.get(name));
+    const target = filePath(name);
+    let text;
+    try {
+      const stat = fs.lstatSync(target);
+      if (!stat.isFile() || stat.isSymbolicLink()) {
+        throw new ApiError(500, 'storage_corrupt', `存储文件异常：${name}`);
+      }
+      text = fs.readFileSync(target, 'utf8');
+    } catch (error) {
+      if (error?.code === 'ENOENT') return null;
+      if (error instanceof ApiError) throw error;
+      throw new ApiError(500, 'storage_corrupt', `存储文件无法读取：${name}`);
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      throw new ApiError(500, 'storage_corrupt', `存储文件无法解析：${name}`);
+    }
+    if (!isPlainObject(parsed)) throw new ApiError(500, 'storage_corrupt', `存储文件格式异常：${name}`);
+    parsedCache.set(name, parsed);
+    return cloneData(parsed);
+  }
+
+  /** 原子写（临时文件 + rename、0600）+ 体积上限；写失败抛错，调用方不得在失败后发请求。 */
+  function writeCheckinFile(name, value) {
+    if (!isPlainObject(value)) throw new ApiError(500, 'storage_corrupt', '签到数据格式异常');
+    const target = filePath(name);
+    const text = JSON.stringify(value);
+    if (Buffer.byteLength(text, 'utf8') > CHECKIN_FILE_MAX_BYTES) {
+      throw new ApiError(500, 'storage_corrupt', '签到数据超过体积上限');
+    }
+    const tmp = `${target}.tmp-${randomHex(6)}`;
+    fs.writeFileSync(tmp, text, { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmp, target);
+    parsedCache.set(name, cloneData(value));
+  }
+
   return {
     dataDir,
     getKey,
@@ -360,6 +409,10 @@ export function createStore({ dataDir, getCredentialKey }) {
     mutateAccount,
     mergeAccountAuth,
     deleteAccount,
+    readCheckinRecords: () => readCheckinFile(CHECKIN_RECORDS_FILE),
+    writeCheckinRecords: (value) => writeCheckinFile(CHECKIN_RECORDS_FILE, value),
+    readCheckinSettings: () => readCheckinFile(CHECKIN_SETTINGS_FILE),
+    writeCheckinSettings: (value) => writeCheckinFile(CHECKIN_SETTINGS_FILE, value),
     listKeys,
     getKeyRecord,
     saveKeyRecord,

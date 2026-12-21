@@ -512,6 +512,33 @@ export function createUpstream({ httpRequest, httpStream = null, now = () => Dat
       }
       return seen ? { total, remain, known: true } : { total: null, remain: null, known: false };
     },
+
+    /**
+     * 每日签到状态查询 / 领取（v0.2.4 追加）：国内 / 国际同路径，base 取 backendForRealm；
+     * 请求体为字面 '{}'，请求头纯 buildUpstreamHeaders（daemon 档，与身份画像一致，无新增头、无 X-Device-Token）。
+     * 返回原始 {status, headers, json, parseOk}，不在本层归类——三源错误分类见 checkin.js（T-07.3）。
+     */
+    async fetchCheckinStatus({ account, auth, config }) {
+      const backend = account.backend || backendForRealm(account.realm, config);
+      return sendJson(httpRequest, {
+        url: `${backend}${UPSTREAM.checkinStatusPath}`,
+        method: 'POST',
+        headers: buildUpstreamHeaders(account, auth, config, now(), { mode: 'daemon' }),
+        body: '{}',
+        timeoutMs: timeoutMs(config),
+      });
+    },
+
+    async claimDailyCheckin({ account, auth, config }) {
+      const backend = account.backend || backendForRealm(account.realm, config);
+      return sendJson(httpRequest, {
+        url: `${backend}${UPSTREAM.checkinClaimPath}`,
+        method: 'POST',
+        headers: buildUpstreamHeaders(account, auth, config, now(), { mode: 'daemon' }),
+        body: '{}',
+        timeoutMs: timeoutMs(config),
+      });
+    },
   };
 }
 

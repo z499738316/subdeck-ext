@@ -37,6 +37,7 @@ import {
 } from './accounts.js';
 import { generateApiKey, keyPrefix, randomId, randomLoginId, sha256Hex } from './crypto.js';
 import { availableModelIds, createGatewayHandler, isAccountCurrentlyUsable } from './gateway.js';
+import { createCheckinManager } from './checkin.js';
 import { createStore, isValidAccountId, isValidKeyId } from './storage.js';
 import {
   applyOutcome,
@@ -157,6 +158,8 @@ export function createService({
   httpRequest,
   httpStream,
   now = () => Date.now(),
+  rng,
+  timers,
 }) {
   if (!host) throw new Error('host is required');
   if (!dataDir) throw new Error('dataDir is required');
@@ -174,6 +177,24 @@ export function createService({
   // 网关运行态：服务级闭包（非模块级）；每请求只更新自己账号的条目，finally 必释放
   const gatewayRuntime = { inFlight: new Map(), lastPickedAt: new Map() };
   const authRefreshInFlight = new Map(); // accountId -> Promise（single-flight，P0-2/c）
+
+  /** 账号对外视图：既有 publicAccount 投影 + 纯新增的签到字段（v0.2.4；显式白名单投影，见 checkin.viewFor）。 */
+  function accountView(account, nowMs = now()) {
+    return { ...publicAccount(account, nowMs), checkin: checkin.viewFor(account, nowMs) };
+  }
+
+  // 每日签到（v0.2.4）：独立模块；rng / timers 可注入（测试用固定随机源与虚拟时钟）
+  const checkin = createCheckinManager({
+    store,
+    upstream,
+    getConfig: () => config,
+    ensureFreshAuth,
+    decrypt: decryptAccountDoc,
+    log,
+    now,
+    ...(rng ? { rng } : {}),
+    ...(timers ? { timers } : {}),
+  });
 
   function log(level, message, meta) {
     const payload = { level, message: String(message).slice(0, 500) };
@@ -200,6 +221,9 @@ export function createService({
 
   async function activate() {
     await reloadConfig();
+    // 每日签到（v0.2.4）：同步读盘 + 同步排程计算，不 await 网络；窗口内补跑经计时器延后到 activate 返回之后（T-05.5）
+    checkin.load();
+    checkin.start();
     log('info', 'workbuddy-adapter activated', { version: PLUGIN_VERSION });
   }
 
@@ -209,6 +233,8 @@ export function createService({
   }
 
   function deactivate() {
+    // 每日签到（v0.2.4）：置停止标志、清计时器、清互斥与进行中标志；之后零上游调用、零写盘（T-05.2）
+    checkin.stop();
     oauthSessions.clear();
     recent429.clear();
     gatewayRuntime.inFlight.clear();
@@ -344,7 +370,7 @@ export function createService({
     return result;
   }
 
-  async function ensureFreshAuth(account, doc) {
+  async function ensureFreshAuth(account, doc, { timeoutMs } = {}) {
     if (!shouldRefreshAuth(doc.auth, now(), 60_000)) return { account, doc, refreshed: false };
     // single-flight（P0-2/c）：同账号并发请求等待同一次刷新，结果锁内合并到当前记录（不回写调用前快照）
     const pending = authRefreshInFlight.get(account.id);
@@ -356,7 +382,9 @@ export function createService({
     }
     const task = (async () => {
       try {
-        const newAuth = await upstream.refreshAuth({ account, auth: doc.auth, config });
+        // 签到路径（v0.2.4）传入 timeoutMs：刷新请求沿用签到专用短超时，使同步接口落在宿主 30s 时限内（T-14）
+        const refreshConfig = timeoutMs ? { ...config, defaultTimeoutMs: timeoutMs } : config;
+        const newAuth = await upstream.refreshAuth({ account, auth: doc.auth, config: refreshConfig });
         const newDoc = { ...doc, auth: newAuth };
         const updated = await store.mergeAccountAuth(account.id, {
           authCipher: store.seal(newDoc),
@@ -450,7 +478,7 @@ export function createService({
       quotaUpdated,
     });
     return {
-      account: publicAccount(updated, now()),
+      account: accountView(updated, now()),
       modelsUpdated,
       quotaUpdated,
       warnings: errors,
@@ -466,7 +494,7 @@ export function createService({
     const nowMs = now();
     const items = store
       .listAccounts()
-      .map((account) => publicAccount(account, nowMs))
+      .map((account) => accountView(account, nowMs))
       .filter((account) => {
         if (realm && account.realm !== realm) return false;
         if (statusFilter !== 'all' && account.status !== statusFilter) return false;
@@ -490,8 +518,10 @@ export function createService({
       priority: parsed.priority,
       overwrite: body.overwrite === true,
     });
+    // 每日签到（v0.2.4）：新账号 / 重新导入（登录失效解除）→ 幂等重排（窗口内按 D-1 补跑）
+    checkin.requestPlan();
     return {
-      account: publicAccount(result.account, now()),
+      account: accountView(result.account, now()),
       updated: result.updated,
     };
   }
@@ -501,13 +531,17 @@ export function createService({
     const existing = requireAccount(accountId);
     const updated = { ...existing, ...patch, updatedAt: nowIso(now()) };
     await store.saveAccount(updated);
+    // 每日签到（v0.2.4）：启停变化 → 幂等重排（plan 会清掉不再符合条件的账号计时器；当日重新启用按 D-1 补跑）
+    if (patch.enabled !== undefined) checkin.requestPlan();
     log('info', 'account updated', { accountId });
-    return publicAccount(updated, now());
+    return accountView(updated, now());
   }
 
   async function deleteAccount(accountId) {
     const existing = requireAccount(accountId);
     await store.deleteAccount(accountId);
+    // 每日签到（v0.2.4，T-03.5）：取消当日排程、移出队列、删除签到记录（流程续体不会复活已删账号）
+    checkin.forgetAccount(accountId);
     const state = pruneBindingState(store.readBindings(), now());
     let changed = false;
     for (const [key, entry] of Object.entries(state.bindings)) {
@@ -532,8 +566,23 @@ export function createService({
     updated.lastError = null;
     updated.updatedAt = nowIso(now());
     await store.saveAccount(updated);
+    // 每日签到（v0.2.4，AC-05.4）：重置后自动签到自下一个窗口恢复——当日不自动补发（仍可手动）
+    checkin.blockAutoForToday(accountId);
     log('info', 'account state reset', { accountId });
-    return publicAccount(updated, now());
+    return accountView(updated, now());
+  }
+
+  /**
+   * 手动单账号签到（v0.2.4，仅管理通道）：同步返回该账号签到视图。
+   * 账号形状 / 存在性先于一切（T-02.1：requireAccount → 形状非法即 404，零存储以外动作、零上游调用）；
+   * 企业 / 登录失效 / 停用 / 终态在 acquire 内判定（零上游请求）；账号投影用 accountView（不展开存储记录）。
+   */
+  async function manualCheckin(accountId) {
+    requireAccount(accountId);
+    const outcome = await checkin.checkinAccount(accountId);
+    const latest = store.getAccount(accountId);
+    if (!latest) throw notFound('账号不存在');
+    return { checkin: outcome.checkin, noop: outcome.noop === true, account: accountView(latest) };
   }
 
   // ---------- OAuth ----------
@@ -641,8 +690,9 @@ export function createService({
       overwrite: true,
     });
     oauthSessions.delete(loginId);
+    checkin.requestPlan();
     return {
-      account: publicAccount(result.account, now()),
+      account: accountView(result.account, now()),
       updated: result.updated,
     };
   }
@@ -830,6 +880,8 @@ export function createService({
         ...GATEWAY_SPEC,
         baseUrlOverride: config.publicBaseUrlOverride,
       },
+      // 每日签到（v0.2.4）：开关状态、运行状态（刷新后仍可见）、窗口说明
+      checkin: checkin.metaView(),
     };
   }
 
@@ -861,6 +913,10 @@ export function createService({
       if (parts.length === 3 && parts[2] === 'reset-state' && method === 'POST') {
         return resetAccountState(parts[1]);
       }
+      // 每日签到（v0.2.4，仅管理通道；T-02.2）：放在 oauth 分支之后并显式排除保留段，不遮蔽 /accounts/oauth/* 与 /accounts/import
+      if (parts.length === 3 && parts[2] === 'checkin' && method === 'POST' && parts[1] !== 'oauth' && parts[1] !== 'import') {
+        return manualCheckin(parts[1]);
+      }
     }
     if (parts[0] === 'keys') {
       if (parts.length === 1 && method === 'GET') return listKeys();
@@ -868,6 +924,11 @@ export function createService({
       if (parts.length === 2 && method === 'DELETE') return deleteKey(parts[1]);
       if (parts.length === 3 && parts[2] === 'rotate' && method === 'POST') return rotateKey(parts[1]);
       if (parts.length === 3 && parts[2] === 'reveal' && method === 'POST') return revealKey(parts[1], body);
+    }
+    // 每日签到（v0.2.4，仅管理通道）：全部签到（受理即返回）与自动签到开关；请求体 / query 对签到接口无语义（T-02.3/4）
+    if (parts[0] === 'checkin') {
+      if (parts.length === 2 && parts[1] === 'run' && method === 'POST') return checkin.runAll();
+      if (parts.length === 2 && parts[1] === 'settings' && method === 'PUT') return checkin.updateSettings(body);
     }
     if (parts[0] === 'models-sync' && parts.length === 1 && method === 'GET') return getModelsSync();
     if (parts[0] === 'bindings') {
@@ -976,6 +1037,7 @@ export function createService({
       upstream,
       gateway,
       scheduler: { applyOutcome, classifyError, listBindings, pruneBindingState, selectAccount },
+      checkin,
       getConfig: () => config,
       gatewayRuntime,
       setRecent429: (accountId, count) => recent429.set(accountId, { count, at: now() }),
