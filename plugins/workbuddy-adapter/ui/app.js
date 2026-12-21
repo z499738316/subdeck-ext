@@ -1,4 +1,6 @@
 /* WorkBuddy 适配器页面：postMessage 握手 + 短期 token + 账号池/Key/调度管理。 */
+import { computeModelDiff, parseResourceLines } from '../src/model-diff.js';
+
 const PLUGIN_ID = 'workbuddy-adapter';
 
 const state = {
@@ -13,6 +15,9 @@ const state = {
   busy: new Set(),
   modal: null,
   oauthTimer: null,
+  resourceOpen: false,
+  resourceInput: '',
+  resourceModels: null,
 };
 
 const els = {
@@ -775,12 +780,33 @@ function renderKeysTab() {
       'div',
       { class: 'content', style: 'display:grid;gap:12px' },
       info,
+      renderResourceSyncBlock(),
+      h('div', { class: 'muted small', text: 'Key 已加密保存，可在列表「查看」随时复制；更换凭据加密密钥后需重新轮换。' }),
       emptyState('还没有对外 API Key', '', '+ 生成 Key', () => openCreateKeyModal()),
     );
   }
 
   const rows = state.keys.map((key) => {
     const busyRotate = state.busy.has(`key-rotate:${key.id}`);
+    const revealBtn = h(
+      'button',
+      {
+        class: 'btn sm',
+        type: 'button',
+        onclick: () => revealKeyFlow(key, revealBtn),
+      },
+      '查看',
+    );
+    const rotateBtn = h(
+      'button',
+      {
+        class: 'btn sm',
+        type: 'button',
+        disabled: busyRotate,
+        onclick: () => rotateKeyFlow(key, { returnFocus: revealBtn }),
+      },
+      busyRotate ? '处理中' : '轮换',
+    );
     return h(
       'tr',
       {},
@@ -804,26 +830,8 @@ function renderKeysTab() {
         h(
           'div',
           { class: 'actions' },
-          h(
-            'button',
-            {
-              class: 'btn sm',
-              type: 'button',
-              disabled: busyRotate,
-              onclick: () =>
-                openConfirm({
-                  title: '轮换 API Key',
-                  message: `确认轮换 Key「${key.label || key.id}」？旧 Key 立即失效，新 Key 只显示一次。`,
-                  confirmLabel: '轮换',
-                  danger: true,
-                  onConfirm: async () => api('POST', `/keys/${key.id}/rotate`, {}),
-                  afterClose: async (result) => {
-                    showKeyRevealModal(result.key, result.record, 'API Key 已轮换');
-                  },
-                }),
-            },
-            busyRotate ? '处理中' : '轮换',
-          ),
+          revealBtn,
+          rotateBtn,
           h(
             'button',
             {
@@ -835,6 +843,7 @@ function renderKeysTab() {
                   message: `确认删除 Key「${key.label || key.id}」？使用该 Key 的客户端将立即失效。`,
                   confirmLabel: '删除',
                   danger: true,
+                  returnFocus: revealBtn,
                   onConfirm: async () => {
                     await api('DELETE', `/keys/${key.id}`);
                     showToast('API Key 已删除', 'success');
@@ -847,22 +856,215 @@ function renderKeysTab() {
       ),
     );
   });
+  const keyNote = h(
+    'div',
+    { class: 'muted small', text: 'Key 已加密保存，可在列表「查看」随时复制；更换凭据加密密钥后需重新轮换。' },
+  );
+  const resourceBlock = renderResourceSyncBlock();
   return h(
     'div',
     { class: 'content', style: 'display:grid;gap:12px' },
     info,
+    ...(resourceBlock ? [resourceBlock] : []),
+    keyNote,
     tableNode(
       [
-        { label: '名称', width: 230 },
+        { label: '名称', width: 190 },
         { label: 'Key 前缀', width: 200 },
         { label: '状态', width: 100 },
         { label: '创建 / 使用', width: 230 },
-        { label: '操作', width: 150 },
+        { label: '操作', width: 190 },
       ],
       rows,
       { minWidth: 910 },
     ),
   );
+}
+
+/**
+ * 「查看」流程（02-ui §4.1）：确认 → POST /keys/:id/reveal {confirm:true} →
+ * 明文弹窗 / 不可恢复提示弹窗（旧版、凭据密钥已更换）/ 未设置凭据密钥提示；其它错误留在确认框。
+ * 分支依据是接口错误码（credential_key_mismatch / config_required / key_not_recoverable），不解析错误文案以外内容。
+ */
+function revealKeyFlow(key, returnFocus) {
+  openConfirm({
+    title: '查看 API Key',
+    message: `将显示 Key「${key.label || key.id}」的明文并可复制。明文即访问凭据，请勿截图或外传；复制后请及时关闭。`,
+    confirmLabel: '显示明文',
+    returnFocus,
+    onConfirm: async () => {
+      try {
+        return await api('POST', `/keys/${key.id}/reveal`, { confirm: true });
+      } catch (err) {
+        if (err?.code === 'key_not_recoverable') {
+          openKeyRevealModal(null, key, '查看 API Key', {
+            unrecoverable: { message: '该 Key 创建于旧版，明文不可恢复；轮换后即可随时查看。', rotatable: true },
+            returnFocus,
+          });
+          return null;
+        }
+        if (err?.code === 'credential_key_mismatch_key') {
+          openKeyRevealModal(null, key, '查看 API Key', {
+            unrecoverable: { message: '凭据加密密钥已更换，该 Key 明文无法恢复，请轮换。', rotatable: true },
+            returnFocus,
+          });
+          return null;
+        }
+        if (err?.code === 'config_required') {
+          openKeyRevealModal(null, key, '查看 API Key', {
+            unrecoverable: { message: '尚未设置凭据加密密钥，无法解密 Key 明文；请在插件配置中设置后再试。', rotatable: false },
+            returnFocus,
+          });
+          return null;
+        }
+        throw err;
+      }
+    },
+    afterClose: async (result) => {
+      if (!result) return;
+      openKeyRevealModal(result.key, result.record, '查看 API Key', { returnFocus });
+    },
+  });
+}
+
+/**
+ * 「同步到 Subdeck 资源」辅助块（02-ui §6，AC-06）：只读展示 + 用户粘贴差异 + 一键复制。
+ * 粘贴内容只在本页内存中计算差异，不经 api() 发送、不写日志（KSYNC-06）。
+ */
+function renderResourceSyncBlock() {
+  const accounts = state.meta?.accounts || {};
+  const toggle = h(
+    'button',
+    {
+      class: 'btn sm',
+      type: 'button',
+      'aria-expanded': state.resourceOpen ? 'true' : 'false',
+      onclick: async () => {
+        state.resourceOpen = !state.resourceOpen;
+        render();
+        if (state.resourceOpen && !state.resourceModels) {
+          try {
+            state.resourceModels = await api('GET', '/models-sync');
+            render();
+          } catch (err) {
+            state.resourceModels = { error: formatApiError(err) };
+            render();
+          }
+        }
+      },
+    },
+    '同步到 Subdeck 资源',
+  );
+  if (!state.resourceOpen) {
+    return h('div', { class: 'info-box' }, h('div', { class: 'info-head' }, h('h3', { text: '资源接入辅助' }), toggle));
+  }
+  const models = state.resourceModels;
+  const known = Array.isArray(models?.known) ? models.known : [];
+  const available = Array.isArray(models?.available) ? models.available : [];
+  const collapseBtn = h(
+    'button',
+    { class: 'btn sm', type: 'button', 'aria-expanded': 'true', onclick: () => { state.resourceOpen = false; render(); } },
+    '收起',
+  );
+  const chipList = (ids, warn = false) => h('div', { class: 'chips model-list' }, ids.map((id) => chipOf(id, warn)));
+  const copyBtn = available.length > 0 || known.length > 0
+    ? h(
+        'button',
+        {
+          class: 'btn sm',
+          type: 'button',
+          onclick: async () => {
+            const list = available.length > 0 ? available : known;
+            const ok = await copyText(list.join('\n'));
+            showToast(
+              ok ? `已复制模型清单（${list.length} 个）` : '复制失败，请手动选择复制',
+              ok ? 'success' : 'error',
+            );
+          },
+        },
+        available.length > 0 ? `复制当前可用（${available.length}）` : `复制已知全集（${known.length}）`,
+      )
+    : null;
+  const summaryNode = h('div', { class: 'muted small' });
+  const diffNode = h('div', {});
+  const chipOf = (id, warn = false) => h('span', { class: `chip${warn ? ' warn' : ''}`, title: id, text: id });
+  /** 输入时只更新差异区域（不重绘整块，避免粘贴区丢焦点）。 */
+  const renderDiff = () => {
+    const current = state.resourceInput.trim() ? parseResourceLines(state.resourceInput) : null;
+    const currentDiff = current ? computeModelDiff(known, current.ids) : null;
+    if (!currentDiff) {
+      summaryNode.textContent = '';
+      diffNode.replaceChildren();
+      return;
+    }
+    summaryNode.textContent = current.truncated ? '粘贴内容超过 2000 行，超出部分已忽略。' : '';
+    if (currentDiff.missing.length === 0 && currentDiff.extra.length === 0) {
+      diffNode.replaceChildren(h('div', { class: 'muted small', text: '与资源当前模型行一致' }));
+      return;
+    }
+    diffNode.replaceChildren(
+      h('div', { class: 'muted small', text: `与资源对比：缺失 ${currentDiff.missing.length} · 多余 ${currentDiff.extra.length} · 一致 ${currentDiff.common.length}` }),
+      currentDiff.missing.length ? h('div', { class: 'chips' }, currentDiff.missing.map((id) => chipOf(id, true)), h('span', { class: 'cell-sub', text: '缺失（账号池有、资源无）' })) : null,
+      currentDiff.extra.length ? h('div', { class: 'chips' }, currentDiff.extra.map((id) => chipOf(id)), h('span', { class: 'cell-sub', text: '多余（资源里有、账号池没有，如占位值）' })) : null,
+    );
+  };
+  const pasteArea = h('textarea', {
+    class: 'textarea',
+    style: 'min-height: 90px',
+    placeholder: '粘贴 Subdeck 资源里现有的上游模型名，每行一个',
+    'aria-label': '资源当前模型行（可选）',
+    value: state.resourceInput,
+  });
+  pasteArea.addEventListener('input', () => {
+    state.resourceInput = pasteArea.value;
+    renderDiff();
+  });
+  const body = h(
+    'div',
+    { class: 'info-box' },
+    h('div', { class: 'info-head' }, h('h3', { text: '同步到 Subdeck 资源' }), collapseBtn),
+    h('div', { class: 'muted small', text: '资源写入走 Subdeck 管理页，插件不直接改资源。' }),
+    h('div', { class: 'muted small', text: '资源指向本入口不在 Subdeck 网关契约支持范围内，反向代理或升级变更后需复查。' }),
+    h('div', { class: 'muted small', text: '账号池有可用账号后，可在 Subdeck 资源页的模型列表点「从上游获取模型」一键导入；也可按下方清单手动添加。' }),
+    (accounts.total ?? 0) === 0
+      ? h(
+          'div',
+          { class: 'cell-sub warn', text: '账号池为空，暂无模型；资源测试会返回 404 / 503' },
+        )
+      : null,
+    models?.error
+      ? h('div', { class: 'cell-sub warn', text: `模型清单加载失败：${models.error}` })
+      : null,
+    !models || models.error
+      ? h('div', { class: 'muted small', text: '正在加载模型…' })
+      : h(
+          'div',
+          {},
+          h(
+            'div',
+            { class: 'kv-grid' },
+            h('div', { class: 'field' }, h('label', {}, `已知模型全集（${known.length}）`), chipList(known)),
+            h('div', { class: 'field' }, h('label', {}, `当前可用模型（${available.length}）`), chipList(available)),
+          ),
+          available.length > 0 || known.length > 0 ? h('div', {}, copyBtn) : null,
+          available.length === 0 && known.length > 0
+            ? h('div', { class: 'cell-sub warn', text: '当前无可用模型，清单为账号池已同步到的全部模型' })
+            : null,
+          known.length > available.length && available.length > 0
+            ? h('div', { class: 'cell-sub warn', text: `另有 ${known.length - available.length} 个已知模型当前无可用账号，未包含在清单中。` })
+            : null,
+        ),
+    (accounts.total ?? 0) === 0 ? null : h(
+      'div',
+      { class: 'field full' },
+      h('label', {}, '资源当前模型行（可选）'),
+      pasteArea,
+      h('span', { class: 'help', text: '只在本页比较，不会保存' }),
+      summaryNode,
+      diffNode,
+    ),
+  );
+  return body;
 }
 
 function kvItem(label, value) {
@@ -1055,9 +1257,17 @@ function closeModal() {
       /* ignore */
     }
   }
+  // 焦点归还（02-ui 必做 G）：关闭弹窗后把焦点还给打开前的触发元素
+  if (current?.returnFocus && typeof current.returnFocus.focus === 'function') {
+    try {
+      current.returnFocus.focus();
+    } catch {
+      /* ignore */
+    }
+  }
 }
 
-function showModal({ title, subtitle = '', wide = false, content, onClose = null }) {
+function showModal({ title, subtitle = '', wide = false, content, onClose = null, initialFocus = null, returnFocus = null }) {
   closeModal();
   const errorBox = h('div', { class: 'form-error', hidden: true });
   const setError = (message) => {
@@ -1092,7 +1302,18 @@ function showModal({ title, subtitle = '', wide = false, content, onClose = null
     modal,
   );
   els.modalRoot.replaceChildren(overlay);
-  state.modal = { setError, close: closeModal, onClose };
+  state.modal = { setError, close: closeModal, onClose, returnFocus };
+  // 必做 G：初始焦点——指定控件 → 弹窗内第一个可聚焦控件 → 右上角关闭按钮
+  const focusTarget = initialFocus
+    || modal.querySelector('.modal-body button, .modal-body input, .modal-body textarea, .modal-body select, .modal-body [tabindex]')
+    || modal.querySelector('button');
+  if (focusTarget && typeof focusTarget.focus === 'function') {
+    try {
+      focusTarget.focus();
+    } catch {
+      /* ignore */
+    }
+  }
   return { setError, modal };
 }
 
@@ -1110,7 +1331,7 @@ function option(value, label) {
   return h('option', { value }, label);
 }
 
-function openConfirm({ title, message, confirmLabel = '确认', danger = false, onConfirm, afterClose = null }) {
+function openConfirm({ title, message, confirmLabel = '确认', danger = false, onConfirm, afterClose = null, initialFocus = null, returnFocus = null }) {
   const cancel = h('button', { class: 'btn', type: 'button', onclick: closeModal }, '取消');
   const confirm = h('button', { class: `btn${danger ? ' danger' : ' primary'}`, type: 'button' }, confirmLabel);
   const content = h(
@@ -1119,11 +1340,14 @@ function openConfirm({ title, message, confirmLabel = '确认', danger = false, 
     h('p', { class: 'muted', text: message }),
     h('div', { class: 'modal-foot' }, cancel, confirm),
   );
-  const { setError } = showModal({ title, content });
+  const { setError } = showModal({ title, content, initialFocus: initialFocus || cancel, returnFocus });
   confirm.addEventListener('click', async () => {
     setDisabled(confirm, true, '处理中…');
+    const ownModal = state.modal;
     try {
       const result = await onConfirm();
+      // onConfirm 可能打开了新弹窗(如 Key 查看的引导版式):此时本弹窗已被替换,跳过关闭与 afterClose
+      if (state.modal !== ownModal) return;
       closeModal();
       if (afterClose) await afterClose(result);
       await loadAll({ silent: true });
@@ -1134,8 +1358,57 @@ function openConfirm({ title, message, confirmLabel = '确认', danger = false, 
   });
 }
 
-function openKeyRevealModal(rawKey, record, title = 'API Key 已生成') {
-  const input = h('input', { class: 'input mono', readOnly: true, value: rawKey, 'aria-label': '新 API Key' });
+/**
+ * Key 明文弹窗（v0.2.1，02-ui §4.2 两种版式；创建/轮换/查看共用）。
+ * 明文只存在于本弹窗构建时的局部变量与输入框 value；关闭即随节点移除，不写 state、不写日志。
+ * @param key 明文（可为 null → 不可恢复/引导版式）
+ * @param record Key 记录（列表投影）
+ * @param title 弹窗标题
+ * @param unrecoverable 不可恢复说明（key 为 null 时必传；前两种情形提供轮换入口）
+ * @param returnFocus 关闭后归还焦点的元素（02-ui 必做 G）
+ */
+function openKeyRevealModal(rawKey, record, title = 'API Key 已生成', { unrecoverable = null, returnFocus = null } = {}) {
+  const modalTitle = title;
+  if (!rawKey) {
+    // 不可恢复版式：一句原因 + 「轮换 Key」（unrecoverable.rotatable）或仅「关闭」
+    const rotateBtn = unrecoverable?.rotatable && record?.id
+      ? h(
+          'button',
+          {
+            class: 'btn primary',
+            type: 'button',
+            onclick: () => rotateKeyFlow({ id: record.id, label: record.label || '' }, { returnFocus: null }),
+          },
+          '轮换 Key',
+        )
+      : null;
+    const content = h(
+      'div',
+      { class: 'modal-body' },
+      h(
+        'div',
+        { class: 'key-reveal' },
+        h('div', { class: 'cell-main', text: record?.label || 'WorkBuddy 网关 Key' }),
+        h('div', { class: 'muted small', text: unrecoverable?.message || '该 Key 明文不可恢复；请轮换后使用新 Key。' }),
+      ),
+      h(
+        'div',
+        { class: 'modal-foot' },
+        rotateBtn,
+        h('button', { class: 'btn', type: 'button', onclick: closeModal }, '关闭'),
+      ),
+    );
+    showModal({ title: modalTitle, content, initialFocus: rotateBtn || content.querySelector('.modal-foot button'), returnFocus });
+    return;
+  }
+  // 有明文版式
+  const input = h('input', {
+    class: 'input mono',
+    readOnly: true,
+    value: rawKey,
+    'aria-label': 'API Key 明文',
+    autocomplete: 'off',
+  });
   const copy = h('button', { class: 'btn', type: 'button' }, '复制');
   copy.addEventListener('click', async () => {
     const ok = await copyText(rawKey);
@@ -1149,11 +1422,28 @@ function openKeyRevealModal(rawKey, record, title = 'API Key 已生成') {
       { class: 'key-reveal' },
       h('div', { class: 'cell-main', text: record?.label || 'WorkBuddy 网关 Key' }),
       h('div', { class: 'copy-row' }, input, copy),
-      h('div', { class: 'muted small', text: '明文只显示一次；客户端以 Authorization: Bearer <Key> 或 X-API-Key 传入' }),
+      h('div', { class: 'muted small', text: '已加密保存，可在列表「查看」随时复制。' }),
+      h('div', { class: 'muted small', text: '客户端以 Authorization: Bearer <Key> 或 X-API-Key 传入；请勿截图或外传。' }),
     ),
-    h('div', { class: 'modal-foot' }, h('button', { class: 'btn primary', type: 'button', onclick: closeModal }, '我已保存')),
+    h('div', { class: 'modal-foot' }, h('button', { class: 'btn primary', type: 'button', onclick: closeModal }, '关闭')),
   );
-  showModal({ title, content });
+  showModal({ title: modalTitle, content, initialFocus: copy, returnFocus });
+}
+
+/** 行内「轮换」与不可恢复弹窗共用流程（02-ui §4.1）：先确认，再轮换，成功后弹新明文。 */
+function rotateKeyFlow(key, { returnFocus = null } = {}) {
+  const busyRotate = state.busy.has(`key-rotate:${key.id}`);
+  openConfirm({
+    title: '轮换 API Key',
+    message: `确认轮换 Key「${key.label || key.id}」？旧 Key 立即失效，新 Key 将加密保存，可在列表随时查看。`,
+    confirmLabel: '轮换',
+    danger: true,
+    returnFocus,
+    onConfirm: async () => api('POST', `/keys/${key.id}/rotate`, {}),
+    afterClose: async (result) => {
+      openKeyRevealModal(result.key, result.record, 'API Key 已轮换', { returnFocus });
+    },
+  });
 }
 
 // ---------- 添加账号 ----------

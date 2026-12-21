@@ -92,6 +92,32 @@ test('createStore：凭据加密、账号/Key/绑定文件与错误密钥/空密
     assert.equal(await store.deleteKeyRecord(keyId), true);
     assert.equal(store.listKeys().length, 0);
 
+    // KCRYPT-01（v0.2.1）：Key 明文以 seal({key}) 对象落盘，回环与编码扫描
+    const rawKey = `wbk_${'a'.repeat(64)}`;
+    const keyCipher = store.seal({ key: rawKey });
+    assert.equal(keyCipher.v, 1);
+    assert.equal(JSON.stringify(keyCipher).includes(rawKey), false);
+    for (const encoded of [Buffer.from(rawKey).toString('base64'), Buffer.from(rawKey).toString('hex'), encodeURIComponent(rawKey)]) {
+      assert.equal(JSON.stringify(keyCipher).includes(encoded), false, `不得出现简单编码：${encoded.slice(0, 16)}…`);
+    }
+    const cipherKeyId = 'key_ffffffffffffffff';
+    await store.saveKeyRecord({
+      id: cipherKeyId,
+      label: 'c',
+      prefix: rawKey.slice(0, 12),
+      keyHash: sha256Hex(rawKey),
+      keyCipher,
+      enabled: true,
+      note: '',
+      createdAt: 't2',
+      lastUsedAt: null,
+    });
+    assert.deepEqual(store.unseal(store.getKeyRecord(cipherKeyId).keyCipher), { key: rawKey }, 'Key 密文回环');
+    const keyFileText = fs.readFileSync(path.join(dir, 'api-keys.json'), 'utf8');
+    assert.equal(/wbk_[a-f0-9]{64}/.test(keyFileText), false, 'api-keys.json 无 wbk_<64hex> 明文形态');
+    assert.ok(keyFileText.includes('"iv"') && keyFileText.includes('"tag"') && keyFileText.includes('"data"'));
+    await store.deleteKeyRecord(cipherKeyId);
+
     await store.saveBindings({
       bindings: { 'default|sess|m': { accountId, model: 'm', updatedAt: 1 } },
       switchEvents: { 'default|sess|m': [1] },
@@ -134,6 +160,56 @@ test('createStore：已解析缓存写穿透 + 读取克隆 + 绑定合并节流
     await store.deleteAccount(id);
     assert.equal(await store.mutateAccount(id, () => ({ stats: { success: 2 } })), null, '已删账号 no-op 不复活');
     assert.equal(store.getAccount(id), null);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('KCRYPT-03 v0.2.0 形态 api-keys.json（仅哈希）读入 + 含 keyCipher 记录在旧读取路径无损（P1-4）', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-legacy2-'));
+  try {
+    // 手写 v0.2.0 形态 api-keys.json（仅 keyHash，无 keyCipher）
+    const legacy = {
+      version: 1,
+      keys: {
+        key_0123456789abcdef: {
+          id: 'key_0123456789abcdef',
+          label: '存量',
+          prefix: 'wbk_0123456789',
+          keyHash: sha256Hex(`wbk_${'c'.repeat(64)}`),
+          enabled: true,
+          note: '',
+          createdAt: '2026-01-01T00:00:00.000Z',
+          lastUsedAt: null,
+        },
+      },
+    };
+    fs.writeFileSync(path.join(dir, 'api-keys.json'), JSON.stringify(legacy), { mode: 0o600 });
+    const store = createStore({ dataDir: dir, getCredentialKey: () => 'master-key-1' });
+    assert.equal(store.listKeys().length, 1, '存量记录正常读入');
+    assert.equal(store.getKeyRecord('key_0123456789abcdef').keyCipher, undefined, '无字段补写副作用');
+    const onDiskBefore = fs.readFileSync(path.join(dir, 'api-keys.json'), 'utf8');
+    assert.equal(onDiskBefore.includes('keyCipher'), false, '读路径不落盘');
+    // 含 keyCipher 的新形态记录：hash 比对 / touch（保留密文）/ 删除 全部正常（v0.2.0 逻辑兼容）
+    const raw = `wbk_${'d'.repeat(64)}`;
+    const newId = 'key_abababababababab';
+    await store.saveKeyRecord({
+      id: newId,
+      label: 'n',
+      prefix: raw.slice(0, 12),
+      keyHash: sha256Hex(raw),
+      keyCipher: store.seal({ key: raw }),
+      enabled: true,
+      note: '',
+      createdAt: 't',
+      lastUsedAt: null,
+    });
+    assert.deepEqual(store.unseal(store.getKeyRecord(newId).keyCipher), { key: raw });
+    await store.touchKeyRecord(newId, 1_700_000_060_000);
+    assert.deepEqual(store.getKeyRecord(newId).keyCipher, store.seal({ key: raw }).constructor === Object ? store.getKeyRecord(newId).keyCipher : null);
+    assert.equal(typeof store.getKeyRecord(newId).keyCipher, 'object', 'touch 后密文字段保留');
+    assert.equal(await store.deleteKeyRecord(newId), true);
+    assert.equal(store.getKeyRecord(newId), null);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

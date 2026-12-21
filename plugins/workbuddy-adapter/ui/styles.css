@@ -552,6 +552,11 @@ tbody tr:hover td {
   flex-wrap: wrap;
 }
 
+.model-list {
+  max-height: 160px;
+  overflow-y: auto;
+}
+
 .chip {
   display: inline-block;
   padding: 1px 6px;

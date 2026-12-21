@@ -179,12 +179,25 @@ export function validateChatRequestBody(rawBody) {
   return { model: body.model.trim(), messages: body.messages, stream: body.stream === true, body };
 }
 
-function isAccountCurrentlyUsable(account, nowMs) {
+export function isAccountCurrentlyUsable(account, nowMs) {
   if (!account || account.enabled === false || account.authExpired === true) return false;
   if ((Number(account.cooldown?.until) || 0) > nowMs) return false;
   const remain = account.quota?.remain;
   if (typeof remain === 'number' && Number.isFinite(remain) && remain <= 0) return false;
   return true;
+}
+
+/** 当前可用账号支持的模型 ID 集合（与 /v1/models 聚合同口径：启用、未过期、未冷却、有额度）。 */
+export function availableModelIds(accounts, nowMs = Date.now()) {
+  const ids = new Set();
+  for (const account of Array.isArray(accounts) ? accounts : []) {
+    if (!isAccountCurrentlyUsable(account, nowMs)) continue;
+    for (const item of Array.isArray(account.models) ? account.models : []) {
+      const id = typeof item === 'string' ? item : item?.id;
+      if (typeof id === 'string' && id.trim()) ids.add(id.trim());
+    }
+  }
+  return ids;
 }
 
 /** 可用模型聚合（AC-02）：只列「当前有可用账号支持」的模型；去重 + 稳定排序。 */

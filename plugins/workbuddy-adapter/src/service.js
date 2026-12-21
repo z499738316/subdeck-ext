@@ -20,6 +20,7 @@ import {
   notFound,
   validationError,
 } from './errors.js';
+import { unionModelIds } from './model-diff.js';
 import {
   attachAuthDocument,
   buildAuthDocument,
@@ -35,7 +36,7 @@ import {
   cleanText,
 } from './accounts.js';
 import { generateApiKey, keyPrefix, randomId, randomLoginId, sha256Hex } from './crypto.js';
-import { createGatewayHandler } from './gateway.js';
+import { availableModelIds, createGatewayHandler, isAccountCurrentlyUsable } from './gateway.js';
 import { createStore, isValidAccountId, isValidKeyId } from './storage.js';
 import {
   applyOutcome,
@@ -678,6 +679,11 @@ export function createService({
       createdAt: timestamp,
       lastUsedAt: null,
     };
+    // 决策 01-6：credentialKey 未设置时维持 v0.2.0 行为（允许创建 hash-only 旧形态，查看时提示先配置）；
+    // 已设置时先 seal 后落盘（P0-3），轮换/查看都以密文为准。
+    if (config.credentialKey) {
+      record.keyCipher = store.seal({ key: raw });
+    }
     await store.saveKeyRecord(record);
     log('info', 'api key created', { keyId: record.id });
     return { key: raw, record: publicKeyRecord(record) };
@@ -688,16 +694,66 @@ export function createService({
     const existing = store.getKeyRecord(keyId);
     if (!existing) throw notFound('API Key 不存在');
     const raw = generateApiKey();
+    // P0-3（v0.2.1）：以新明文重新 seal——不能沿用 {...existing} 带入的旧 keyCipher，否则「查看」会返回已失效的旧明文。
+    // credentialKey 缺失时保持 hash-only（与决策 01-6 的 createKey 行为一致）。
     const updated = {
       ...existing,
       prefix: keyPrefix(raw),
       keyHash: sha256Hex(raw),
+      keyCipher: config.credentialKey ? store.seal({ key: raw }) : undefined,
       enabled: true,
       updatedAt: nowIso(now()),
     };
+    if (!updated.keyCipher) delete updated.keyCipher;
     await store.saveKeyRecord(updated);
     log('info', 'api key rotated', { keyId });
     return { key: raw, record: publicKeyRecord(updated) };
+  }
+
+  /**
+   * 查看单枚 Key 明文（v0.2.1，仅管理通道；决策 01-1：POST + body {confirm:true}）。
+   * 五类失败固定响应（P0-2），判定顺序：无密文先于解密（避免旧版记录误报密钥不匹配）。
+   * 成功 { key, record } 与 create/rotate 一致；审计日志只含 keyId 与结果类别，不含明文/密文。
+   */
+  async function revealKey(keyId, body) {
+    if (!isValidKeyId(keyId) || !store.getKeyRecord(keyId)) throw notFound('API Key 不存在');
+    if (!isPlainObject(body) || body.confirm !== true) throw new ApiError(400, 'invalid_request', '缺少确认标志，需 {confirm:true}');
+    const record = store.getKeyRecord(keyId);
+    const audit = (outcome) => log('info', 'api key reveal', { keyId, outcome });
+    if (!config.credentialKey) {
+      audit('config_required');
+      throw new ApiError(409, 'config_required', '请先在插件配置中设置“凭据加密密钥”，再查看 Key 明文');
+    }
+    // 存量记录无密文（v0.2.0 及更早创建）：明确「不可恢复」，先于解密判定
+    if (!record.keyCipher || typeof record.keyCipher !== 'object') {
+      audit('not_recoverable');
+      throw new ApiError(409, 'key_not_recoverable', '该 Key 创建于旧版，明文不可恢复；请轮换后使用新 Key', { action: 'rotate' });
+    }
+    let doc;
+    try {
+      doc = store.unseal(record.keyCipher);
+    } catch {
+      // Key 面向文案（决策 01-7）：不改 storage.unseal 的账号面向文案，在 service 层捕获改写
+      audit('credential_key_mismatch');
+      throw new ApiError(409, 'credential_key_mismatch_key', '凭据加密密钥已更换，该 Key 明文无法恢复，请轮换');
+    }
+    const raw = doc?.key;
+    if (typeof raw !== 'string' || !/^wbk_[a-f0-9]{64}$/.test(raw) || sha256Hex(raw) !== record.keyHash) {
+      audit('not_recoverable');
+      throw new ApiError(409, 'key_not_recoverable', 'Key 密文无法还原为有效明文；请轮换后使用新 Key', { action: 'rotate' });
+    }
+    audit('revealed');
+    return { key: raw, record: publicKeyRecord(record) };
+  }
+
+  /** 模型并集只读接口（v0.2.1 AC-06）：known=所有未删除账号模型并集；available=当前可用账号支持模型。 */
+  function getModelsSync() {
+    const accounts = store.listAccounts();
+    const nowMs = now();
+    const known = unionModelIds(accounts);
+    const availableIds = availableModelIds(accounts, nowMs);
+    const available = unionModelIds(accounts.filter((account) => isAccountCurrentlyUsable(account, nowMs))).filter((id) => availableIds.has(id));
+    return { known, available };
   }
 
   async function deleteKey(keyId) {
@@ -811,7 +867,9 @@ export function createService({
       if (parts.length === 1 && method === 'POST') return createKey(body);
       if (parts.length === 2 && method === 'DELETE') return deleteKey(parts[1]);
       if (parts.length === 3 && parts[2] === 'rotate' && method === 'POST') return rotateKey(parts[1]);
+      if (parts.length === 3 && parts[2] === 'reveal' && method === 'POST') return revealKey(parts[1], body);
     }
+    if (parts[0] === 'models-sync' && parts.length === 1 && method === 'GET') return getModelsSync();
     if (parts[0] === 'bindings') {
       if (parts.length === 1 && method === 'GET') return getBindings();
       if (parts.length === 1 && method === 'DELETE') return clearBindings();

@@ -65,12 +65,12 @@ async function setup(t, { config = {}, backendOptions = {}, nowStart = 1_700_000
   };
 }
 
-test('meta 与配置：网关规格（v0.2.0 可用）、公共路径与凭据密钥检查', async (t) => {
+test('meta 与配置：网关规格（v0.2.1 可用）、公共路径与凭据密钥检查', async (t) => {
   const ctx = await setup(t);
   const meta = await apiCall(ctx.service, 'GET', '/meta');
   assert.equal(meta.status, 200);
   assert.equal(meta.data.plugin.id, 'workbuddy-adapter');
-  assert.equal(meta.data.plugin.version, '0.2.0');
+  assert.equal(meta.data.plugin.version, '0.2.1');
   assert.equal(meta.data.gateway.available, true);
   assert.equal(meta.data.gateway.reason, '');
   assert.equal(meta.data.gateway.routePath, '/plugin-http/workbuddy-adapter');
@@ -354,11 +354,22 @@ test('对外 API Key 管理与 OpenAI 网关入口（鉴权/模型列表/请求�
   const fileText = fs.readFileSync(path.join(ctx.dataDir, 'api-keys.json'), 'utf8');
   assert.equal(fileText.includes(rawKey), false);
   assert.ok(fileText.includes('keyHash'));
+  // v0.2.1（KREVEAL-01 补充）：落盘含 keyCipher 密文（v1 结构），仍无明文/简单编码
+  assert.ok(fileText.includes('keyCipher'));
+  assert.ok(fileText.includes('"iv"') && fileText.includes('"tag"') && fileText.includes('"data"'));
+  for (const encoded of [Buffer.from(rawKey).toString('base64'), Buffer.from(rawKey).toString('hex'), encodeURIComponent(rawKey)]) {
+    assert.equal(fileText.includes(encoded), false, `不得出现简单编码：${encoded.slice(0, 16)}…`);
+  }
   const list = await apiCall(ctx.service, 'GET', '/keys');
   assert.equal(list.data.total, 1);
   assertNoSecretsInValue(list.data, [rawKey]);
+  // v0.2.1（KREVEAL-13）：列表项字段集冻结，不含密文与哈希
+  const FIELD_SET = ['createdAt', 'enabled', 'id', 'label', 'lastUsedAt', 'note', 'prefix'];
+  assert.deepEqual(Object.keys(list.data.items[0]).sort(), FIELD_SET, '列表项字段集恰好冻结');
+  assert.equal(JSON.stringify(list.data).includes('keyHash'), false);
+  assert.equal(JSON.stringify(list.data).includes('keyCipher'), false);
 
-  // 网关入口（v0.2.0 经 handleHttp 接线）：校验 Key 与模型列表；细粒度数据面用例见 gateway-*.test.mjs
+  // 网关入口（经 handleHttp 接线）：校验 Key 与模型列表；细粒度数据面用例见 gateway-*.test.mjs
   const gatewayCall = (req) => {
     const response = createFakeResponse();
     const request = createFakeRequest(req);

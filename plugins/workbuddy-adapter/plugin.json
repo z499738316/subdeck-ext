@@ -2,7 +2,7 @@
   "apiVersion": "host.v1",
   "id": "workbuddy-adapter",
   "name": "WorkBuddy 适配器",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "type": "ai-adapter",
   "description": "WorkBuddy 账号池与 OpenAI 兼容网关：/v1/chat/completions 与 /v1/models，流式与非流式，账号池自动调度",
   "entry": "src/index.js",
@@ -29,7 +29,7 @@
       "label": "凭据加密密钥",
       "type": "password",
       "required": true,
-      "help": "用于加密账号登录态与敏感字段；更换后已有账号需重新导入或重新授权"
+      "help": "用于加密账号登录态与对外 API Key 明文；建议 ≥16 位随机值。更换后已有账号需重新导入、Key 明文需轮换"
     },
     {
       "key": "defaultRealm",
