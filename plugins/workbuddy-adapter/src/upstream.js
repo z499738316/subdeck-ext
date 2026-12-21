@@ -4,8 +4,10 @@
  */
 import { randomUUID } from 'node:crypto';
 import {
+  CHAT_COMPLETIONS_PATH,
   CLIENT_VERSIONS,
   CLI_USER_AGENTS,
+  CLI_VERSIONS,
   DAEMON_USER_AGENTS,
   DEFAULT_DOMAIN,
   DEPLOYMENT_TYPE,
@@ -249,7 +251,38 @@ function throwForEnvelope(res, action, { allowPending = false } = {}) {
   return { pending: false, env };
 }
 
-export function createUpstream({ httpRequest, now = () => Date.now() }) {
+/**
+ * 对话接口身份画像头（-work 档，对齐桌面端；协议笔记 §3）。
+ * 完全由插件常量 + 账号身份字段派生，不读取任何客户端入站头（P1-4）；不含 X-Device-Token。
+ */
+export function buildChatRequestHeaders(account, auth, { conversationId, requestId } = {}) {
+  const realm = account.realm === 'global' ? 'global' : 'cn';
+  const headers = {
+    ...buildUpstreamHeaders(account, auth, null, Date.now(), { mode: 'daemon' }),
+    accept: 'text/event-stream',
+    'x-ide-type': 'WorkBuddy',
+    'x-ide-name': 'WorkBuddy',
+    'x-ide-version': CLI_VERSIONS[realm],
+    'x-private-data': 'true',
+    'x-agent-intent': 'craft',
+    'x-agent-type': 'main',
+    'x-codebuddy-request': '1',
+    'x-conversation-id': conversationId,
+    'x-conversation-request-id': requestId,
+    'x-conversation-message-id': requestId,
+    'x-stainless-arch': 'x64',
+    'x-stainless-lang': 'js',
+    'x-stainless-os': 'MacOS',
+    'x-stainless-package-version': '4.90.0',
+    'x-stainless-retry-count': '0',
+    'x-stainless-runtime': 'node',
+    'x-stainless-runtime-version': process.version || 'v26.0.0',
+  };
+  if (realm === 'global') headers['x-agent-runtime'] = 'local-agent';
+  return headers;
+}
+
+export function createUpstream({ httpRequest, httpStream = null, now = () => Date.now() }) {
   if (typeof httpRequest !== 'function') throw new Error('httpRequest is required');
 
   function timeoutMs(config) {
@@ -431,6 +464,29 @@ export function createUpstream({ httpRequest, now = () => Date.now() }) {
         }
       }
       return normalizeModels(models);
+    },
+
+    /**
+     * /v2/chat/completions 流式调用（host.http.stream，沿用 http.request 权限）。
+     * 返回 {status, headers, body(AsyncIterable), abort(reason?)}；宿主 API 级失败按 error.code 抛出。
+     */
+    async streamChat({ account, auth, config, body, signal, conversationId }) {
+      if (typeof httpStream !== 'function') {
+        throw new ApiError(503, 'service_unavailable', '宿主未提供流式出站能力');
+      }
+      const backend = account.backend || backendForRealm(account.realm, config);
+      const requestId = randomHex(16);
+      const headers = buildChatRequestHeaders(account, auth, {
+        conversationId: conversationId || randomHex(16),
+        requestId,
+      });
+      return httpStream({
+        url: `${backend}${CHAT_COMPLETIONS_PATH}`,
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body),
+        signal,
+      });
     },
 
     async fetchBalance({ account, auth, config }) {

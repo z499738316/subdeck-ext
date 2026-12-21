@@ -61,7 +61,9 @@ const ALLOWED_TOP = new Set([
   'configSchema',
   'configReload',
 ]);
-const ALLOWED_PERMISSIONS = new Set(['network', 'allowPrivateNetwork', 'hostApi']);
+const ALLOWED_PERMISSIONS = new Set(['network', 'allowPrivateNetwork', 'publicHttp', 'hostApi']);
+/* 声明 publicHttp:true 时的最低宿主兼容版本（宿主公共插件路由自 4.25.0 提供）。 */
+const PUBLIC_HTTP_MIN_SUBDECK = [4, 25, 0];
 const ALLOWED_CONFIG_KEYS = new Set([
   'key',
   'label',
@@ -92,6 +94,35 @@ function parseCompatTokens(expr) {
     if (!/^(?:>=|<=|>|<|=)?\d+\.\d+\.\d+$/.test(token)) return false;
   }
   return tokens.length > 0;
+}
+
+function parseVersionTuple(text) {
+  const match = /^(\d+)\.(\d+)\.(\d+)$/.exec(String(text || '').trim());
+  if (!match) return null;
+  return [Number(match[1]), Number(match[2]), Number(match[3])];
+}
+
+function compareVersion(a, b) {
+  for (let i = 0; i < 3; i += 1) {
+    if (a[i] !== b[i]) return a[i] < b[i] ? -1 : 1;
+  }
+  return 0;
+}
+
+/** 解析 compatibility 表达式的最低允许版本（仅用于 publicHttp 下限检查）。 */
+function compatLowerBound(expr) {
+  if (typeof expr !== 'string' || !expr.trim()) return null;
+  let lowest = null;
+  for (const token of expr.trim().split(/\s+/)) {
+    // 上界（< / <=）不抬高下限，忽略
+    if (token.startsWith('<')) continue;
+    const match = /^(>=|>|=)?(\d+\.\d+\.\d+)$/.exec(token);
+    if (!match) return null; // 非法 token → 无法证明下限，按不满足处理
+    const version = parseVersionTuple(match[2]);
+    if (!version) return null;
+    if (!lowest || compareVersion(version, lowest) < 0) lowest = version;
+  }
+  return lowest;
 }
 
 function networkRuleOk(rule) {
@@ -244,6 +275,20 @@ function validateManifest(manifest, errors) {
       }
       if (perms.allowPrivateNetwork === true && (!Array.isArray(perms.network) || perms.network.length === 0)) {
         fieldError(errors, 'plugin.json.permissions.network', '允许内网时必须声明 network');
+      }
+      if (perms.publicHttp !== undefined && typeof perms.publicHttp !== 'boolean') {
+        fieldError(errors, 'plugin.json.permissions.publicHttp', '必须是布尔值');
+      }
+      if (perms.publicHttp === true) {
+        // 声明公共路由时：兼容下限不得低于 4.25.0（按语义版本解析下界）
+        const lower = compatLowerBound(manifest.compatibility?.subdeck);
+        if (!lower || compareVersion(lower, PUBLIC_HTTP_MIN_SUBDECK) < 0) {
+          fieldError(
+            errors,
+            'plugin.json.compatibility.subdeck',
+            '声明 publicHttp 时兼容下限不得低于 4.25.0',
+          );
+        }
       }
       if (perms.hostApi !== undefined) {
         if (!Array.isArray(perms.hostApi)) {
@@ -411,7 +456,25 @@ function validatePlugin(dir, errors, warnings) {
     if (/from\s+['"]\.\.\/\.\.\/(?:src|\.\.)/.test(text)) {
       errors.push(`${dir}/${manifest.entry}: 禁止 import 宿主内部模块`);
     }
+    // 声明 publicHttp:true 时入口源码须静态可见 handleHttp 导出（不 import() 插件入口）
+    if (isObject(manifest.permissions) && manifest.permissions.publicHttp === true && !hasHandleHttpExport(text)) {
+      errors.push(`${dir}/${manifest.entry}: 声明 publicHttp 时入口须导出 handleHttp`);
+    }
   }
+}
+
+/** 静态检测入口源码是否导出 handleHttp（export [async] function handleHttp / export { ... handleHttp ... }）。 */
+function hasHandleHttpExport(text) {
+  if (/\bexport\s+(?:async\s+)?function\s+handleHttp\s*\(/.test(text)) return true;
+  if (/\bexport\s+(?:const|let|var)\s+handleHttp\b/.test(text)) return true;
+  for (const match of text.matchAll(/\bexport\s*\{([^}]*)\}/g)) {
+    const items = match[1].split(',').map((item) => item.trim());
+    for (const item of items) {
+      // 形式：handleHttp | handleHttp as x | h as handleHttp | default as handleHttp
+      if (/^(?:[\w$]+\s+as\s+)?handleHttp$/.test(item)) return true;
+    }
+  }
+  return false;
 }
 
 function discoverPlugins() {

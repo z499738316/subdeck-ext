@@ -402,3 +402,272 @@ export function assertNoSecretsInValue(value, secrets) {
 export function headerOfRequest(req, name) {
   return headerOf(req?.headers, name);
 }
+
+/* ---------- v0.2.0 网关测试替身（先于功能实现，AC-13.3） ---------- */
+
+const ALLOWED_RESPONSE_HEADERS = new Set([
+  'content-type',
+  'content-disposition',
+  'retry-after',
+  'www-authenticate',
+  'openai-processing-ms',
+  'x-ratelimit-limit',
+  'x-ratelimit-remaining',
+  'x-ratelimit-reset',
+]);
+
+function abortReject(reason = 'aborted') {
+  return Promise.reject(Object.assign(new Error(reason), { code: reason }));
+}
+
+/**
+ * handleHttp `request` 替身（忠实契约）：headers 小写白名单子集；body 为 AsyncIterable<Uint8Array>（块 ≤16 KiB）；
+ * signal 可在测试中 abort（abort 后 body 迭代抛 code:'aborted'）。
+ */
+export function createFakeRequest({
+  method = 'GET',
+  path = '/',
+  query = {},
+  headers = {},
+  bodyText = '',
+  requestId = 'req-test-0001',
+  signal,
+} = {}) {
+  const controller = new AbortController();
+  const lower = {};
+  for (const [key, value] of Object.entries(headers)) lower[String(key).toLowerCase()] = String(value);
+  const chunks = [];
+  for (let offset = 0; offset < Buffer.byteLength(bodyText, 'utf8'); offset += 16 * 1024) {
+    chunks.push(Buffer.from(bodyText, 'utf8').subarray(offset, offset + 16 * 1024));
+  }
+  const request = {
+    method: String(method).toUpperCase(),
+    path,
+    query,
+    headers: lower,
+    requestId,
+    signal: signal || controller.signal,
+    abort: (reason) => controller.abort(reason),
+    async *[Symbol.asyncIterator]() {},
+  };
+  request.body = (async function* iterate() {
+    for (const chunk of chunks) {
+      if (request.signal.aborted) throw Object.assign(new Error('aborted'), { code: 'aborted' });
+      yield chunk;
+    }
+    if (request.signal.aborted) throw Object.assign(new Error('aborted'), { code: 'aborted' });
+  })();
+  return request;
+}
+
+/**
+ * handleHttp `response` 替身（忠实契约）：status(200–599)/setHeader 仅发头前且白名单；首次 write 自动发头
+ *（默认 200 + application/octet-stream）；write 返回 Promise（writeDelayMs 模拟慢客户端背压）；
+ * end 幂等；abort 后 write reject aborted、end 后 write reject closed；单块 >16 KiB 抛错。
+ */
+export function createFakeResponse({ writeDelayMs = 0 } = {}) {
+  const response = {
+    statusCode: 200,
+    headers: {},
+    headersSent: false,
+    writableEnded: false,
+    aborted: false,
+    writes: [],
+    get bodyText() {
+      return Buffer.concat(this.writes).toString('utf8');
+    },
+    status(code) {
+      if (response.headersSent) throw Object.assign(new Error('headers already sent'), { code: 'invalid_response' });
+      if (!Number.isInteger(code) || code < 200 || code > 599) {
+        throw Object.assign(new Error('invalid status'), { code: 'invalid_response' });
+      }
+      response.statusCode = code;
+      return response;
+    },
+    setHeader(name, value) {
+      if (response.headersSent) throw Object.assign(new Error('headers already sent'), { code: 'invalid_response' });
+      const lower = String(name).toLowerCase();
+      if (!ALLOWED_RESPONSE_HEADERS.has(lower)) {
+        throw Object.assign(new Error(`header not allowed: ${lower}`), { code: 'invalid_response' });
+      }
+      response.headers[lower] = String(value);
+      return response;
+    },
+    async write(chunk) {
+      if (response.writableEnded) throw Object.assign(new Error('closed'), { code: 'closed' });
+      if (response.aborted) throw Object.assign(new Error('aborted'), { code: 'aborted' });
+      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8');
+      if (buffer.length > 16 * 1024) throw Object.assign(new Error('chunk too large'), { code: 'invalid_response' });
+      response.headersSent = true;
+      response.writes.push(Buffer.from(buffer));
+      if (writeDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, writeDelayMs));
+      return true;
+    },
+    async end(chunk) {
+      if (response.writableEnded) return;
+      if (response.aborted) throw Object.assign(new Error('aborted'), { code: 'aborted' });
+      if (chunk !== undefined) {
+        const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8');
+        response.headersSent = true;
+        response.writes.push(Buffer.from(buffer));
+      }
+      response.headersSent = true;
+      response.writableEnded = true;
+    },
+    async json(status, body) {
+      response.status(status);
+      response.setHeader('content-type', 'application/json');
+      await response.end(JSON.stringify(body));
+    },
+    abort() {
+      response.aborted = true;
+    },
+  };
+  return response;
+}
+
+/** 把 handleHttp 调用包装为 {status, body(json), raw, response}。 */
+export async function callGateway(service, reqOptions, responseOptions = {}) {
+  const response = createFakeResponse(responseOptions);
+  const request = createFakeRequest(reqOptions);
+  await service.handleHttp(request, response);
+  let body = null;
+  try {
+    body = JSON.parse(response.bodyText);
+  } catch {
+    body = null;
+  }
+  return { status: response.statusCode, body, raw: response.bodyText, response, request };
+}
+
+/** SSE 文本 → data 帧数组（忽略注释/空行；[DONE] 保留为字符串 '[DONE]'）。 */
+export function parseSseFrames(text) {
+  const frames = [];
+  for (const block of String(text).split('\n\n')) {
+    for (const line of block.split('\n')) {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith('data:')) continue;
+      const payload = trimmed.slice(5).trim();
+      if (payload === '[DONE]') frames.push('[DONE]');
+      else frames.push(JSON.parse(payload));
+    }
+  }
+  return frames;
+}
+
+/** 错误包络三形态构造器（协议笔记 §5）：top | error-nested | data；数字/字符串 code 双态。 */
+export function wbEnvelope(shape, { code, msg, asString = false } = {}) {
+  const value = asString ? String(code) : Number(code);
+  if (shape === 'error-nested') return { error: { data: { code: value, msg } } };
+  if (shape === 'data') return { data: { code: value, msg } };
+  return { code: value, msg };
+}
+
+/** 把 SSE 脚本步骤渲染为上游文本块序列（每步一块）。 */
+export function renderSseScript(steps, { chunkId = 'chatcmpl-upstream-1' } = {}) {
+  const blocks = [];
+  let created = 0;
+  const wrap = (payload) => `data: ${JSON.stringify({ id: chunkId, object: 'chat.completion.chunk', created, model: 'upstream-model', ...payload })}\n\n`;
+  for (const step of steps) {
+    if (step.t === 'frame') {
+      created += 1;
+      const choice = { index: 0, ...(step.delta ? { delta: step.delta } : {}), ...(step.message ? { message: step.message } : {}) };
+      if (step.finish_reason !== undefined) choice.finish_reason = step.finish_reason;
+      blocks.push(
+        wrap({
+          choices: [choice],
+          ...(step.usage ? { usage: step.usage } : {}),
+          ...(step.errorNull ? { error: null } : {}),
+        }),
+      );
+    } else if (step.t === 'raw') {
+      blocks.push(step.text);
+    } else if (step.t === 'errorFrame') {
+      blocks.push(`data: ${JSON.stringify({ error: { message: step.message || 'upstream error', code: String(step.code), requestId: 'upstream-req-1' } })}\n\n`);
+    } else if (step.t === 'errorNull') {
+      blocks.push(wrap({ choices: [{ index: 0, delta: {} }], error: null }));
+    } else if (step.t === 'done') {
+      blocks.push('data: [DONE]\n\n');
+    } else if (step.t === 'stall') {
+      blocks.push({ stallMs: step.ms ?? 50 });
+    } else if (step.t === 'abort') {
+      blocks.push({ abort: true });
+    }
+  }
+  return blocks;
+}
+
+/**
+ * host.http.stream 假实现（挂到 createFakeHost）。按脚本返回 {status, headers, body, abort}。
+ * 脚本种类：{kind:'sse', steps} | {kind:'http', status, envelope, headers?} | {kind:'fail', code}
+ *          | {kind:'midStreamAbort'} | {kind:'hang'}。
+ */
+export function attachFakeHttpStream(fake, scripts) {
+  const state = fake.state;
+  state.streamCalls = [];
+  state.streamAborts = [];
+  fake.host.http.stream = async (req) => {
+    state.streamCalls.push({
+      url: req.url,
+      method: req.method,
+      headers: structuredClone(req.headers || {}),
+      body: req.body,
+      hasSignal: Boolean(req.signal),
+    });
+    const auth = String(req.headers?.authorization || '');
+    const script = typeof scripts === 'function' ? scripts(req, state.streamCalls.length) : scripts[auth] || scripts.default;
+    if (!script) throw hostError('network_denied', '未配置流式处理器');
+    if (script.kind === 'fail') throw hostError(script.code, script.message || 'stream failed');
+    if (script.kind === 'http') {
+      return {
+        status: script.status,
+        headers: { 'content-type': 'application/json', ...(script.headers || {}) },
+        body: (async function* gen() {
+          yield Buffer.from(JSON.stringify(script.envelope ?? { code: 500, msg: 'error' }), 'utf8');
+        })(),
+        abort() {},
+      };
+    }
+    if (script.kind === 'hang') {
+      return {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream' },
+        body: (async function* gen() {
+          await new Promise(() => {});
+          yield Buffer.from('');
+        })(),
+        abort() {},
+      };
+    }
+    const blocks = renderSseScript(script.steps || []);
+    let aborted = false;
+    return {
+      status: 200,
+      headers: { 'content-type': 'text/event-stream' },
+      body: (async function* gen() {
+        for (const block of blocks) {
+          if (aborted || req.signal?.aborted) {
+            throw Object.assign(new Error('aborted'), { code: 'aborted' });
+          }
+          if (typeof block === 'string') {
+            yield Buffer.from(block, 'utf8');
+            continue;
+          }
+          if (block.abort) {
+            throw Object.assign(new Error('出站响应中断'), { code: 'network_denied' });
+          }
+          if (block.stallMs) await new Promise((resolve) => setTimeout(resolve, block.stallMs));
+        }
+      })(),
+      abort(reason) {
+        aborted = true;
+        state.streamAborts.push(String(reason || ''));
+      },
+    };
+  };
+}
+
+/** 快捷：配置一个返回固定 SSE 脚本的流式出站。 */
+export function sseScript(steps) {
+  return { kind: 'sse', steps };
+}

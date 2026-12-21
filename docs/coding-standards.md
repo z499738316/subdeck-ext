@@ -31,6 +31,18 @@
 - `subscriptions.*`：读取投影严格 15 字段（`id`、`name`、`displayName`、`remark`、`tag`、`enabled`、`source`、`mergeSources`、`host`、`urlCount`、`processCount`、`noCache`、`noFlow`、`revision`、`updatedAt`；`kind` 已移除），绝不返回 `url`/`content` 正文；`update/delete` 必须带最新字符串 `expectedRevision`（CAS，冲突 `revision_conflict` 后重新读取重试）；订阅内容/来源可经 `subscriptions.content.write` 写入（内容上限 4 MiB；`update` 不接受 `name`，订阅名创建后不可变；同值更新幂等）。连接器写入失败时如实标注 `contentSynced=false` 与固定原因；内容不落盘、不入日志、不回显。
 - `handleApi` 返回 `{status, contentType, body}`，`contentType` 仅 `application/json` 或 `text/plain`，响应 ≤1 MiB，状态码 200–599；统一错误体 `{error:{code,message,fieldErrors?,details?}}`，不泄露堆栈、路径或凭据。
 
+## 公共路由与流式出站（`publicHttp` / `handleHttp` / `host.http.stream`）
+
+- 仅当确有对外 HTTP 接口需求时声明 `permissions.publicHttp: true`；声明后 `compatibility.subdeck` 下限 ≥4.25.0 且入口必须导出 `handleHttp(request, response)`（校验器静态检查）。
+- 插件自管鉴权：只接受 `Authorization: Bearer` / `X-API-Key` 等显式头，不接受 query/请求体传 Key；缺失/无效/停用/已删除统一同一 401 文案；鉴权先于请求体读取；存储异常 fail-closed 503。
+- 客户端可控数据设插件级上界（体量、消息/工具数量、嵌套深度、会话标识长度、SSE 帧与聚合字节），不得依赖宿主 32 MiB/64 MiB 等传输上限。
+- 发头后不可改状态码/头；已输出后的错误必须自写协议内错误帧并结束，不重放、不换号、不补 `[DONE]`；顶层捕获全部异常（宿主无 `--unhandled-rejections`，未处理拒绝会退出进程），`finally` 释放定时器/并发计数/上游句柄。
+- 入站头与客户端输入不拼进上游请求（出站头与缓存标识由插件派生）；对外错误与日志只含固定文案与 code，不含上游原始错误/业务码细节/账号标识/Key。
+- 凭证/状态写入用锁内读-改-写（不整条回写鉴权或选号时读到的快照），防复活已删账号或已轮换 Key。
+- 显式设置 `content-type`（SSE 用 `text/event-stream; charset=utf-8`，JSON 用 `application/json; charset=utf-8`），不返回 `text/html`；只使用宿主响应头白名单。
+- 流式出站只用 `host.http.stream`（沿用 `http.request` 权限）；处理消费者取消（`signal`/`abort()`）并等待/释放；宿主 API 级失败不计业务账号结果、不换号。
+- 公共路由宿主不写成功访问审计；需要取证时经 `host.log.write` 写每请求一条脱敏结构化日志（不含 Key/凭据/正文）。
+
 ## 安全与存储
 
 - 凭据与敏感数据：不写入源码、日志、错误消息、URL、前端响应；多实例凭据使用独立随机盐 + `scrypt` 派生密钥 + AES-256-GCM 加密后存储（参考 `plugins/xui-connector/src/crypto.js`、`storage.js`），密钥来自 `configSchema.password`；换密钥后明确提示重新录入。

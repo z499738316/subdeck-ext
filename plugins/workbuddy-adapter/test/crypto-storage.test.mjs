@@ -107,3 +107,34 @@ test('createStore：凭据加密、账号/Key/绑定文件与错误密钥/空密
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('createStore：已解析缓存写穿透 + 读取克隆 + 绑定合并节流（P1-7）', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-cache-'));
+  try {
+    const store = createStore({ dataDir: dir, getCredentialKey: () => 'master-key-1' });
+    const id = 'acc_0123456789abcdef';
+    await store.saveAccount({ id, label: 'a', createdAt: 't1' });
+    assert.equal(store.getAccount(id).label, 'a');
+    await store.mutateAccount(id, () => ({ stats: { success: 1 } }));
+    assert.deepEqual(store.getAccount(id).stats, { success: 1 });
+    const snapshot = store.getAccount(id);
+    snapshot.label = 'tampered';
+    assert.equal(store.getAccount(id).label, 'a', '读返回克隆，外部改动不污染缓存');
+
+    const base = 1_700_000_000_000;
+    await store.mergeBindings({ bindings: { k: { accountId: id, model: 'm', updatedAt: base } }, switchEvents: {} });
+    assert.equal(store.readBindings().bindings.k.updatedAt, base);
+    await store.mergeBindings({ bindings: { k: { accountId: id, model: 'm', updatedAt: base + 30_000 } }, switchEvents: {} });
+    assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'bindings.json'), 'utf8')).bindings.k.updatedAt, base, '60 秒内仅刷新 updatedAt 不落盘');
+    await store.mergeBindings({ bindings: { k: { accountId: id, model: 'm', updatedAt: base + 61_000 } }, switchEvents: {} });
+    assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'bindings.json'), 'utf8')).bindings.k.updatedAt, base + 61_000, '超过 60 秒落盘');
+    await store.mergeBindings({ bindings: {}, switchEvents: { k: [1, 2] } });
+    assert.deepEqual(store.readBindings().switchEvents.k, [1, 2], '切换计数变化落盘');
+
+    await store.deleteAccount(id);
+    assert.equal(await store.mutateAccount(id, () => ({ stats: { success: 2 } })), null, '已删账号 no-op 不复活');
+    assert.equal(store.getAccount(id), null);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -9,6 +9,7 @@
 - `network`: 无
 - `allowPrivateNetwork`: 否
 - `hostApi`: `config.read`、`log.write`
+- `publicHttp`: 否（可选，模板不声明；仅当插件需经宿主公共路由 `/plugin-http/<id>/*` 对外提供服务时声明 `true`，届时入口须导出 `handleHttp(request, response)` 且 `compatibility.subdeck` 下限 ≥4.25.0，见 `docs/plugin-development-guide.md` §3.5/§4.7）
 
 ## 配置项
 

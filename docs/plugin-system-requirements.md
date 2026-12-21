@@ -12,7 +12,7 @@
 Sub-Deck 目前是资源、聚合、AI 网关、监控与 MCP 的单实例自托管控制台。用户希望用插件扩展外部系统能力，首批典型场景：
 
 1. **3x-ui 连接器**：管理一个或多个 3x-ui 面板，把 3x-ui 客户端（client）同步为 Subdeck 代理订阅，支持按客户端生成订阅、节点选择、流量与状态同步。
-2. **WorkBuddy 适配器**：封装第三方 WorkBuddy 账号转 API 能力（例如 workbuddy2api），在 Subdeck 里提供账号/配置界面，并把兼容 OpenAI/Anthropic 的接口接入 AI 网关。
+2. **WorkBuddy 适配器**：封装第三方 WorkBuddy 账号转 API 能力，在 Subdeck 里提供账号/配置界面，并接入 AI 网关——按宿主方案 B（`docs/plugin-host.md`「AI 适配器接入（阶段 B）」）：插件经公共路由 `/plugin-http/<id>/v1` 对外提供 OpenAI Chat / Models 兼容面（`GET /v1/models`、`POST /v1/chat/completions`，流式/非流式），插件自管 API Key；不改 `/ai/<slug>` 网关、不新增 `plugin:<id>` 上游。v0.2.0 已实现（插件内 Node 实现，不依赖外部 workbuddy2api 进程）。
 
 目标：
 
@@ -232,6 +232,8 @@ DATA_DIR/
 | `config.get()` | `config.read` | 返回本插件解密配置（`password` 字段由主库加密保存） |
 | `storage.kv.get/set/delete/list` | `storage.kv` | 小体积 KV（单值 ≤64 KiB、≤1000 键、总量 ≤1 MiB，不加密） |
 | `http.request` | `http.request` + `network` | 受控出站 HTTP（每次请求/重定向 DNS 校验、私网策略、超时 10–30 秒、响应 ≤5 MiB、120 次/分且并发 ≤8） |
+| `http.stream` | `http.request`（沿用） | 受控流式出站（返回 `{status,headers,body,abort}`；首响应头 60 秒、idle 120 秒、总 1800 秒、响应 ≤128 MiB；独立限流 120 次/分、并发 ≤8） |
+| 公共路由 `/plugin-http/<id>/*` + `handleHttp` | manifest `permissions.publicHttp: true` | 插件对外 HTTP 接口（宿主负责路径/方法/头校验、限流、并发、流式响应、响应头白名单、固定安全头与 CORS、审计；入口导出 `handleHttp(request, response)`；`pat_` 前缀由宿主 401 拒绝） |
 | `subscriptions.list/get/create/update/delete/triggerSync` | `subscriptions.read`/`subscriptions.write`（内容/来源字段另需 `subscriptions.content.write`） | 代理订阅安全投影读写（严格 15 字段，不含内容正文）；`update/delete` 需字符串 `expectedRevision` CAS；支持写入订阅内容/来源（内容上限 4 MiB；`update` 不接受 `name`，订阅名创建后不可变；同值更新幂等） |
 | `aggregates.list/get/update` | `aggregates.read`/`aggregates.write` | 聚合安全投影读取/更新（CAS） |
 | `resources.list/get` | `resources.read` | 资源只读投影 |
@@ -462,12 +464,12 @@ updated_at TEXT NOT NULL;
 - **M1 需求与原型确认**：本需求文档 + HTML 效果图确认。
 - **M2 插件宿主 MVP**：manifest、子进程运行、安装/启停/配置/日志、管理页、内容框路由。
 - **M3 3x-ui 连接器插件**：多面板配置、节点/客户端管理、client→Subdeck 订阅映射与订阅内容同步（0.2.0 已落地；兼容 >=4.26.0）。
-- **M4 升级/回滚/备份完善 + WorkBuddy 适配器封装**：后续迭代。
+- **M4 升级/回滚/备份完善 + WorkBuddy 适配器封装**：插件侧 OpenAI 兼容网关已随 v0.2.0 落地（公共路由 + 流式 SSE + `host.http.stream` 出站）；升级/回滚/备份完善为后续迭代。
 
 ## 11. 风险与待确认
 
 - 插件无强沙箱：需确认只安装受信任插件；是否启用 Node 权限限制参数。
-- WorkBuddy2api 运行语言/形态（Node 适配器 vs 外部可执行文件/外部服务）待确认。
+- WorkBuddy2api 运行语言/形态：已关闭——在插件内以 Node（零运行时依赖）实现，不经外部可执行文件或外部服务。
 - 3x-ui 订阅内容获取方式：2026-12-20 用户再裁决为「远程订阅为默认」（插件写入来源与地址，内容由 Subdeck 引擎按地址获取；本地内容为回退模式）；宿主 `subscriptions.content.write` 已于 4.26.0 提供，插件 0.4.0 已实现。
 - 3x-ui 流量口径：`up + down` 与 VPS 双向计费约 2 倍差异，需要在 UI/文档提示。
 - 插件页面视觉与 a11y：需要提供 Subdeck CSS 变量/主题契约，复杂第三方页面由插件自行负责适配。

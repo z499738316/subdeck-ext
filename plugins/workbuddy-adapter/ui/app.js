@@ -12,7 +12,6 @@ const state = {
   error: null,
   busy: new Set(),
   modal: null,
-  basePath: '',
   oauthTimer: null,
 };
 
@@ -27,38 +26,93 @@ const els = {
   addAccount: document.getElementById('btn-add-account'),
 };
 
-// ---------- 宿主握手与 token ----------
+// ---------- 宿主握手与 token（宿主 4.26 契约：nonce + 文档级 sessionKey + load 后 ready）----------
 
 let token = null;
 let tokenWaiters = [];
 let lastTokenRequest = 0;
+let readySent = false;
+// nonce 只读自 URL query；sessionKey 只经 postMessage 获取；两者与 token 都只存内存，不写 URL/存储/日志。
+const handshake = {
+  nonce: new URLSearchParams(location.search).get('nonce') || '',
+  sessionKey: '',
+};
+let sessionKeyWaiters = [];
 
 function setTheme(theme) {
   document.documentElement.dataset.theme = theme === 'light' ? 'light' : 'dark';
 }
 
+function notifySessionKey() {
+  const waiters = sessionKeyWaiters;
+  sessionKeyWaiters = [];
+  for (const waiter of waiters) waiter();
+}
+
+function waitForSessionKey(timeoutMs = 8000) {
+  if (handshake.sessionKey) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const wake = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      const index = sessionKeyWaiters.indexOf(wake);
+      if (index >= 0) sessionKeyWaiters.splice(index, 1);
+      reject(new Error('宿主握手未完成，请重新打开插件页面'));
+    }, timeoutMs);
+    sessionKeyWaiters.push(wake);
+  });
+}
+
+function sendReady() {
+  if (readySent || !handshake.nonce) return;
+  readySent = true;
+  // 宿主仅在文档 load 后受理 ready（DOM 解析阶段的 ready 会被忽略）。
+  window.parent.postMessage(
+    { source: 'plugin', type: 'subdeck:ready', nonce: handshake.nonce },
+    '*',
+  );
+}
+
 function requestToken(force = false) {
+  if (!handshake.nonce || !handshake.sessionKey) return;
   const nowMs = Date.now();
   if (!force && nowMs - lastTokenRequest < 800) return;
   lastTokenRequest = nowMs;
-  window.parent.postMessage({ source: 'plugin', type: 'subdeck:token-request' }, '*');
+  window.parent.postMessage(
+    {
+      source: 'plugin',
+      type: 'subdeck:token-request',
+      nonce: handshake.nonce,
+      sessionKey: handshake.sessionKey,
+    },
+    '*',
+  );
 }
 
 function getToken() {
   if (token) return Promise.resolve(token);
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      const index = tokenWaiters.indexOf(waiter);
-      if (index >= 0) tokenWaiters.splice(index, 1);
-      reject(new Error('等待宿主令牌超时，请重试'));
-    }, 8000);
-    const waiter = (value) => {
-      clearTimeout(timer);
-      resolve(value);
-    };
-    tokenWaiters.push(waiter);
-    requestToken(true);
-  });
+  return (async () => {
+    try {
+      await waitForSessionKey();
+    } catch (error) {
+      throw new Error(error?.message || '宿主握手未完成，请重新打开插件页面');
+    }
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const index = tokenWaiters.indexOf(waiter);
+        if (index >= 0) tokenWaiters.splice(index, 1);
+        reject(new Error('获取宿主令牌超时，请重试'));
+      }, 8000);
+      const waiter = (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      };
+      tokenWaiters.push(waiter);
+      requestToken(true);
+    });
+  })();
 }
 
 function receiveToken(value) {
@@ -70,11 +124,18 @@ function receiveToken(value) {
 }
 
 window.addEventListener('message', (event) => {
+  // 只接受宿主父窗口的消息：忽略同页其它框架投递的伪造 init/token。
+  if (event.source !== window.parent) return;
   const data = event.data;
   if (!data || data.source !== 'subdeck') return;
   if (data.type === 'subdeck:init') {
     setTheme(data.payload?.theme);
-    if (typeof data.payload?.basePath === 'string') state.basePath = data.payload.basePath;
+    const sessionKey = data.payload?.sessionKey;
+    if (typeof sessionKey === 'string' && sessionKey && !handshake.sessionKey) {
+      handshake.sessionKey = sessionKey;
+      notifySessionKey();
+      requestToken(true);
+    }
     render();
   } else if (data.type === 'subdeck:theme') {
     setTheme(data.payload?.theme);
@@ -403,7 +464,7 @@ function tableNode(columns, rows, options = {}) {
   const hasWidth = normalized.some((col) => col.width);
   return h(
     'div',
-    { class: 'table-wrap' },
+    { class: 'table-wrap', tabindex: '0', role: 'region', 'aria-label': '数据表格，可横向滚动' },
     h(
       'table',
       { style: options.minWidth ? `min-width:${options.minWidth}px` : undefined },
@@ -640,17 +701,19 @@ function pageOrigin() {
   }
 }
 
+/** 对外 Base URL：覆盖值优先；否则 页面 origin + 公共路由路径（/plugin-http/workbuddy-adapter/v1）。 */
 function gatewayBaseUrl() {
-  const override = state.meta?.config?.publicBaseUrlOverride || state.meta?.gateway?.baseUrlOverride || '';
-  if (override) return override.replace(/\/+$/, '');
-  const prefix = String(state.basePath || '').replace(/\/+$/, '');
-  const route = state.meta?.gateway?.routePath || '/plugin-http/workbuddy';
-  return `${pageOrigin()}${prefix}${route}`.replace(/\/+$/, '');
+  const override = String(state.meta?.config?.publicBaseUrlOverride || state.meta?.gateway?.baseUrlOverride || '').trim();
+  if (override) return { url: override.replace(/\/+$/, ''), fromOverride: true };
+  const path = state.meta?.gateway?.publicBasePath || '/plugin-http/workbuddy-adapter/v1';
+  return { url: `${pageOrigin()}${path}`.replace(/\/+$/, ''), fromOverride: false };
 }
 
 function renderKeysTab() {
   const gateway = state.meta?.gateway || {};
-  const baseUrl = gatewayBaseUrl();
+  const accounts = state.meta?.accounts || {};
+  const keys = state.meta?.keys || {};
+  const { url: baseUrl, fromOverride } = gatewayBaseUrl();
   const copyBtn = h(
     'button',
     {
@@ -663,21 +726,48 @@ function renderKeysTab() {
     },
     '复制',
   );
+  const availableParts = [h('span', {}, '可用账号 ', h('strong', { class: 'cell-main', text: `${accounts.active ?? 0}` }), ` / ${accounts.total ?? 0}`)];
+  const unavailable = [
+    ['冷却中', accounts.cooling],
+    ['已停用', accounts.disabled],
+    ['额度耗尽', accounts.quotaExhausted],
+    ['需重新授权', accounts.authExpired],
+  ].filter(([, count]) => Number(count) > 0);
+  for (const [label, count] of unavailable) availableParts.push(` · ${label} ${count}`);
+  const warnings = [];
+  if (!gateway.available) warnings.push(`入口暂不可用：${gateway.reason || '入口暂不可用'}`);
+  if ((accounts.total ?? 0) === 0) {
+    warnings.push('还没有账号，请求将返回 503；请先添加账号');
+  } else if ((accounts.active ?? 0) === 0) {
+    warnings.push('暂无可用账号，请求将返回 503（账号额度耗尽时为 402）；请在「账号池」查看');
+  }
+  if ((keys.total ?? 0) === 0) warnings.push('尚无 API Key，请先生成 Key');
+  else if ((keys.enabled ?? 0) === 0) warnings.push('没有启用中的 API Key，请求将返回 401');
+  if (fromOverride && !/\/v1$/.test(baseUrl)) warnings.push('配置的 Base URL 不以 /v1 结尾，客户端可能请求到错误路径');
   const info = h(
     'div',
     { class: 'info-box' },
     h(
       'div',
       { class: 'info-head' },
-      h('h3', { text: 'Subdeck 上游配置' }),
-      gateway.available ? badge('可用', 'ok') : badge('公共入口待接入', 'warn'),
+      h('h3', { text: 'OpenAI 兼容入口' }),
+      gateway.available ? badge('可用', 'ok') : badge('未就绪', 'warn'),
     ),
+    h('div', { class: 'cell-sub' }, ...availableParts),
     h(
       'div',
       { class: 'copy-row' },
       h('input', { class: 'input mono', readOnly: true, value: baseUrl, 'aria-label': '对外 Base URL' }),
       copyBtn,
     ),
+    h('div', { class: 'muted small', text: '仅支持 /v1/models 与 /v1/chat/completions；暂不支持图片输入。' }),
+    h('div', {
+      class: 'muted small',
+      text: fromOverride
+        ? '来自插件配置「对外 Base URL」。'
+        : '按当前访问地址推算；经反向代理访问时以反代配置为准，可在插件配置填写「对外 Base URL」。',
+    }),
+    ...warnings.map((text) => h('div', { class: 'cell-sub warn', text })),
   );
 
   if (state.keys.length === 0) {
@@ -742,7 +832,7 @@ function renderKeysTab() {
               onclick: () =>
                 openConfirm({
                   title: '删除 API Key',
-                  message: `确认删除 Key「${key.label || key.id}」？使用该 Key 的 Subdeck 上游将立即失效。`,
+                  message: `确认删除 Key「${key.label || key.id}」？使用该 Key 的客户端将立即失效。`,
                   confirmLabel: '删除',
                   danger: true,
                   onConfirm: async () => {
@@ -801,6 +891,29 @@ function renderPoolTab() {
       kvItem('凭据密钥', meta.config.credentialKeySet ? '已设置' : '未设置'),
       kvItem('国内上游', meta.config.cnBackend),
       kvItem('国际上游', meta.config.globalBackend),
+    ),
+  );
+
+  const maxAttempts = meta.config.maxAccountsPerRequest;
+  const rules = h(
+    'div',
+    {},
+    h('h3', { text: '调度规则' }),
+    h(
+      'div',
+      { class: 'kv-grid' },
+      kvItem(
+        '会话识别',
+        meta.config.sessionAffinity
+          ? '同一 Key + 同一模型下，按请求头 x-session-id 识别会话并尽量固定账号；没有该请求头时用请求体的 prompt_cache_key；两者都没有则按普通调度，不做绑定。'
+          : '会话亲和已关闭：每个请求按普通调度，不建立会话绑定。',
+      ),
+      kvItem(
+        '换号规则',
+        meta.config.autoSwitchOn429
+          ? `账号被限流、额度不足或登录失效时，在向客户端输出内容前换下一个账号重试，单请求最多尝试 ${maxAttempts} 个账号；已开始输出后出错只返回错误，不换号、不重放。`
+          : '自动切换已关闭：账号出错时直接把错误返回客户端，不换号。已开始输出后出错只返回错误，不重放。',
+      ),
     ),
   );
 
@@ -871,7 +984,7 @@ function renderPoolTab() {
     );
   }
 
-  return h('div', { class: 'content', style: 'display:grid;gap:14px' }, settings, bindingSection);
+  return h('div', { class: 'content', style: 'display:grid;gap:14px' }, settings, rules, bindingSection);
 }
 
 function renderContent() {
@@ -1034,9 +1147,9 @@ function openKeyRevealModal(rawKey, record, title = 'API Key 已生成') {
     h(
       'div',
       { class: 'key-reveal' },
-      h('div', { class: 'cell-main', text: record?.label || 'WorkBuddy 上游 Key' }),
+      h('div', { class: 'cell-main', text: record?.label || 'WorkBuddy 网关 Key' }),
       h('div', { class: 'copy-row' }, input, copy),
-      h('div', { class: 'muted small', text: '明文只显示一次' }),
+      h('div', { class: 'muted small', text: '明文只显示一次；客户端以 Authorization: Bearer <Key> 或 X-API-Key 传入' }),
     ),
     h('div', { class: 'modal-foot' }, h('button', { class: 'btn primary', type: 'button', onclick: closeModal }, '我已保存')),
   );
@@ -1375,8 +1488,8 @@ async function openEditAccountModal(account) {
       field('账号名称', labelInput),
       field('备注', noteInput),
       field('优先级', priorityInput),
-      field('并发上限', concurrencyInput),
-      field('RPM 上限', rpmInput, { placeholder: '0 不限' }),
+      field('并发上限', concurrencyInput, { help: 'v0.2.0 暂未强制生效（受宿主每插件并发 8 限制）' }),
+      field('RPM 上限', rpmInput, { help: 'v0.2.0 暂未强制生效；0 表示不限' }),
       field('模型白名单', allowlistInput, { full: true }),
       h('div', { class: 'field full' }, h('label', { class: 'check' }, enabledInput, '启用账号')),
     ),
@@ -1418,7 +1531,7 @@ async function openEditAccountModal(account) {
 // ---------- 对外 Key 弹窗 ----------
 
 function openCreateKeyModal() {
-  const labelInput = h('input', { class: 'input', maxlength: 60, placeholder: '如：Subdeck 上游 Key', required: true });
+  const labelInput = h('input', { class: 'input', maxlength: 60, placeholder: '如：我的客户端', required: true });
   const noteInput = h('input', { class: 'input', maxlength: 200, placeholder: '可选' });
   const submit = h('button', { class: 'btn primary', type: 'submit' }, '生成 Key');
   const cancel = h('button', { class: 'btn', type: 'button', onclick: closeModal }, '取消');
@@ -1470,7 +1583,8 @@ document.addEventListener('keydown', (event) => {
 
 const params = new URLSearchParams(location.search);
 setTheme(params.get('theme') || 'dark');
-state.basePath = params.get('basePath') || '';
 render();
-window.parent.postMessage({ source: 'plugin', type: 'subdeck:ready' }, '*');
+// 4.26 握手：load 后发 ready（携带 URL nonce）；sessionKey 由 subdeck:init 交付后发 token-request。
+if (document.readyState === 'complete') sendReady();
+else window.addEventListener('load', sendReady);
 void loadAll();

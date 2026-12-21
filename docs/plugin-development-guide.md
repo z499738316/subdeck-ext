@@ -140,6 +140,7 @@ rm -rf "$WORK" "$STAGE"
 | --- | --- |
 | `network` | 出站域名白名单数组（≤50 项）。支持精确主机、`*.example.com` 后缀通配、`*`，可带 `:port`；禁止路径、凭据、查询串。大小写归一。 |
 | `allowPrivateNetwork` | 布尔，默认 `false`。仅当确实需要访问内网/回环面板时显式 `true`，且此时 `network` 不能为空。`http://` 仅允许在 `allowPrivateNetwork=true` 且目标为私网地址时使用。云元数据地址始终拒绝。 |
+| `publicHttp` | 布尔，默认 `false`。显式 `true` 后插件才可经公共路由 `/plugin-http/<id>/*` 对外提供 HTTP 接口（旧 manifest 无该字段按 false 兼容且不重确认；升级 false→true 触发管理员权限确认「公共 HTTP 路由」并阻断自动更新）。声明 `true` 时校验器要求：`compatibility.subdeck` 下限不低于 `4.25.0`，且入口源码静态可见 `handleHttp` 导出（校验器不 `import()` 插件入口）。 |
 | `hostApi` | 只能从以下 11 个 token 中选择，不能重复：`config.read`、`storage.kv`、`http.request`、`subscriptions.read`、`subscriptions.write`、`subscriptions.content.write`、`aggregates.read`、`aggregates.write`、`resources.read`、`notifications.emit`、`log.write`。 |
 
 多面板连接器（面板地址由用户动态填写）通常需要 `network: ["*"]` 与 `allowPrivateNetwork: true`，宿主预览时会给出通配/内网风险提示；这是预期行为，应在 README 说明。
@@ -172,6 +173,7 @@ export async function activate(host) {}                      // 必填
 export async function deactivate() {}                        // 可选
 export async function migrate(host, { from, to }) {}         // dataVersion 提升时必需
 export async function handleApi(request) {}                  // 可选：页面/外部调用插件 API
+export async function handleHttp(request, response) {}       // 可选：公共路由 /plugin-http/<id>/*（需 permissions.publicHttp: true，见 §4.7）
 export async function configChanged(host) {}                 // configReload: "live" 且配置变更时调用
 ```
 
@@ -238,11 +240,25 @@ function error(status, code, message, extra = {}) {
 
 宿主转发细节（实测）：无请求体的 GET/DELETE 在非 JSON `Content-Type` 下可能以字符串 `"[object Object]"` 传入 `request.body`。插件应忽略 GET/HEAD 的请求体，并在非 `application/json` content-type 时把该形式视为空请求体（参考 `plugins/xui-connector/src/service.js` 的 `parseRequestBody`）。
 
+### 3.5 `handleHttp(request, response)`（公共路由；需 `permissions.publicHttp: true`）
+
+插件入口导出 `async function handleHttp(request, response)` 后，宿主把 `/plugin-http/<id>/*` 的请求交给它（路径、方法、限额、响应头白名单、固定安全头与 CORS 由宿主负责；详见 `docs/plugin-host.md`「公共插件路由」「`handleHttp` 与 IPC 流式通道」）。语义要点：
+
+- **可并发重入**：同一进程内会并发调用多个请求；请求态必须放在每次调用的闭包/局部变量中，不得放在模块级可变状态里（模块级只保留 `service` 之类只读引用）。
+- `request`（只读）：`method`（大写）、`path`（解码后的子路径，`/` 开头）、`query`、`headers`（小写白名单，含宿主生成的 `x-request-id`；入站的 `authorization`/`x-api-key`/`x-session-id`/`user-agent` 等原样透传，但 `Cookie`/`Origin`/`X-Forwarded-*` 不转发）、`requestId`、`body`（`AsyncIterable<Uint8Array>`，块 ≤16 KiB，按需拉取；未消费时宿主丢弃剩余请求体）、`signal`（客户端断开/超时/停用/关闭时中止；中止后 `body` 迭代抛 `code:'aborted'`）。
+- `response`：`status(200–599)`、`setHeader(name, value)`（仅发头前；白名单：`content-type`、`content-disposition`、`retry-after`、`www-authenticate`、`openai-processing-ms`、`x-ratelimit-*`；非法/禁止头抛 `invalid_response`）、`write(chunk)`（Promise；UTF-8/原始字节 ≤16 KiB；首次写自动发头；背压由宿主信用窗口控制；`end` 后 reject `closed`，取消后 reject `aborted`）、`end(chunk?)`、`json/text`、`signal`、只读 `writableEnded`。
+- **发头前**可改状态码/响应头；**发头后**再改状态码或设置非白名单头会抛 `invalid_response`，已输出后抛异常等价于连接中止（不会补帧）。因此已输出后的错误必须自己写成协议内错误帧（如 SSE `data: {"error":...}`）再 `end()`。
+- 宿主不解析/校验请求体与响应体内容：插件必须自管鉴权（`Authorization`/`X-API-Key`，不接受 query/请求体传 Key）、插件侧体量上限、脱敏、输出白名单，并捕获所有异常（宿主启动参数不含 `--unhandled-rejections`，未处理拒绝会退出进程；自动重启默认关闭）。
+- 必须显式设置 `content-type`（宿主默认 `application/octet-stream`）；不要返回 `text/html`。
+- 宿主对公共路由不写成功访问审计（仅宿主侧拒绝与出站流审计）；需要取证时插件经 `host.log.write` 写脱敏的结构化日志（每请求 ≤2 行、不含 Key/凭据/正文）。
+- 路径/方法/`OPTIONS` 预检/405/路径穿越/非法 query/`pat_` 前缀拒绝/`Cookie` 不转发/限流/并发/响应总时长与体量上限/固定安全头与 CORS 均由宿主负责；不要重复实现，也不能依赖宿主未承诺的行为。
+- 反向代理：`/plugin-http/` 前缀需单独配置 nginx location（关闭响应与请求缓冲、`client_max_body_size` ≥ 34m、`proxy_read_timeout`/`proxy_send_timeout` 1800s、关闭压缩缓存；不记录 `Authorization`/`X-API-Key` 与正文）。
+
 ## 4. 宿主 API（`host`）
 
 `host` 是唯一外部交互面，未列方法不可用。每次调用都经过权限二次校验、限流与错误映射；抛出错误时带有 `error.code`（如 `permission_denied`、`network_denied`、`rate_limited`、`invalid_params`、`revision_conflict`、`not_found`）。
 
-限流（每插件）：读 600 次/分；写 60 次/分；`http.request` 120 次/分且并发 ≤8；`notifications.emit` 30 次/分；`log.write` 600 次/分。超限返回 `rate_limited`。
+限流（每插件）：读 600 次/分；写 60 次/分；`http.request` 120 次/分且并发 ≤8；`host.http.stream` 独立桶 120 次/分、并发每插件 ≤8；`notifications.emit` 30 次/分；`log.write` 600 次/分。超限返回 `rate_limited`。
 
 ### 4.1 `host.config.get()`
 
@@ -293,6 +309,25 @@ function error(status, code, message, extra = {}) {
 | `host.notifications.emit({title,message,level?})` | `notifications.emit` | title ≤100，message ≤2000，level `info/warn/error`；宿主向已配渠道分发 |
 | `host.log.write({level,message,meta?})` | `log.write` | level `debug/info/warn/error`；message ≤8 KiB；meta 序列化后 ≤4 KiB；宿主会替换已知配置密码值与常见凭据形态，但插件仍必须自行脱敏 |
 
+### 4.6 `host.http.stream(req)` 流式出站
+
+权限沿用 `http.request`（`hostApi` 含 `http.request` 且 `network` 非空；`allowPrivateNetwork` 同样适用；无新 token）。`req` 字段：`url`（≤2000，http/https，无 userinfo/控制字符）、`method`（缺省 GET）、`headers`（≤50，名/值同 `http.request`，拒绝逐跳头/`host`/`content-length`）、`body`（`string | Uint8Array | AsyncIterable<Uint8Array>`，GET/HEAD 不允许，≤32 MiB，经流式 IPC 传输）、`signal`（可选 `AbortSignal`，中止上游并释放）。返回 `{status, headers, body(AsyncIterable<Uint8Array>), abort(reason?)}`：`status` 为最终非重定向状态码；`headers` 小写过滤；`body` 为拉取驱动的异步迭代（块 ≤16 KiB；`break`/`return()`/`abort()`/`signal` 中止并释放；响应头后断流/idle/stall/超字节抛固定 `code:'network_denied'`）。
+
+- 安全边界与 `http.request` 相同：仅 http/https、每跳 DNS+私网+白名单校验并固定已校验 IP、重定向 ≤3 跳（301/302/303/307/308）、禁 HTTPS→HTTP 降级、跨主机剥离敏感头、云元数据始终拒绝、系统证书校验；不读取代理环境变量；URL/头/正文不写日志/审计。
+- 与 `http.request` 的差异：响应体是流（可边读边写，适合转发 SSE），默认 5 MiB/10 秒/30 秒的 `http.request` 约束不适用；流式限额为首响应头 60 秒、流式 idle 120 秒、消费者停滞 120 秒、总时长 1800 秒、响应总字节 ≤128 MiB、请求体 idle 15 秒/总 300 秒/≤32 MiB。响应头前失败按 `error.code`（`permission_denied`/`network_denied`/`rate_limited`/`invalid_params`/`internal`）抛出；收到响应头后运行期失败以 `code:'network_denied'`（文案「出站响应中断」）从 `body` 迭代抛出。
+- 流式调用必须处理消费者取消（`signal` 或 `abort()`）并在 `finally` 中释放；每条流式调用写 `plugin_host.http_stream` 审计（只含白名单字段）。
+
+### 4.7 公共插件路由 `/plugin-http/<id>/*`
+
+- 仅当「已安装 + `enabled=true` + `permissions.publicHttp=true` + 运行中 + 入口导出 `handleHttp`」时分发；否则固定 404/503 且不泄露存在/版本/原因。方法支持 `GET/HEAD/POST/PUT/PATCH/DELETE/OPTIONS`；`OPTIONS` 由宿主 204 预检，不触达插件；其他方法 405 + `Allow`。
+- 路径/query 严格校验（禁止 `\`、控制字符、`//`、`.`/`..`（含编码）、`%2f`/`%5c`/`%00`、非法 `%`、含 `#`）；原始 target ≤8192 字节、子路径 ≤2048、query 原始 ≤8192；失败 400 `invalid_path`/`invalid_query`。
+- 认证隔离：不执行管理员 Cookie/CSRF/PAT 通道，`Cookie` 永不转发；`Authorization: Bearer pat_...` / `X-API-Key: pat_...` 由宿主 401 `invalid_credential`；仅转发白名单请求头（`content-type`、`accept`、`accept-language`、`authorization`、`x-api-key`、`user-agent`、`anthropic-version`、`anthropic-beta`、`openai-organization`、`openai-project`、`idempotency-key`、`x-session-id` 及宿主覆盖的 `x-request-id`）；单值 ≤4096、总数 ≤32、总 ≤16 KiB；超限 400 `invalid_headers`。
+- 请求体经 IPC 流式转发（≤32 MiB，超限 413 `payload_too_large`；idle 15 秒/总 300 秒 → 408 `request_timeout`；非 identity `Content-Encoding` 415）；响应流：首包 60 秒、idle 120 秒、总 1800 秒、响应总字节 ≤64 MiB；单块 ≤16 KiB 与信用窗口背压；宿主不自动重试已开始的流。
+- 响应头白名单 + 固定安全头（`Cache-Control: no-store`、`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`、CORS `Access-Control-Allow-Origin: *` 且永不 `Access-Control-Allow-Credentials`、不 `Set-Cookie`）；插件非法响应头在发头前 → 500 `plugin_error`，已发头 → 中止连接。
+- 限流：全局每 IP 300、每插件+IP 120、每插件 600（每 60 秒），并发流每插件 8、全局 64；超限 429 `rate_limited`/`plugin_busy` + `Retry-After`。
+- 宿主对公共路由不写成功访问审计，只写宿主侧拒绝（`plugin_host.api_denied`）与出站流审计（`plugin_host.http_stream`）；错误体为宿主固定形状 `{"error":{"message","type":"plugin_http_error","param":null,"code"}}`，插件自答的 4xx/5xx 状态与体原样透传。
+- 反向代理：`/plugin-http/` 前缀需单独 nginx location（关闭缓冲与压缩、34m 请求体、1800s 读写超时），反代不得记录 `Authorization`/`X-API-Key`/正文。
+
 ## 5. 数据存储与配置模式
 
 ### 5.1 数据位置
@@ -329,45 +364,73 @@ function error(status, code, message, extra = {}) {
   - `ui/` 静态资源支持 `<script type="module">` 加载：宿主对 `/plugin-ui/<id>/*` 仅在请求带 `Origin: null`（沙箱 iframe）时反射 `Access-Control-Allow-Origin: null`（宿主 4.26.1 及更早缺该头，模块脚本会整页不执行、页面无响应，需随宿主修复后使用）。`/plugin-api/<id>/*` 的 `fetch` 同样只对 `Origin: null` 放行，均不带凭据。
 - 页面**只渲染内容区**：不绘制第二套侧栏/顶栏/面包屑，不使用 `position: fixed` 全屏覆盖；内容框内独立滚动。
 
-### 6.2 宿主 ↔ iframe 协议
+### 6.2 宿主 ↔ iframe 协议（宿主 4.26.x 契约：nonce + 文档级 sessionKey + load 后 ready）
 
 宿主 → iframe（`postMessage`）：
 
 ```js
-{ source: 'subdeck', type: 'subdeck:init',   payload: { theme, lang, pluginId, basePath, embedded: true } }
+{ source: 'subdeck', type: 'subdeck:init',   payload: { theme, lang, pluginId, basePath, embedded: true, sessionKey } }
 { source: 'subdeck', type: 'subdeck:theme',  payload: { theme: 'dark' | 'light' } }
 { source: 'subdeck', type: 'subdeck:token',  payload: { token, expiresAt } }
 ```
 
-iframe → 宿主（`window.parent.postMessage(msg, '*')`）：
+iframe → 宿主（`window.parent.postMessage(msg, '*')`；只接受 `event.source === window.parent`）：
 
 ```js
-{ source: 'plugin', type: 'subdeck:ready' }          // 页面加载后发送，宿主随后发送 init 与 token
-{ source: 'plugin', type: 'subdeck:token-request' }  // token 过期/缺失时重新申请
-{ source: 'plugin', type: 'subdeck:theme-request' }  // 请求当前主题（可选）
+{ source: 'plugin', type: 'subdeck:ready',         nonce }                 // 必须在页面 load 后发送；DOM 解析期的 ready 被忽略
+{ source: 'plugin', type: 'subdeck:token-request', nonce, sessionKey }     // 必须同时携带 URL nonce 与 init 下发的 sessionKey
+{ source: 'plugin', type: 'subdeck:theme-request', nonce, sessionKey }     // 可选
 ```
 
-首次加载也可从 URL query 读取 `theme`、`lang`、`pluginId`、`basePath`、`embedded=1` 作为兜底（token 永远不会出现在 URL）。
+握手时序：
+
+1. 宿主打开 iframe 时在 URL query 传一次性 `nonce`（32 位十六进制，不是 token）；页面从 `location.search` 读取并只存内存。
+2. 页面 `load` 后发一次带 `nonce` 的 `subdeck:ready`；宿主据此发 `subdeck:init`（含一次性文档级 `sessionKey`，只经 `postMessage` 下发）与 `subdeck:theme`。宿主**不在 `ready` 时交付 token**。
+3. 页面保存 `sessionKey` 后发带 `nonce + sessionKey` 的 `subdeck:token-request`；宿主校验通过才签发并发送 `subdeck:token`。
+4. 缺 `nonce`/`sessionKey` 或不匹配的消息一律被宿主忽略；iframe 文档导航（第二次 `load`）后会话锁定并清除 `sessionKey`/token（需重新打开页面）。监听器必须校验 `event.source === window.parent` 且 `data.source === 'subdeck'`。
+5. 页面也可从 URL query 读取 `theme`、`lang`、`pluginId`、`basePath`、`embedded=1` 作为兜底（token 永远不会出现在 URL；`nonce` 不是凭据但同样不应写入存储或日志）。
 
 Token 规则：
 
-- 短期 token（TTL 300 秒）只保存在内存变量；**禁止**写入 URL、localStorage、日志或 DOM。
+- 短期 token（TTL 300 秒）只保存在内存变量；**禁止**写入 URL、localStorage、日志或 DOM。`sessionKey`、`nonce` 同样只存内存。
 - 调用 `/plugin-api/<id>/...` 时带 `Authorization: Bearer <token>`；请求不带 Cookie。
-- 宿主忽略管理员 Cookie/PAT；token 绑定当前插件与运行代际，插件重启/升级/停止后立即失效。收到 401 时发 `subdeck:token-request` 重新获取（仅重试一次）。
+- 宿主忽略管理员 Cookie/PAT；token 绑定当前插件与运行代际，插件重启/升级/停止后立即失效。收到 401 时重发 `subdeck:token-request`（带 `nonce + sessionKey`）重新获取（仅重试一次）。
 - 宿主只转发 `Content-Type` 与 `Accept` 头；CORS 只允许 `Origin: null` 或无 Origin，且不返回 `Access-Control-Allow-Credentials`。
 
-最小握手代码：
+最小握手代码（完整参考见 `plugins/xui-connector/ui/app.js`）：
 
 ```js
+const handshake = {
+  nonce: new URLSearchParams(location.search).get('nonce') || '',
+  sessionKey: '',
+};
+let readySent = false;
+function sendReady() {
+  if (readySent || !handshake.nonce) return;
+  readySent = true;
+  window.parent.postMessage({ source: 'plugin', type: 'subdeck:ready', nonce: handshake.nonce }, '*');
+}
+if (document.readyState === 'complete') sendReady();
+else window.addEventListener('load', sendReady);
+
 let token = null;
-window.parent.postMessage({ source: 'plugin', type: 'subdeck:ready' }, '*');
 window.addEventListener('message', (event) => {
+  if (event.source !== window.parent) return;
   const data = event.data;
   if (!data || data.source !== 'subdeck') return;
-  if (data.type === 'subdeck:init') applyTheme(data.payload.theme);
-  if (data.type === 'subdeck:theme') applyTheme(data.payload.theme);
-  if (data.type === 'subdeck:token') {
-    token = data.payload.token;
+  if (data.type === 'subdeck:init') {
+    applyTheme(data.payload?.theme);
+    if (data.payload?.sessionKey && !handshake.sessionKey) {
+      handshake.sessionKey = data.payload.sessionKey;
+      window.parent.postMessage(
+        { source: 'plugin', type: 'subdeck:token-request', nonce: handshake.nonce, sessionKey: handshake.sessionKey },
+        '*',
+      );
+    }
+  } else if (data.type === 'subdeck:theme') {
+    applyTheme(data.payload?.theme);
+  } else if (data.type === 'subdeck:token') {
+    token = data.payload?.token;
     loadData();
   }
 });
@@ -443,7 +506,8 @@ async function api(method, path, body) {
 - [ ] `permissions` 最小化且与实际调用一致（无未用权限）
 - [ ] `plugin.json` 无未知字段；`compatibility.subdeck` 兼容目标版本
 - [ ] 入口文件存在且导出 `activate`；`deactivate` 清理资源
-- [ ] 有 UI 时：`ui/` 下静态资源、协议握手正确、无 token 持久化、无第二套壳层、390px 无横向溢出、四态完整
+- [ ] 有 UI 时：`ui/` 下静态资源、协议握手正确（`load` 后带 `nonce` 的 ready、`init` 下发 `sessionKey` 后再发带 `nonce+sessionKey` 的 token-request、监听校验 `event.source === window.parent`）、无 token 持久化、无第二套壳层、390px 无横向溢出、四态完整
+- [ ] 声明 `permissions.publicHttp: true` 时：入口导出 `handleHttp`、`compatibility.subdeck` 下限 ≥4.25.0、插件自管鉴权（不接受 query/请求体传 Key）、请求体与聚合有界、发头后错误自写协议内错误帧、顶层捕获全部异常、显式 `content-type`、不返回 `text/html`、`deactivate` 清理运行态
 - [ ] 敏感数据已加密/脱敏；日志不输出凭据/token/Cookie/sub_id
 - [ ] 所有输入校验、错误分类可读；写操作防重复、删除有确认
 - [ ] `npm run validate`、`npm test` 通过；报告真实命令与结果
@@ -463,6 +527,11 @@ async function api(method, path, body) {
 | 页面 403 | `permission_denied` | 检查请求 token 是否属于当前插件/是否过期 |
 | 启动失败 `crash` | 导出缺失或 `activate` 抛错 | `activate` 内捕获可预期错误并写日志，不阻塞启动 |
 | 数据迁移失败 | `data_migration_failed` | 保证 `migrate` 幂等；宿主会回滚快照和版本 |
+| 公共路由 404/503 | 宿主 `not_found` / `plugin_unavailable` | 检查 `permissions.publicHttp`、入口是否导出 `handleHttp`、插件是否运行中 |
+| 公共路由 400 `invalid_response` | `setHeader` 非白名单头/发头后改状态 | 只用白名单响应头；发头前设好状态与头 |
+| 公共路由 413/408/429 | 宿主 `payload_too_large`/`request_timeout`/`rate_limited` | 插件侧自设更小上限；遵守限流与背压 |
+| `host.http.stream` 响应头后中断 | `network_denied`（「出站响应中断」） | 已输出后只写协议内错误帧并结束，不重放 |
+| `host.http.stream` 首响应头前失败 | `permission_denied`/`network_denied`/`rate_limited` | 按 `error.code` 分类；不记入业务账号冷却（宿主级失败不计账号结果） |
 
 ## 12. 参考
 

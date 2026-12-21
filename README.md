@@ -21,7 +21,7 @@ Sub-Deck 扩展与插件仓库，用于承载：
 | `templates/plugin-template/` | 新插件模板 |
 | `scripts/` | 插件脚手架、manifest 校验、全量测试运行器 |
 | `plugins/xui-connector/` | 3x-ui 管理连接器插件（0.4.1，多面板/节点/客户端/订阅映射：远程订阅默认（实时抓取）、本地内容回退） |
-| `plugins/workbuddy-adapter/` | WorkBuddy 适配器插件半成品（账号池/OAuth/额度/调度/对外 Key；公共入口与流式网关待宿主平台接入） |
+| `plugins/workbuddy-adapter/` | WorkBuddy 适配器插件（0.2.0：账号池/OAuth/额度/调度/对外 Key；OpenAI 兼容网关数据面（公共路由 + 流式）已接入） |
 
 ## 命令
 

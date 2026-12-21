@@ -24,7 +24,7 @@ test('插件 UI 静态约定：握手、仅走 /plugin-api、无存储 token、�
   assert.doesNotMatch(js, /\.innerHTML\s*=|outerHTML|document\.write/);
   assert.doesNotMatch(js, /eval\(|new Function/);
   assert.match(js, /tab: 'accounts'/);
-  assert.match(js, /plugin-http\/workbuddy/);
+  assert.match(js, /plugin-http\/workbuddy-adapter\/v1/, 'Base URL 为完整公共路由路径（含 /v1）');
 
   assert.doesNotMatch(html, /<aside|<iframe|class="[^"]*sidebar/);
   assert.match(html, /id="stats"/);
@@ -41,55 +41,106 @@ test('插件 UI 静态约定：握手、仅走 /plugin-api、无存储 token、�
   }
 });
 
-test('插件 manifest 与半成品边界符合 host.v1 约定', () => {
+test('S-03 握手符合宿主 4.26 契约：nonce + sessionKey + load 后 ready + 来源校验', () => {
+  const js = read('ui/app.js');
+  assert.match(js, /addEventListener\('load', sendReady\)/);
+  assert.match(js, /type: 'subdeck:ready', nonce: handshake\.nonce/);
+  assert.match(js, /type: 'subdeck:token-request',\s*\n\s*nonce: handshake\.nonce,\s*\n\s*sessionKey: handshake\.sessionKey/);
+  assert.match(js, /new URLSearchParams\(location\.search\)\.get\('nonce'\)/);
+  assert.match(js, /data\.payload\?\.sessionKey/);
+  assert.doesNotMatch(js, /token\s*=\s*new URLSearchParams/);
+  assert.doesNotMatch(js, /localStorage|sessionStorage|document\.cookie/);
+  // event.source 校验先于消息体判断；不接受 basePath
+  const listener = js.slice(js.indexOf("window.addEventListener('message'"), js.indexOf("window.addEventListener('message'") + 400);
+  const sourceCheck = listener.indexOf('event.source !== window.parent');
+  const bodyCheck = listener.indexOf("data.source !== 'subdeck'");
+  assert.ok(sourceCheck >= 0 && bodyCheck >= 0 && sourceCheck < bodyCheck);
+  assert.doesNotMatch(js, /basePath/);
+});
+
+test('AC-11 网关状态卡语义：入口状态/可用账号/Base URL/提示/调度规则；过时文案清除', () => {
+  const js = read('ui/app.js');
+  const css = read('ui/styles.css');
+  for (const needle of [
+    'OpenAI 兼容入口',
+    '可用账号',
+    '暂无可用账号，请求将返回 503',
+    '请先生成 Key',
+    '经反向代理访问时以反代配置为准',
+    '调度规则',
+    'x-session-id',
+    'prompt_cache_key',
+    '暂不支持图片输入',
+    '还没有账号，请求将返回 503；请先添加账号',
+    '没有启用中的 API Key，请求将返回 401',
+    '配置的 Base URL 不以 /v1 结尾，客户端可能请求到错误路径',
+    '来自插件配置「对外 Base URL」。',
+    '未就绪',
+    'v0.2.0 暂未强制生效',
+  ]) {
+    assert.ok(js.includes(needle), `app.js 缺少 ${needle}`);
+  }
+  // 过时文案清除
+  assert.doesNotMatch(js, /公共入口待接入|待接入|平台能力缺失|Subdeck 上游/);
+  // 浅色 token 对齐 + 警示样式
+  assert.match(css, /\.cell-sub\.warn/);
+  assert.match(css, /--warn: #7a5200/);
+  assert.match(css, /--success: #176743/);
+  assert.match(css, /color-scheme: light/);
+  assert.match(css, /color-scheme: dark/);
+  // 不出现 Key 明文/登录态展示字段
+  assert.doesNotMatch(js, /\.keyHash|authCipher|accessToken\s*:/);
+});
+
+test('插件 manifest（v0.2.0、publicHttp）与网关规格符合 host.v1 约定', () => {
   const manifest = JSON.parse(read('plugin.json'));
   assert.equal(manifest.apiVersion, 'host.v1');
   assert.equal(manifest.id, 'workbuddy-adapter');
   assert.equal(manifest.type, 'ai-adapter');
+  assert.equal(manifest.version, '0.2.0');
+  assert.equal(manifest.compatibility.subdeck, '>=4.25.0');
   assert.match(manifest.id, /^[a-z][a-z0-9-]{0,38}[a-z0-9]$/);
   assert.equal(manifest.entry, 'src/index.js');
   assert.ok(fs.existsSync(path.join(pluginRoot, manifest.entry)));
   assert.ok(fs.existsSync(path.join(pluginRoot, manifest.ui.entry)));
   assert.equal(manifest.menu.path, '/plugins/workbuddy-adapter');
+  assert.equal(manifest.permissions.publicHttp, true);
   assert.equal(manifest.permissions.allowPrivateNetwork, false);
   assert.equal(manifest.permissions.network.includes('copilot.tencent.com'), true);
   assert.equal(manifest.permissions.hostApi.includes('storage.kv'), false);
-  const allowedTokens = [
-    'config.read',
-    'storage.kv',
-    'http.request',
-    'subscriptions.read',
-    'subscriptions.write',
-    'aggregates.read',
-    'aggregates.write',
-    'resources.read',
-    'notifications.emit',
-    'log.write',
-  ];
-  for (const token of manifest.permissions.hostApi) assert.ok(allowedTokens.includes(token), token);
+  assert.deepEqual(manifest.permissions.hostApi, ['config.read', 'http.request', 'log.write']);
+  assert.equal(manifest.dataVersion, 1);
   const credentialField = manifest.configSchema.find((field) => field.key === 'credentialKey');
   assert.equal(credentialField.type, 'password');
   assert.equal(credentialField.required, true);
   assert.equal(manifest.configReload, 'live');
+  const override = manifest.configSchema.find((field) => field.key === 'publicBaseUrlOverride');
+  assert.ok(override.help.includes('反向代理'));
+  assert.equal(override.help.includes('当前仅展示'), false);
+  assert.equal(manifest.description.includes('待宿主平台接入'), false);
 
-  assert.equal(GATEWAY_SPEC.available, false);
-  assert.equal(GATEWAY_SPEC.reason, 'host_public_http_missing');
+  assert.equal(GATEWAY_SPEC.available, true);
+  assert.equal(GATEWAY_SPEC.reason, '');
+  assert.equal(GATEWAY_SPEC.routePath, '/plugin-http/workbuddy-adapter');
+  assert.equal(GATEWAY_SPEC.publicBasePath, '/plugin-http/workbuddy-adapter/v1');
   assert.deepEqual(GATEWAY_SPEC.openaiPaths, ['/v1/chat/completions', '/v1/models']);
-  assert.ok(GATEWAY_SPEC.requiredHostCapabilities.length >= 3);
 
   const pkg = JSON.parse(read('package.json'));
   assert.equal(pkg.type, 'module');
+  assert.equal(pkg.version, '0.2.0');
   assert.ok(pkg.scripts.test);
   assert.ok(fs.existsSync(path.join(pluginRoot, 'package-lock.json')));
+  assert.equal(Object.keys(pkg.dependencies || {}).length, 0, '零运行时依赖');
 });
 
-test('入口模块导出 host.v1 生命周期函数', async () => {
+test('入口模块导出 host.v1 生命周期函数与 handleHttp', async () => {
   const mod = await import('../src/index.js');
   assert.equal(typeof mod.activate, 'function');
   assert.equal(typeof mod.deactivate, 'function');
   assert.equal(typeof mod.configChanged, 'function');
   assert.equal(typeof mod.migrate, 'function');
   assert.equal(typeof mod.handleApi, 'function');
+  assert.equal(typeof mod.handleHttp, 'function');
   const notReady = await mod.handleApi({ method: 'GET', path: '/meta', query: {}, body: '' });
   assert.equal(notReady.status, 503);
 });

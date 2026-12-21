@@ -8,6 +8,8 @@ import {
   apiCall,
   assertNoSecretsInValue,
   createFakeHost,
+  createFakeRequest,
+  createFakeResponse,
   createFakeWorkbuddyBackend,
   hostError,
   makeAuthJson,
@@ -63,16 +65,17 @@ async function setup(t, { config = {}, backendOptions = {}, nowStart = 1_700_000
   };
 }
 
-test('meta 与配置：平台能力占位、网关规格与凭据密钥检查', async (t) => {
+test('meta 与配置：网关规格（v0.2.0 可用）、公共路径与凭据密钥检查', async (t) => {
   const ctx = await setup(t);
   const meta = await apiCall(ctx.service, 'GET', '/meta');
   assert.equal(meta.status, 200);
   assert.equal(meta.data.plugin.id, 'workbuddy-adapter');
-  assert.equal(meta.data.plugin.version, '0.1.0');
-  assert.equal(meta.data.gateway.available, false);
-  assert.equal(meta.data.gateway.routePath, '/plugin-http/workbuddy');
+  assert.equal(meta.data.plugin.version, '0.2.0');
+  assert.equal(meta.data.gateway.available, true);
+  assert.equal(meta.data.gateway.reason, '');
+  assert.equal(meta.data.gateway.routePath, '/plugin-http/workbuddy-adapter');
+  assert.equal(meta.data.gateway.publicBasePath, '/plugin-http/workbuddy-adapter/v1');
   assert.deepEqual(meta.data.gateway.openaiPaths, ['/v1/chat/completions', '/v1/models']);
-  assert.ok(meta.data.gateway.requiredHostCapabilities.length >= 3);
   assert.equal(meta.data.config.credentialKeySet, true);
   assert.equal(meta.data.accounts.total, 0);
 
@@ -335,7 +338,7 @@ test('OAuth 流程：start/poll pending/ready/commit、重复账号更新、取�
   assert.ok(ctx.backend.calls.some((call) => call.url.includes('platform=workbuddy-ai')));
 });
 
-test('对外 API Key 管理与预写 OpenAI 网关骨架', async (t) => {
+test('对外 API Key 管理与 OpenAI 网关入口（鉴权/模型列表/请求校验）', async (t) => {
   const ctx = await setup(t);
   const imported = await ctx.importAccount();
   assert.equal(imported.status, 200);
@@ -355,13 +358,17 @@ test('对外 API Key 管理与预写 OpenAI 网关骨架', async (t) => {
   assert.equal(list.data.total, 1);
   assertNoSecretsInValue(list.data, [rawKey]);
 
-  // 预写网关入口（未接入宿主路由）：校验 Key 与模型列表；chat 返回平台缺口
-  const gateway = ctx.service._internals.gateway;
-  const unauth = await gateway.handle({ method: 'GET', path: '/v1/models', headers: {} });
+  // 网关入口（v0.2.0 经 handleHttp 接线）：校验 Key 与模型列表；细粒度数据面用例见 gateway-*.test.mjs
+  const gatewayCall = (req) => {
+    const response = createFakeResponse();
+    const request = createFakeRequest(req);
+    return ctx.service.handleHttp(request, response).then(() => ({ status: response.statusCode, body: response.bodyText }));
+  };
+  const unauth = await gatewayCall({ method: 'GET', path: '/v1/models', headers: {} });
   assert.equal(unauth.status, 401);
-  const badKey = await gateway.handle({ method: 'GET', path: '/v1/models', headers: { authorization: 'Bearer bad' } });
+  const badKey = await gatewayCall({ method: 'GET', path: '/v1/models', headers: { authorization: 'Bearer bad' } });
   assert.equal(badKey.status, 401);
-  const listModels = await gateway.handle({
+  const listModels = await gatewayCall({
     method: 'GET',
     path: '/v1/models',
     headers: { authorization: `Bearer ${rawKey}` },
@@ -369,36 +376,29 @@ test('对外 API Key 管理与预写 OpenAI 网关骨架', async (t) => {
   assert.equal(listModels.status, 200);
   const modelsBody = JSON.parse(listModels.body);
   assert.deepEqual(modelsBody.data.map((item) => item.id), ['deepseek-v4-pro', 'glm-5.2']);
-  const badChat = await gateway.handle({
+  const badChat = await gatewayCall({
     method: 'POST',
     path: '/v1/chat/completions',
     headers: { authorization: `Bearer ${rawKey}` },
-    body: '{"model":"deepseek-v4-pro","messages":[]}',
+    bodyText: '{"model":"deepseek-v4-pro","messages":[]}',
   });
   assert.equal(badChat.status, 400);
-  const chat = await gateway.handle({
-    method: 'POST',
-    path: '/v1/chat/completions',
-    headers: { authorization: `Bearer ${rawKey}` },
-    body: JSON.stringify({ model: 'deepseek-v4-pro', messages: [{ role: 'user', content: 'hi' }] }),
-  });
-  assert.equal(chat.status, 501);
-  assert.equal(JSON.parse(chat.body).error.code, 'platform_capability_missing');
+  assert.equal(JSON.parse(badChat.body).error.code, 'invalid_request_error');
 
   // 轮换后旧 Key 失效、新 Key 可用
   const rotated = await apiCall(ctx.service, 'POST', `/keys/${keyId}/rotate`, {});
   assert.equal(rotated.status, 200);
   const newKey = rotated.data.key;
   assert.notEqual(newKey, rawKey);
-  const oldKeyCheck = await gateway.handle({ method: 'GET', path: '/v1/models', headers: { authorization: `Bearer ${rawKey}` } });
+  const oldKeyCheck = await gatewayCall({ method: 'GET', path: '/v1/models', headers: { authorization: `Bearer ${rawKey}` } });
   assert.equal(oldKeyCheck.status, 401);
-  const newKeyCheck = await gateway.handle({ method: 'GET', path: '/v1/models', headers: { authorization: `Bearer ${newKey}` } });
+  const newKeyCheck = await gatewayCall({ method: 'GET', path: '/v1/models', headers: { authorization: `Bearer ${newKey}` } });
   assert.equal(newKeyCheck.status, 200);
 
   const deleted = await apiCall(ctx.service, 'DELETE', `/keys/${keyId}`);
   assert.equal(deleted.status, 200);
   assert.equal((await apiCall(ctx.service, 'GET', '/keys')).data.total, 0);
-  const deletedCheck = await gateway.handle({ method: 'GET', path: '/v1/models', headers: { authorization: `Bearer ${newKey}` } });
+  const deletedCheck = await gatewayCall({ method: 'GET', path: '/v1/models', headers: { authorization: `Bearer ${newKey}` } });
   assert.equal(deletedCheck.status, 401);
 });
 

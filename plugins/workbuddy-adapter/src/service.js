@@ -40,6 +40,7 @@ import { createStore, isValidAccountId, isValidKeyId } from './storage.js';
 import {
   applyOutcome,
   classifyError,
+  cooldownSecondsFor,
   listBindings,
   pruneBindingState,
   selectAccount,
@@ -149,19 +150,29 @@ function publicKeyRecord(record) {
   };
 }
 
-export function createService({ host, dataDir, httpRequest, now = () => Date.now() }) {
+export function createService({
+  host,
+  dataDir,
+  httpRequest,
+  httpStream,
+  now = () => Date.now(),
+}) {
   if (!host) throw new Error('host is required');
   if (!dataDir) throw new Error('dataDir is required');
   const effectiveHttp = httpRequest || ((req) => host.http.request(req));
+  const effectiveStream = httpStream || ((req) => host.http.stream(req));
   let config = { ...DEFAULT_CONFIG };
   let service = null;
   const store = createStore({
     dataDir,
     getCredentialKey: () => config.credentialKey,
   });
-  const upstream = createUpstream({ httpRequest: effectiveHttp, now });
+  const upstream = createUpstream({ httpRequest: effectiveHttp, httpStream: effectiveStream, now });
   const oauthSessions = new Map();
   const recent429 = new Map();
+  // 网关运行态：服务级闭包（非模块级）；每请求只更新自己账号的条目，finally 必释放
+  const gatewayRuntime = { inFlight: new Map(), lastPickedAt: new Map() };
+  const authRefreshInFlight = new Map(); // accountId -> Promise（single-flight，P0-2/c）
 
   function log(level, message, meta) {
     const payload = { level, message: String(message).slice(0, 500) };
@@ -199,6 +210,9 @@ export function createService({ host, dataDir, httpRequest, now = () => Date.now
   function deactivate() {
     oauthSessions.clear();
     recent429.clear();
+    gatewayRuntime.inFlight.clear();
+    gatewayRuntime.lastPickedAt.clear();
+    authRefreshInFlight.clear();
   }
 
   function pruneOAuthSessions() {
@@ -329,38 +343,51 @@ export function createService({ host, dataDir, httpRequest, now = () => Date.now
     return result;
   }
 
-  async function saveAccountAuth(account, doc) {
-    applyAuthDoc(account, doc);
-    account.updatedAt = nowIso(now());
-    await store.saveAccount(account);
-  }
-
   async function ensureFreshAuth(account, doc) {
     if (!shouldRefreshAuth(doc.auth, now(), 60_000)) return { account, doc, refreshed: false };
-    try {
-      const newAuth = await upstream.refreshAuth({ account, auth: doc.auth, config });
-      const newDoc = { ...doc, auth: newAuth };
-      const updated = structuredClone(account);
-      await saveAccountAuth(updated, newDoc);
-      log('info', 'account token refreshed', { accountId: account.id });
-      return { account: updated, doc: newDoc, refreshed: true };
-    } catch (error) {
-      const apiErr = normalizeError(error);
-      const failed = structuredClone(account);
-      if (apiErr.code === 'auth_failed' || apiErr.code === 'auth_expired' || apiErr.status === 401) {
-        failed.authExpired = true;
+    // single-flight（P0-2/c）：同账号并发请求等待同一次刷新，结果锁内合并到当前记录（不回写调用前快照）
+    const pending = authRefreshInFlight.get(account.id);
+    if (pending) {
+      const result = await pending;
+      const latest = store.getAccount(account.id) || account;
+      const latestDoc = latest.authCipher ? store.unseal(latest.authCipher) : result.doc;
+      return { account: latest, doc: latestDoc, refreshed: true };
+    }
+    const task = (async () => {
+      try {
+        const newAuth = await upstream.refreshAuth({ account, auth: doc.auth, config });
+        const newDoc = { ...doc, auth: newAuth };
+        const updated = await store.mergeAccountAuth(account.id, {
+          authCipher: store.seal(newDoc),
+          authExpired: false,
+          lastError: null,
+        });
+        log('info', 'account token refreshed', { accountId: account.id });
+        return { account: updated || account, doc: newDoc, refreshed: true };
+      } catch (error) {
+        const apiErr = normalizeError(error);
+        const authFailed = apiErr.code === 'auth_failed' || apiErr.code === 'auth_expired' || apiErr.status === 401;
+        await store
+          .mergeAccountAuth(account.id, {
+            authExpired: authFailed ? true : undefined,
+            lastError: { kind: 'auth', message: sanitizeErrorMessage(apiErr.message), at: now() },
+          })
+          .catch(() => {});
+        log('warn', 'account token refresh failed', { accountId: account.id, category: apiErr.code });
+        throw new ApiError(
+          apiErr.status === 401 ? 401 : apiErr.status,
+          apiErr.code === 'auth_failed' ? 'auth_expired' : apiErr.code,
+          apiErr.code === 'auth_failed'
+            ? '账号登录态刷新失败，需要重新授权或导入登录态'
+            : apiErr.message,
+        );
       }
-      failed.lastError = { kind: 'auth', message: sanitizeErrorMessage(apiErr.message), at: now() };
-      failed.updatedAt = nowIso(now());
-      await store.saveAccount(failed).catch(() => {});
-      log('warn', 'account token refresh failed', { accountId: account.id, category: apiErr.code });
-      throw new ApiError(
-        apiErr.status === 401 ? 401 : apiErr.status,
-        apiErr.code === 'auth_failed' ? 'auth_expired' : apiErr.code,
-        apiErr.code === 'auth_failed'
-          ? '账号登录态刷新失败，需要重新授权或导入登录态'
-          : apiErr.message,
-      );
+    })();
+    authRefreshInFlight.set(account.id, task);
+    try {
+      return await task;
+    } finally {
+      authRefreshInFlight.delete(account.id);
     }
   }
 
@@ -634,7 +661,7 @@ export function createService({ host, dataDir, httpRequest, now = () => Date.now
   }
 
   async function createKey(body) {
-    const label = cleanText(body.label || 'WorkBuddy 上游 Key', 60);
+    const label = cleanText(body.label || 'WorkBuddy 网关 Key', 60);
     const note = cleanText(body.note, 200);
     if (!label) throw validationError('Key 名称无效', [{ field: 'label', message: '名称不能为空' }]);
     const existing = store.listKeys();
@@ -810,17 +837,89 @@ export function createService({ host, dataDir, httpRequest, now = () => Date.now
     }
   }
 
+  // ---------- 网关数据面（公共路由） ----------
+
+  /** 账号结果登记（P0-2）：锁内读-改-写，只合并状态字段；client_cancelled 不计失败不冷却（AC-08）。 */
+  function gatewayMarkOutcome(accountId, outcome, options = {}) {
+    const nowMs = now();
+    return store
+      .mutateAccount(accountId, (current) => {
+        if (outcome === 'client_cancelled') {
+          return {
+            stats: {
+              requests: (Number(current.stats?.requests) || 0) + 1,
+              successes: Number(current.stats?.successes) || 0,
+              failures: Number(current.stats?.failures) || 0,
+              lastOutcome: 'client_cancelled',
+            },
+            lastUsedAt: nowMs,
+          };
+        }
+        const next = applyOutcome(current, outcome, {
+          nowMs,
+          message: options.message || 'upstream error',
+          headers: options.headers,
+          cooldownSeconds:
+            options.cooldownSeconds
+            ?? cooldownSecondsFor(outcome, {
+              headers: options.headers,
+              // parseMessage 仅用于解析重置墙钟（6004），不落盘；lastError.message 只用脱敏摘要（P1-1）
+              message: options.parseMessage ?? options.message,
+              defaultCooldownSeconds: config.defaultCooldownSeconds,
+              nowMs,
+            }),
+          authExpired: options.authExpired === true,
+        });
+        return {
+          stats: next.stats,
+          cooldown: next.cooldown,
+          errCount: next.errCount,
+          errWindowStart: next.errWindowStart,
+          lastError: next.lastError,
+          lastUsedAt: next.lastUsedAt ?? current.lastUsedAt,
+          authExpired: next.authExpired,
+        };
+      })
+      .catch(() => null);
+  }
+
+  const gateway = createGatewayHandler({
+    store,
+    upstream,
+    getConfig: () => config,
+    log,
+    now,
+    touchKey: (keyId, atMs) => {
+      store.touchKeyRecord(keyId, atMs).catch(() => {});
+    },
+    mutateAccount: (id, mutator) => store.mutateAccount(id, mutator),
+    markOutcome: gatewayMarkOutcome,
+    unsealAccount: (account) => store.unseal(account.authCipher),
+    refreshAuth: async (account, { auth }) => {
+      const refreshed = await ensureFreshAuth(account, { auth });
+      return { auth: refreshed.doc.auth };
+    },
+    runtime: gatewayRuntime,
+  });
+
+  /** 公共路由入口：可并发重入，每请求状态全在 gateway.handleHttp 闭包内。 */
+  async function handleHttp(request, response) {
+    return gateway.handleHttp(request, response);
+  }
+
   service = {
     activate,
     deactivate,
     configChanged,
     handleApi,
+    handleHttp,
     _internals: {
       store,
       upstream,
+      gateway,
       scheduler: { applyOutcome, classifyError, listBindings, pruneBindingState, selectAccount },
-      gateway: createGatewayHandler({ store, now }),
       getConfig: () => config,
+      gatewayRuntime,
       setRecent429: (accountId, count) => recent429.set(accountId, { count, at: now() }),
     },
   };

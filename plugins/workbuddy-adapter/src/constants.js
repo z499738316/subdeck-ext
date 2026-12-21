@@ -1,6 +1,6 @@
 /* WorkBuddy 适配器常量与平台能力占位。 */
 export const PLUGIN_ID = 'workbuddy-adapter';
-export const PLUGIN_VERSION = '0.1.0';
+export const PLUGIN_VERSION = '0.2.0';
 
 export const REALMS = Object.freeze(['cn', 'global']);
 export const REALM_LABELS = Object.freeze({ cn: '国内版', global: '国际版' });
@@ -63,6 +63,7 @@ export const ERROR_THRESHOLD = 5;
 export const ANTI_COLLISION_MS = 100;
 
 export const UPSTREAM = Object.freeze({
+  chatCompletionsPath: '/v2/chat/completions',
   oauthStatePath: '/v2/plugin/auth/state',
   oauthTokenPath: '/v2/plugin/auth/token',
   oauthAccountPath: '/v2/plugin/login/account',
@@ -71,18 +72,45 @@ export const UPSTREAM = Object.freeze({
   balancePath: '/v2/billing/meter/get-user-resource',
 });
 
-/** WorkBuddy 对外网关预写规格；宿主提供公共入口与流式能力前不可用。 */
+/** WorkBuddy 对外网关规格（v0.2.0 起可用）：宿主公共路由 `/plugin-http/<id>/*` + handleHttp + host.http.stream。 */
 export const GATEWAY_SPEC = Object.freeze({
-  available: false,
-  reason: 'host_public_http_missing',
-  routePath: '/plugin-http/workbuddy',
+  available: true,
+  reason: '',
+  routePath: '/plugin-http/workbuddy-adapter',
+  publicBasePath: '/plugin-http/workbuddy-adapter/v1',
   openaiPaths: Object.freeze(['/v1/chat/completions', '/v1/models']),
-  requiredHostCapabilities: Object.freeze([
-    'publicHttp route /plugin-http/<id>/*',
-    'handleHttp streaming response (SSE/backpressure/abort)',
-    'host.http.stream streaming outbound',
-  ]),
-  note: '当前版本已预写 OpenAI Chat 入口校验与 HTTP 处理骨架；账号池调度已就绪，待宿主提供公共入口与流式能力后接入。',
+  note: 'OpenAI 兼容网关数据面：插件自管 wbk_ Key 鉴权，账号池调度，上游 /v2/chat/completions 流式调用后转换为 OpenAI Chat 响应。',
+});
+
+/** 网关数据面边界常量（P0-4：一切客户端可控数据必须有远小于宿主上限的插件级上界）。 */
+export const MAX_CHAT_BODY_BYTES = 4 * 1024 * 1024; // 请求体上限（流式累计计入），裁决 06-decision-02 第 1 条
+export const MAX_SSE_FRAME_BYTES = 1024 * 1024; // 上游单帧缓冲上限
+export const MAX_AGGREGATE_BYTES = 4 * 1024 * 1024; // 非流式聚合（content+reasoning+工具参数合计）上限
+export const MAX_TOOL_CALLS = 64; // 单响应工具调用条数上限
+export const MAX_MESSAGES = 1000;
+export const MAX_TOOLS = 64;
+export const MAX_SESSION_KEY_LENGTH = 128;
+export const MAX_UPSTREAM_ERROR_BYTES = 64 * 1024; // 上游错误体有界读取
+export const WRITE_CHUNK_BYTES = 16 * 1024; // 宿主单块上限（按 UTF-8 字节切分）
+export const MAX_TRANSPORT_RETRIES = 1; // 网络层失败重试硬上限（P1-6）
+export const CHAT_COMPLETIONS_PATH = '/v2/chat/completions';
+export const DEFAULT_SYSTEM_PROMPT =
+  'You are a helpful assistant. Respond in the same language as the user\'s message.';
+export const CLIENT_FINGERPRINT_PREFIXES = Object.freeze([
+  'You are Claude Code,',
+  'You are Claude Code',
+]);
+export const GATEWAY_ERROR_TYPES = Object.freeze({
+  invalid_api_key: 'authentication_error',
+  invalid_request_error: 'invalid_request_error',
+  model_not_found: 'invalid_request_error',
+  content_policy_violation: 'invalid_request_error',
+  quota_exceeded: 'quota_exceeded_error',
+  rate_limit_exceeded: 'rate_limit_error',
+  upstream_error: 'api_error',
+  upstream_timeout: 'gateway_timeout_error',
+  service_unavailable: 'service_unavailable_error',
+  not_found: 'invalid_request_error',
 });
 
 export const ACCOUNT_STATUS = Object.freeze({

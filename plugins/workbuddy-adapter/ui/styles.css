@@ -4,6 +4,7 @@
 
 :root,
 [data-theme='dark'] {
+  color-scheme: dark;
   --bg: #0a1220;
   --surface: #0a1524;
   --surface-raised: #0e1c2e;
@@ -25,24 +26,25 @@
 }
 
 [data-theme='light'] {
-  --bg: #eaf2fa;
-  --surface: #f2f7fc;
-  --surface-raised: #ffffff;
-  --surface-sunken: #e2edf8;
-  --text: #10233b;
-  --text-soft: #344960;
-  --muted: #5b7088;
-  --border: #c8d8ea;
-  --border-control: #7f97b1;
+  color-scheme: light;
+  --bg: #dbe8f2;
+  --surface: #f0f8ff;
+  --surface-raised: #f5faff;
+  --surface-sunken: #cfe0ee;
+  --text: #10222f;
+  --text-soft: #2a3f52;
+  --muted: #435a6e;
+  --border: #cfdfec;
+  --border-control: #5d748b;
   --primary: #0a5f75;
-  --primary-strong: #0e7490;
-  --on-primary: #ffffff;
-  --success: #1b7f4f;
-  --warn: #9a6a00;
-  --danger: #b4232c;
-  --info: #285f9e;
-  --focus: #0e7490;
-  --shadow-card: 0 14px 32px rgba(32, 62, 96, 0.12);
+  --primary-strong: #074c5e;
+  --on-primary: #f2fdff;
+  --success: #176743;
+  --warn: #7a5200;
+  --danger: #ae1f2d;
+  --info: #1d5f9e;
+  --focus: #0a5f75;
+  --shadow-card: 0 1px 2px rgba(20, 55, 85, 0.05), 0 8px 24px rgba(20, 55, 85, 0.08);
 }
 
 * {
@@ -442,6 +444,10 @@ tbody tr:hover td {
   font-size: 12px;
   margin-top: 2px;
   overflow-wrap: anywhere;
+}
+
+.cell-sub.warn {
+  color: var(--warn);
 }
 
 .cell-sub.error {
@@ -903,7 +909,7 @@ tbody tr:hover td {
   }
 
   .btn.sm {
-    min-height: 36px;
+    min-height: 40px;
   }
 
   .head-actions {

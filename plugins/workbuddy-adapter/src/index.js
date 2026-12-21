@@ -1,4 +1,4 @@
-/* host.v1 插件入口：导出 activate/deactivate/configChanged/migrate/handleApi。 */
+/* host.v1 插件入口：导出 activate/deactivate/configChanged/migrate/handleApi/handleHttp。 */
 import { createService } from './service.js';
 
 let service = null;
@@ -45,4 +45,40 @@ export async function handleApi(request) {
     };
   }
   return service.handleApi(request);
+}
+
+const NOT_READY_BODY = JSON.stringify({
+  error: {
+    message: '网关暂不可用，请稍后重试',
+    type: 'service_unavailable_error',
+    param: null,
+    code: 'service_unavailable',
+  },
+});
+
+/**
+ * 公共路由入口（宿主 /plugin-http/workbuddy-adapter/*，AC-01）。
+ * 可并发重入，不共享模块级请求态；未就绪 → OpenAI 形状 503；
+ * 顶层兜底捕获防止未处理拒绝（宿主启动参数无 --unhandled-rejections，P0-5 纵深）。
+ */
+export async function handleHttp(request, response) {
+  const replyNotReady = async () => {
+    try {
+      if (response.writableEnded) return;
+      response.status(503);
+      response.setHeader('content-type', 'application/json; charset=utf-8');
+      await response.end(NOT_READY_BODY);
+    } catch {
+      /* 客户端已断开 */
+    }
+  };
+  if (!service) {
+    await replyNotReady();
+    return;
+  }
+  try {
+    await service.handleHttp(request, response);
+  } catch {
+    await replyNotReady();
+  }
 }

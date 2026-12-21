@@ -2,16 +2,17 @@
   "apiVersion": "host.v1",
   "id": "workbuddy-adapter",
   "name": "WorkBuddy 适配器",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "ai-adapter",
-  "description": "WorkBuddy 账号池与 OpenAI 兼容网关（对外入口/流式能力待宿主平台接入）",
+  "description": "WorkBuddy 账号池与 OpenAI 兼容网关：/v1/chat/completions 与 /v1/models，流式与非流式，账号池自动调度",
   "entry": "src/index.js",
   "ui": { "entry": "ui/index.html" },
   "menu": { "label": "WorkBuddy 适配器", "icon": "cloud", "path": "/plugins/workbuddy-adapter" },
-  "compatibility": { "subdeck": ">=4.24.0" },
+  "compatibility": { "subdeck": ">=4.25.0" },
   "dataVersion": 1,
   "configReload": "live",
   "permissions": {
+    "publicHttp": true,
     "network": [
       "copilot.tencent.com",
       "*.codebuddy.cn",
@@ -88,7 +89,7 @@
       "key": "publicBaseUrlOverride",
       "label": "对外 Base URL（可选）",
       "type": "url",
-      "help": "平台公共入口接入后可填；当前仅展示，不改变宿主路由"
+      "help": "经反向代理对外暴露网关时填写完整 Base URL（如 https://域名/前缀/workbuddy-adapter/v1）；未填写时按页面访问地址推算，仅影响展示"
     }
   ]
 }

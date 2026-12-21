@@ -28,11 +28,20 @@ export function createStore({ dataDir, getCredentialKey }) {
   let writeQueue = Promise.resolve();
   let keyCache = { passHash: '', key: null };
 
+  // P1-7：进程内已解析缓存（写穿透）；网关热路径读账号/Key/绑定不再每请求同步整读文件。
+  // 数据目录仅本插件进程写入（含写锁内变更），读时返回克隆，避免调用方改动缓存对象。
+  const parsedCache = new Map();
+
+  function cloneData(value) {
+    return value === null || typeof value !== 'object' ? value : structuredClone(value);
+  }
+
   function filePath(name) {
     return path.join(dataDir, name);
   }
 
   function readJson(name, fallback) {
+    if (parsedCache.has(name)) return cloneData(parsedCache.get(name));
     const target = filePath(name);
     try {
       const stat = fs.lstatSync(target);
@@ -41,7 +50,11 @@ export function createStore({ dataDir, getCredentialKey }) {
       }
       const text = fs.readFileSync(target, 'utf8');
       const parsed = JSON.parse(text);
-      return isPlainObject(parsed) ? parsed : fallback;
+      if (isPlainObject(parsed)) {
+        parsedCache.set(name, parsed);
+        return cloneData(parsed);
+      }
+      return fallback;
     } catch (error) {
       if (error?.code === 'ENOENT') return fallback;
       if (error instanceof ApiError) throw error;
@@ -55,6 +68,7 @@ export function createStore({ dataDir, getCredentialKey }) {
     const text = JSON.stringify(value);
     fs.writeFileSync(tmp, text, { encoding: 'utf8', mode: 0o600 });
     fs.renameSync(tmp, target);
+    parsedCache.set(name, cloneData(value));
   }
 
   function withWriteLock(fn) {
@@ -142,6 +156,55 @@ export function createStore({ dataDir, getCredentialKey }) {
     });
   }
 
+  const GATEWAY_MERGE_FIELDS = [
+    'stats',
+    'cooldown',
+    'errCount',
+    'errWindowStart',
+    'lastError',
+    'lastUsedAt',
+    'lastPickedAt',
+    'authExpired',
+  ];
+
+  /**
+   * 网关热路径（P0-2）：锁内重读 → mutator(current) 返回的补丁按白名单字段合并到**当前**记录 → 写回。
+   * 记录已不存在则 no-op（不复活已删账号）；不写 authCipher；不翻转 enabled。
+   */
+  function mutateAccount(id, mutator) {
+    if (!isValidAccountId(id)) return Promise.resolve(null);
+    return withWriteLock(async () => {
+      const file = readAccountsFile();
+      const current = file.accounts[id];
+      if (!isPlainObject(current)) return null;
+      const patch = await mutator(current);
+      if (!isPlainObject(patch)) return current;
+      for (const key of GATEWAY_MERGE_FIELDS) {
+        if (patch[key] !== undefined) current[key] = patch[key];
+      }
+      writeJson('accounts.json', file);
+      return current;
+    });
+  }
+
+  /** token 刷新结果合并（single-flight 后写回）：只写 authCipher / authExpired / lastError / updatedAt。 */
+  function mergeAccountAuth(id, patch) {
+    if (!isValidAccountId(id)) return Promise.resolve(null);
+    return withWriteLock(() => {
+      const file = readAccountsFile();
+      const current = file.accounts[id];
+      if (!isPlainObject(current)) return null;
+      if (patch.authCipher !== undefined && patch.authCipher !== null) {
+        current.authCipher = patch.authCipher;
+      }
+      if (patch.authExpired !== undefined) current.authExpired = Boolean(patch.authExpired);
+      if (patch.lastError !== undefined) current.lastError = patch.lastError;
+      current.updatedAt = new Date().toISOString();
+      writeJson('accounts.json', file);
+      return current;
+    });
+  }
+
   function deleteAccount(id) {
     if (!isValidAccountId(id)) return Promise.resolve(false);
     return withWriteLock(() => {
@@ -182,6 +245,28 @@ export function createStore({ dataDir, getCredentialKey }) {
     });
   }
 
+  const keyTouchCache = new Map(); // keyId -> 最近落盘时间（内存，节流）
+  const KEY_TOUCH_INTERVAL_MS = 30_000;
+
+  /**
+   * 网关路径专用（P0-2）：只更新 lastUsedAt，记录不存在则 no-op——不整条回写鉴权时读到的记录，
+   * 避免与 rotateKey/deleteKey 交错后复活旧哈希或已删 Key；同 Key 至多每 30 秒落盘一次。
+   */
+  function touchKeyRecord(id, nowMs = Date.now()) {
+    if (!isValidKeyId(id)) return Promise.resolve(false);
+    const last = keyTouchCache.get(id) || 0;
+    if (nowMs - last < KEY_TOUCH_INTERVAL_MS) return Promise.resolve(true);
+    keyTouchCache.set(id, nowMs);
+    return withWriteLock(() => {
+      const file = readKeysFile();
+      const current = file.keys[id];
+      if (!isPlainObject(current)) return false;
+      current.lastUsedAt = new Date(nowMs).toISOString();
+      writeJson('api-keys.json', file);
+      return true;
+    });
+  }
+
   function deleteKeyRecord(id) {
     if (!isValidKeyId(id)) return Promise.resolve(false);
     return withWriteLock(() => {
@@ -214,6 +299,54 @@ export function createStore({ dataDir, getCredentialKey }) {
     });
   }
 
+  const BINDING_WRITE_THROTTLE_MS = 60_000;
+
+  function bindingShapeOf(entry) {
+    const { updatedAt, ...rest } = entry;
+    void updatedAt;
+    return JSON.stringify(rest);
+  }
+
+  /**
+   * 网关路径（P0-2）：锁内重读 → 把 patch 中的绑定以「updatedAt 较新者胜出」合并 → 写回。
+   * 避免并发请求各自整份快照后写覆盖先写（丢绑定）。
+   * P1-7：亲和命中只刷新 updatedAt 且距上次落盘不足 60 秒时不写盘；无实际变化不写。
+   */
+  function mergeBindings(patch) {
+    return withWriteLock(() => {
+      const file = readBindings();
+      const bindings = { ...file.bindings };
+      let changed = false;
+      for (const [key, entry] of Object.entries(patch?.bindings || {})) {
+        if (!isPlainObject(entry)) continue;
+        const existing = bindings[key];
+        const nextAt = Number(entry.updatedAt) || 0;
+        const prevAt = Number(existing?.updatedAt) || 0;
+        if (existing && bindingShapeOf(existing) === bindingShapeOf(entry) && nextAt - prevAt < BINDING_WRITE_THROTTLE_MS) {
+          continue;
+        }
+        if (!existing || nextAt >= prevAt) {
+          if (!existing || JSON.stringify(existing) !== JSON.stringify(entry)) {
+            bindings[key] = entry;
+            changed = true;
+          }
+        }
+      }
+      const switchEvents = { ...file.switchEvents };
+      for (const [key, list] of Object.entries(patch?.switchEvents || {})) {
+        if (!Array.isArray(list)) continue;
+        // 同一毫秒的多次切换时间戳可能相同：按长度取较全的一份（不按值去重）
+        const current = Array.isArray(switchEvents[key]) ? switchEvents[key] : [];
+        if (list.length > current.length || (list.length === current.length && JSON.stringify(list) !== JSON.stringify(current))) {
+          switchEvents[key] = [...list];
+          changed = true;
+        }
+      }
+      if (changed) writeJson('bindings.json', { version: 1, bindings, switchEvents });
+      return { changed };
+    });
+  }
+
   return {
     dataDir,
     getKey,
@@ -224,12 +357,16 @@ export function createStore({ dataDir, getCredentialKey }) {
     getAccount,
     saveAccount,
     mutateAccounts,
+    mutateAccount,
+    mergeAccountAuth,
     deleteAccount,
     listKeys,
     getKeyRecord,
     saveKeyRecord,
+    touchKeyRecord,
     deleteKeyRecord,
     readBindings,
     saveBindings,
+    mergeBindings,
   };
 }
