@@ -1,5 +1,5 @@
 /* WorkBuddy 适配器页面：postMessage 握手 + 短期 token + 账号池/Key/调度管理。 */
-import { computeModelDiff, parseResourceLines } from '../src/model-diff.js';
+import { computeModelDiff, parseResourceLines } from './model-diff.js';
 
 const PLUGIN_ID = 'workbuddy-adapter';
 
