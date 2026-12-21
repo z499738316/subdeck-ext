@@ -30,7 +30,7 @@ import { createXuiBackend, hostError } from './helpers.mjs';
 
 test('normalizeBaseUrl 接受 http/https 与路径，拒绝凭据/查询串/非 http', () => {
   assert.equal(normalizeBaseUrl(' https://panel.example.com:2053/ '), 'https://panel.example.com:2053');
-  assert.equal(normalizeBaseUrl('http://192.168.10.9:2053/base/'), 'http://192.168.10.9:2053/base');
+  assert.equal(normalizeBaseUrl('http://192.0.2.9:2053/base/'), 'http://192.0.2.9:2053/base');
   assert.throws(() => normalizeBaseUrl('ftp://host'), /仅支持/);
   assert.throws(() => normalizeBaseUrl('https://user:pass@host'), /账号密码/);
   assert.throws(() => normalizeBaseUrl('https://host/?a=1'), /查询串/);
