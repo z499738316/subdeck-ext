@@ -45,6 +45,7 @@ Subdeck Ext 采用单仓库多插件：每个插件独立目录 `plugins/<id>/`�
 | --- | --- | --- | --- |
 | `xui-connector` | `plugins/xui-connector/` | 3x-ui 管理连接器（多面板、客户端/节点管理、订阅映射与订阅内容同步） | 0.4.1；订阅映射远程模式默认（noCache 实时抓取）、本地内容回退（兼容 >=4.26.0） |
 | `workbuddy-adapter` | `plugins/workbuddy-adapter/` | WorkBuddy 适配器（账号池、OAuth/导入、Token 刷新、额度/模型同步、调度/冷却/会话亲和、对外 API Key、OpenAI 兼容网关数据面） | 0.2.0；OpenAI 兼容网关已接入（公共路由 `/plugin-http/workbuddy-adapter/v1`、流式 SSE + `host.http.stream`；兼容 >=4.25.0） |
+| `glm-quota` | `plugins/glm-quota/` | GLM Coding Plan 用量观测（`utility`，纯只读：额度余量与重置倒计时、MCP 月额度、近 24 小时模型 / 工具用量；出站白名单仅两个区服域名（见 manifest），无持久化数据） | 0.1.0；`hostApi` 仅 `config.read` / `http.request` / `log.write`（兼容 >=4.26.2） |
 
 WorkBuddy 相关调研见 `docs/workbuddy-adapter-research.md`。
 

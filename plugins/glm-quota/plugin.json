@@ -1,0 +1,50 @@
+{
+  "apiVersion": "host.v1",
+  "id": "glm-quota",
+  "name": "GLM Coding Plan 用量",
+  "version": "0.1.0",
+  "type": "utility",
+  "description": "只读查看智谱 / Z.ai GLM Coding Plan 的额度余量、重置时间与用量统计",
+  "entry": "src/index.js",
+  "ui": { "entry": "ui/index.html" },
+  "menu": { "label": "GLM Coding Plan 用量", "icon": "activity", "path": "/plugins/glm-quota" },
+  "compatibility": { "subdeck": ">=4.26.2" },
+  "dataVersion": 1,
+  "configReload": "live",
+  "permissions": {
+    "network": ["open.bigmodel.cn", "api.z.ai"],
+    "allowPrivateNetwork": false,
+    "hostApi": ["config.read", "http.request", "log.write"]
+  },
+  "configSchema": [
+    {
+      "key": "apiKey",
+      "label": "API Key",
+      "type": "password",
+      "required": true,
+      "help": "须与所选区服一致"
+    },
+    {
+      "key": "region",
+      "label": "区服",
+      "type": "select",
+      "default": "cn",
+      "options": [
+        { "value": "cn", "label": "智谱国内" },
+        { "value": "intl", "label": "Z.ai 国际站" }
+      ]
+    },
+    {
+      "key": "autoRefresh",
+      "label": "自动刷新间隔",
+      "type": "select",
+      "default": "300",
+      "options": [
+        { "value": "off", "label": "关闭" },
+        { "value": "60", "label": "每 1 分钟" },
+        { "value": "300", "label": "每 5 分钟" },
+        { "value": "900", "label": "每 15 分钟" }
+      ]
+    }
+  ]
+}

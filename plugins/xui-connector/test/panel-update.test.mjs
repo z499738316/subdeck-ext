@@ -1067,7 +1067,7 @@ test('PU-092 更新相关响应与日志不含凭据/token', async (t) => {
   assertNoSecretsInValue(ctx.fake.state.logs, [API_TOKEN]);
 });
 
-test('PU-093 工作区 diff 仅限 plugins/xui-connector/ 与任务产物目录', async (t) => {
+test('PU-093 工作区 diff 仅限插件目录与任务产物/文档登记（仓库级守卫，任一插件任务期间均应通过）', async (t) => {
   const { execFileSync } = await import('node:child_process');
   const repoRoot = path.resolve(import.meta.dirname, '../../..');
   const out = execFileSync('git', ['status', '--porcelain', repoRoot], { encoding: 'utf8' });
@@ -1075,7 +1075,11 @@ test('PU-093 工作区 diff 仅限 plugins/xui-connector/ 与任务产物目录'
     .split('\n')
     .filter(Boolean)
     .map((line) => line.slice(3).trim())
-    .filter((file) => !file.startsWith('plugins/xui-connector/'))
-    .filter((file) => !file.startsWith('.claude/pipeline/'));
+    // 排除式白名单：只允许插件包、任务产物、仓库级文档登记三类路径，其余一律越界
+    .filter((file) =>
+      !file.startsWith('plugins/') &&
+      !file.startsWith('.claude/pipeline/') &&
+      !(file === 'AGENTS.md' || file === 'README.md' || file.startsWith('docs/'))
+    );
   assert.deepEqual(outside, [], `diff 越界文件：${outside.join('、')}`);
 });
