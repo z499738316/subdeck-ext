@@ -596,7 +596,8 @@ tbody tr:hover td {
   min-width: 0;
 }
 
-.field.full {
+.field.full,
+.form-grid > .full {
   grid-column: 1 / -1;
 }
 
