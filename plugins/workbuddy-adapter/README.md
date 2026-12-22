@@ -1,6 +1,6 @@
 # WorkBuddy 适配器（`workbuddy-adapter`）
 
-Subdeck L2 插件（`type: ai-adapter`，`apiVersion: host.v1`，当前 `0.2.4`）：把若干 WorkBuddy 账号池化成一个 **OpenAI 兼容网关**（`/plugin-http/workbuddy-adapter/v1`），包含账号池、登录态加密存储、OAuth/导入、Token 刷新、积分/模型同步、调度/冷却/会话绑定、对外 API Key、OpenAI Chat/Models 数据面（流式与非流式）、**每日自动签到（v0.2.4 起）**与 UI。
+Subdeck L2 插件（`type: ai-adapter`，`apiVersion: host.v1`，当前 `0.2.5`）：把若干 WorkBuddy 账号池化成一个 **OpenAI 兼容网关**（`/plugin-http/workbuddy-adapter/v1`），包含账号池、登录态加密存储、OAuth/导入、Token 刷新、积分/模型同步、调度/冷却/会话绑定、对外 API Key、OpenAI Chat/Models 数据面（流式与非流式）、**每日自动签到（v0.2.4 起）**与 UI。
 
 ## 对外使用（OpenAI 兼容网关）
 
@@ -209,7 +209,8 @@ npm run check
 
 ## 版本与回滚
 
-- `version: 0.2.4`，兼容 `subdeck >=4.25.0`（宿主公共路由自 4.25.0 提供；4.25.0 起的公共路由加固在后续 4.26.x 未变更，故维持 4.25.0），`dataVersion: 1`（无数据迁移；新字段带默认值读取）。
+- `version: 0.2.5`，兼容 `subdeck >=4.25.0`（宿主公共路由自 4.25.0 提供；4.25.0 起的公共路由加固在后续 4.26.x 未变更，故维持 4.25.0），`dataVersion: 1`（无数据迁移；新字段带默认值读取）。
+- **升级提示（0.2.5）**：网关请求校验放宽——assistant 消息带 `tool_calls` 时 `content: null` 合法（OpenAI 标准形态），并向上游透传 `assistant.tool_calls` / `tool.tool_call_id`（白名单重建）；此前这类工具调用会话在网关层被判 400、聚合层按终态失败不再换号。权限集合、`hostApi`、网络白名单、`configSchema`、依赖与数据文件均不变。
 - **升级提示（0.2.4）**：权限集合、`hostApi`、网络白名单与 `configSchema` 均不变（无需重新逐项确认），无依赖新增、无数据迁移。**升级后自动签到默认开启，下一个北京时间 08:00–10:00 窗口即对启用的个人账号发起请求**；如需先观察，升级后立即在页面关闭自动签到。
 - **升级提示（0.2.1）**：新增 `permissions.publicHttp` 会触发管理员逐项权限确认（自动更新在 `publicHttpAdded` 时阻断，需手动确认）。
 - **Key 查看的安全边界**：v0.2.1 起 Key 明文经 credentialKey 派生加密落盘，列表「查看」可随时复制；真正的边界是宿主短期插件 token 与管理员会话，UI 确认弹窗只是防误触不是安全边界。复制后请妥善保管剪贴板；数据目录单独泄露仍不可恢复 Key（credentialKey 不在数据目录），完整备份可恢复。

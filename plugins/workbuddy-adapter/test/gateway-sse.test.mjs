@@ -201,6 +201,19 @@ test('GCHAT-02 上游请求体：强制 stream:true + include_usage；developer�
   const userMsgs = [{ role: 'user', content: 'You are Claude Code, please explain this text' }];
   const userFingerprint = createUpstreamRequestBody({ model: MODEL, stream: true, messages: userMsgs, body: { model: MODEL, messages: userMsgs } });
   assert.equal(userFingerprint.messages.filter((m) => m.role === 'user').length, 1);
+
+  // 工具调用轮次透传：assistant.tool_calls / tool.tool_call_id 白名单重建；content 缺省 → null；普通消息不带多余字段
+  const toolMsgs = [
+    { role: 'user', content: '查天气' },
+    { role: 'assistant', tool_calls: [{ id: 'call_9', type: 'function', function: { name: 'f', arguments: '{"a"' }, extra: 'drop' }] },
+    { role: 'tool', tool_call_id: 'call_9', content: '结果' },
+  ];
+  const toolBody = createUpstreamRequestBody({ model: MODEL, stream: true, messages: toolMsgs, body: { model: MODEL, messages: toolMsgs } });
+  assert.deepEqual(toolBody.messages.find((m) => m.role === 'assistant'), { role: 'assistant', content: null, tool_calls: [{ id: 'call_9', type: 'function', function: { name: 'f', arguments: '{"a"' } }] });
+  assert.deepEqual(toolBody.messages.find((m) => m.role === 'tool'), { role: 'tool', content: '结果', tool_call_id: 'call_9' });
+  assert.equal(JSON.stringify(toolBody).includes('extra'), false, 'tool_calls 未知字段不透传');
+  const plainBody = createUpstreamRequestBody({ model: MODEL, stream: true, messages: [{ role: 'user', content: 'q' }], body: { model: MODEL, messages: [{ role: 'user', content: 'q' }] } });
+  assert.deepEqual(plainBody.messages.find((m) => m.role === 'user'), { role: 'user', content: 'q' }, '普通消息形状与旧版一致');
 });
 
 test('GERR-14 错误包络三形态 + 数字/字符串 code → 同一归类', () => {

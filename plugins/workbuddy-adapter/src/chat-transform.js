@@ -67,7 +67,29 @@ export function createUpstreamRequestBody(validated, { promptCacheKey = undefine
         continue;
       }
     }
-    messages.push({ role, content });
+    const item = { role, content: content === undefined ? null : content };
+    // 工具调用轮次透传（OpenAI 标准形态）：assistant.tool_calls / tool.tool_call_id，
+    // 白名单重建防未知字段注入；没有就完全不带，形状与旧版一致。
+    if (role === 'assistant' && Array.isArray(message.tool_calls) && message.tool_calls.length > 0) {
+      const rebuilt = message.tool_calls
+        .filter((call) => call && typeof call === 'object' && !Array.isArray(call) && call.function && typeof call.function === 'object')
+        .map((call) => {
+          const item = {
+            function: {
+              name: typeof call.function.name === 'string' ? call.function.name : '',
+              arguments: typeof call.function.arguments === 'string' ? call.function.arguments : '',
+            },
+          };
+          if (typeof call.id === 'string' && call.id) item.id = call.id;
+          if (typeof call.type === 'string' && call.type) item.type = call.type;
+          return item;
+        });
+      if (rebuilt.length > 0) item.tool_calls = rebuilt;
+    }
+    if (role === 'tool' && typeof message.tool_call_id === 'string' && message.tool_call_id) {
+      item.tool_call_id = message.tool_call_id;
+    }
+    messages.push(item);
   }
   if (!messages.some((message) => message.role === 'system')) {
     messages.unshift({ role: 'system', content: '__WB_DEFAULT_SYSTEM__' });

@@ -162,6 +162,20 @@ export function validateChatRequestBody(rawBody) {
       }
       continue;
     }
+    // OpenAI 协议：assistant 带 tool_calls 时 content 为 null 合法（harness 工具调用轮次的标准形态）
+    if (
+      (message.content === null || message.content === undefined)
+      && message.role === 'assistant'
+      && Array.isArray(message.tool_calls)
+      && message.tool_calls.length > 0
+    ) {
+      for (const call of message.tool_calls) {
+        if (!isPlainObject(call) || !isPlainObject(call.function) || typeof call.function.name !== 'string') {
+          throw new GatewayValidationError('tool_calls 条目必须包含 function.name');
+        }
+      }
+      continue;
+    }
     throw new GatewayValidationError('messages 中 content 必须是字符串或文本段数组');
   }
   if (body.stream !== undefined && typeof body.stream !== 'boolean') {

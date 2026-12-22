@@ -70,7 +70,7 @@ test('meta 与配置：网关规格（v0.2.1 可用）、公共路径与凭据�
   const meta = await apiCall(ctx.service, 'GET', '/meta');
   assert.equal(meta.status, 200);
   assert.equal(meta.data.plugin.id, 'workbuddy-adapter');
-  assert.equal(meta.data.plugin.version, '0.2.4');
+  assert.equal(meta.data.plugin.version, '0.2.5');
   assert.equal(meta.data.gateway.available, true);
   assert.equal(meta.data.gateway.reason, '');
   assert.equal(meta.data.gateway.routePath, '/plugin-http/workbuddy-adapter');

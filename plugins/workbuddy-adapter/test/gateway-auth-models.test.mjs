@@ -275,6 +275,54 @@ test('GVAL4xx-05 返工断言缺口：prompt_cache_key 超长/非法字符 → 4
   assert.equal(ok.status, 200, ok.raw);
 });
 
+test('GVAL4xx-07 工具调用轮次：assistant content:null + tool_calls 合法（OpenAI 标准形态）并透传上游；非法形态仍 400', async (t) => {
+  const ctx = await setupGateway(t);
+  // 合法：harness 工具调用会话的历史轮次（0.2.4 曾因 content:null 判 400，生产 id=206979）
+  const ok = await ctx.call({
+    method: 'POST',
+    path: '/v1/chat/completions',
+    bodyText: JSON.stringify({
+      model: MODEL_A,
+      messages: [
+        { role: 'user', content: '查一下天气' },
+        { role: 'assistant', content: null, tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'get_weather', arguments: '{"city":"上海"}' }, internal: 'x' }] },
+        { role: 'tool', tool_call_id: 'call_1', content: '晴 28 度' },
+      ],
+    }),
+  });
+  assert.equal(ok.status, 200, ok.raw);
+  const upstreamBody = JSON.parse(ctx.fake.state.streamCalls[0].body);
+  const byRole = (role) => upstreamBody.messages.filter((m) => m.role === role);
+  const [userSent] = byRole('user');
+  const [assistantSent] = byRole('assistant');
+  const [toolSent] = byRole('tool');
+  assert.equal(assistantSent.role, 'assistant');
+  assert.equal(assistantSent.content, null, 'content:null 原样保留');
+  assert.deepEqual(
+    assistantSent.tool_calls,
+    [{ id: 'call_1', type: 'function', function: { name: 'get_weather', arguments: '{"city":"上海"}' } }],
+    'tool_calls 白名单重建，未知字段不透传',
+  );
+  assert.equal(toolSent.tool_call_id, 'call_1', 'tool 结果消息带 tool_call_id');
+  assert.equal(Object.hasOwn(userSent, 'tool_call_id'), false, '非 tool 角色不带 tool_call_id');
+
+  // content:null 但缺 tool_calls → 仍 400
+  for (const [label, message] of [
+    ['assistant 无 tool_calls', { role: 'assistant', content: null }],
+    ['tool_calls 条目缺 function.name', { role: 'assistant', content: null, tool_calls: [{ id: 'call_2', function: { arguments: '{}' } }] }],
+    ['user content:null', { role: 'user', content: null }],
+  ]) {
+    const res = await ctx.call({
+      method: 'POST',
+      path: '/v1/chat/completions',
+      bodyText: JSON.stringify({ model: MODEL_A, messages: [{ role: 'user', content: 'x' }, message] }),
+    });
+    assert.equal(res.status, 400, `${label}: ${res.raw}`);
+    assert.equal(res.body.error.code, 'invalid_request_error', label);
+  }
+  assert.equal(ctx.fake.state.streamCalls.length, 1, '非法形态不触发上游');
+});
+
 test('P1-9 取证日志：仅脱敏字段；按结果类别 5 秒节流并附抑制计数；不含 Key/头/正文', async (t) => {
   const ctx = await setupGateway(t);
   const flush = () => new Promise((resolve) => setImmediate(resolve));
