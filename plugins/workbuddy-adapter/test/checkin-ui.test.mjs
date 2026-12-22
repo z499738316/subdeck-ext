@@ -177,7 +177,7 @@ test('CK07-01 版本与 manifest：四处 0.2.6；dataVersion 1；权限逐键�
   const readme = read('README.md');
   assert.equal(manifest.version, '0.2.6', 'CK07-01 plugin.json 版本');
   assert.equal(pkg.version, '0.2.6', 'CK07-01 package.json 版本');
-  assert.match(constantsSrc, /PLUGIN_VERSION = '0\.2\.5';/, 'CK07-01 constants 版本');
+  assert.match(constantsSrc, /PLUGIN_VERSION = '0\.2\.6';/, 'CK07-01 constants 版本');
   need(readme, '当前 `0.2.6`', 'CK07-01 README 头部版本');
   need(readme, '`version: 0.2.6`', 'CK07-01 README 版本与回滚');
   assert.equal(manifest.dataVersion, 1, 'CK07-01 dataVersion 保持 1');

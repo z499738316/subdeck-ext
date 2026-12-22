@@ -405,7 +405,7 @@ test('KREVEAL-18 版本与元数据：0.2.1 三处一致；dataVersion 1；hostA
   const constantsSrc = fs.readFileSync(path.join(pluginRoot, 'src/constants.js'), 'utf8');
   assert.equal(manifest.version, '0.2.6');
   assert.equal(pkg.version, '0.2.6');
-  assert.match(constantsSrc, /PLUGIN_VERSION = '0\.2\.5'/);
+  assert.match(constantsSrc, /PLUGIN_VERSION = '0\.2\.6'/);
   assert.equal(manifest.dataVersion, 1);
   assert.deepEqual(manifest.permissions.hostApi, ['config.read', 'http.request', 'log.write']);
   assert.equal(manifest.permissions.publicHttp, true);
