@@ -880,12 +880,24 @@ function updateCheckinToolbarNodes() {
   else nodes.button.removeAttribute('aria-busy');
 }
 
-/** 账号表首列内容：账号名 + 「立即签到」/ 昵称 · uid / 签到块 / 备注（02-ui §2.2）。 */
+/** 账号表首列内容：账号名 + 「立即签到」/ 昵称 · uid / 区服 · 域名 / 签到块 / 备注（02-ui §2.2）。 */
+function realmLabel(account) {
+  if (account.realm === 'global') return '国际版';
+  if (account.realm === 'cn') return '国内版';
+  return '';
+}
+
 function accountCellChildren(account) {
   const { slot, button } = checkinSlotNode(account);
+  const realmText = realmLabel(account);
   return [
     h('div', { class: 'account-head' }, h('span', { class: 'cell-main', text: account.label }), button),
     h('div', { class: 'cell-sub' }, account.nickname ? `${account.nickname} · ` : '', account.uidMasked || 'uid —'),
+    h('div', {
+      class: 'cell-sub ellipsis',
+      title: account.domain || '',
+      text: [realmText, account.accountType || '', account.domain || '域 —'].filter(Boolean).join(' · '),
+    }),
     slot,
     account.note ? h('div', { class: 'cell-note', text: account.note }) : null,
   ];
@@ -1272,21 +1284,6 @@ function renderAccountRows() {
       h(
         'td',
         {},
-        h(
-          'div',
-          { class: 'row-inline' },
-          badge(account.realm === 'global' ? '国际版' : '国内版', 'info'),
-          account.accountType ? h('span', { class: 'cell-sub', text: account.accountType }) : null,
-        ),
-        h('div', {
-          class: 'cell-sub mono ellipsis',
-          title: account.domain || '',
-          text: account.domain || '—',
-        }),
-      ),
-      h(
-        'td',
-        {},
         h('div', { class: 'cell-main', text: quotaText }),
         quotaPercent !== null
           ? h('div', { class: 'progress' }, h('span', { style: `width:${quotaPercent}%` }))
@@ -1305,10 +1302,6 @@ function renderAccountRows() {
         accountStatusBadge(account),
         account.priority ? h('div', { class: 'cell-sub', text: `优先级 ${account.priority}` }) : null,
         errText ? h('div', { class: 'cell-sub error', title: errText, text: errText }) : null,
-      ),
-      h(
-        'td',
-        {},
         h('div', { class: 'cell-sub', text: `请求 ${requests} · 成功 ${successes}` }),
         h(
           'div',
@@ -1388,19 +1381,19 @@ function renderAccountRows() {
       ),
     );
   });
-  // 首列「账号 / 今日签到」：宽度经 CSS 变量随断点变化（<720 占满可见宽度，02-ui §6）
+  // 首列「账号 / 今日签到」：宽度经 CSS 变量随断点变化（<720 占满可见宽度，02-ui §6）。
+  // v0.2.6 排版收敛 7→5 列：区服/域并入首列、状态与统计合并，总宽 1197→968，
+  // 宿主内容框典型宽度（约 1000–1200px）不再横向滚动、操作列始终可见。
   const table = tableNode(
     [
       { label: '账号 / 今日签到', width: 'var(--account-col-width)' },
-      { label: '区服 / 域', width: 150 },
-      { label: '积分 / 额度', width: 155 },
-      { label: '模型', width: 190 },
-      { label: '状态', width: 145 },
-      { label: '统计', width: 145 },
+      { label: '积分 / 额度', width: 150 },
+      { label: '模型', width: 180 },
+      { label: '状态 / 统计', width: 190 },
       { label: '操作', width: 172 },
     ],
     rows,
-    { minWidth: 1197 },
+    { minWidth: 968 },
   );
   return h('div', { class: 'checkin-account-view' }, checkinTopNode(), table);
 }

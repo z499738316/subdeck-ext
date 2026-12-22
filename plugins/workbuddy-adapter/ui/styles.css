@@ -947,7 +947,8 @@ tbody tr:hover td {
 
 /* ---------- 每日签到（v0.2.4，02-ui §2–§7）：只用既有 token，不新增 token；横幅与开关不用 fixed ---------- */
 :root {
-  --account-col-width: 240px;
+  /* v0.2.6 首列并入区服/域后略放宽；5 列总宽约 968px，典型内容框宽度内不滚动 */
+  --account-col-width: 264px;
 }
 
 .checkin-account-view {
