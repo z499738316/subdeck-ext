@@ -250,7 +250,7 @@ export function createService(options = {}) {
         nextExpire,
         lastUsedText: typeof lastUsedText === 'string' ? lastUsedText : null,
         // 将被消耗的卡（AC-18-2 最小集：recordId / grantType / 有效期文本；recordId 低敏可下发（T-27-2），
-        // 页面只渲染 expireText、不回显卡记录标识（02 §16）；提交所需值由后端复核时从本缓存直接取用）。
+        // 页面只渲染 expireText、不回显卡记录标识（02 §17）；提交所需值由后端复核时从本缓存直接取用）。
         card: selected && expireText
           ? { recordId: selected.recordId, grantType: selected.grantType, expireText }
           : null,

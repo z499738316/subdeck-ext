@@ -217,7 +217,22 @@ export function formatShare(value) {
 /** 每槽柱宽（02 §5：槽内占 60%）。 */
 export const CHART_SLOT_FILL = 0.6;
 
-/** 图表几何（02 §13：纯函数）——滚动容器最小宽度 = 槽数 × 槽宽下限；非有限输入 → null。 */
+/**
+ * 图表标签锚点（T1b，02 §5 / §14；纯函数）：首槽 start 贴 SVG 左缘、末两槽 end 贴右缘，其余 middle 居中于槽。
+ * 标签文字宽约「字数 × 6.6px」，首末槽若居中会有一半伸出 SVG 被裁（SVG 默认 overflow hidden）。
+ * 返回 { anchor, x }：x 为百分数（start=0 / end=100），居中时为 null（由调用方按槽位计算）。
+ */
+export function chartLabelAnchor(index, slotCount) {
+  if (!Number.isInteger(index) || !Number.isInteger(slotCount) || slotCount <= 0 || index < 0 || index >= slotCount) {
+    return { anchor: 'middle', x: null };
+  }
+  if (index === 0) return { anchor: 'start', x: 0 };
+  if (index >= slotCount - 2) return { anchor: 'end', x: 100 };
+  return { anchor: 'middle', x: null };
+}
+
+/** 图表几何（02 §14：纯函数）——滚动容器最小宽度 = 槽数 × 槽宽下限；非有限输入 → null。 */
+
 export function chartGeometry(slotCount, minSlotWidth) {
   if (!Number.isFinite(slotCount) || !Number.isFinite(minSlotWidth) || slotCount <= 0 || minSlotWidth <= 0) return null;
   return { minWidth: Math.ceil(slotCount * minSlotWidth) };

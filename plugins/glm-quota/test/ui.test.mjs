@@ -84,7 +84,10 @@ test('T-25 文档结构：单一 h1 / main、中文语言、主题兜底、无�
   // 过期条 stale-bar：5 处（quota / reset / activity / detail-model / detail-mcp）
   assert.equal((html.match(/class="stale-bar"/g) || []).length, 5);
   // 确认弹窗：原生 <dialog>、aria、默认按钮、无关闭图标（关闭路径只有取消与 Esc）
-  assert.match(html, /<dialog id="use-dialog" aria-labelledby="use-dialog-title" aria-describedby="use-dialog-desc">/);
+  // class="dialog" 必须在：样式全部挂在 dialog.dialog / dialog.dialog::backdrop 上，缺类名则弹窗退回浏览器默认外观（首轮遗留，T1 真实视口自检发现）
+  assert.match(html, /<dialog id="use-dialog" class="dialog" aria-labelledby="use-dialog-title" aria-describedby="use-dialog-desc">/);
+  assert.match(css, /dialog\.dialog \{/);
+  assert.match(css, /dialog\.dialog::backdrop \{[^}]*background:\s*var\(--color-overlay\)/);
   assert.equal((html.match(/<dialog\b/g) || []).length, 1);
   for (const id of ['use-dialog-title', 'use-dialog-desc', 'use-dialog-status', 'btn-use-cancel', 'btn-use-confirm']) must(html, `id="${id}"`);
   assert.doesNotMatch(html, /dialog-close|btn-dialog-x|aria-label="关闭"/);
@@ -296,4 +299,137 @@ test('T-110 图表零依赖与无壳层（A-20）：无外部字体 / 脚本 / �
   // 纹理 pattern id 是代码常量（上游字符串不进属性）
   assert.match(app, /const PATTERN_STRIPE_ID = 'glm-quota-pattern-stripe';/);
   assert.match(app, /fill: `url\(#\$\{PATTERN_STRIPE_ID\}\)`/);
+});
+
+test('T1（02 §13）多标签布局静态：tablist / tab ×2 / tabpanel ×2、默认态属性、needle #65–#67、面板归属、#expiry-notice 属性串不变、标签栏无 overflow 且只用既有 token', () => {
+  // 结构（§13.2）：标签栏在页头之后、页面级态之前；两个标签按钮；两个面板（统计默认 hidden）；骨架分两组
+  assert.match(html, /<div id="tab-bar" role="tablist" aria-label="视图">/); // needle #67
+  assert.equal((html.match(/role="tablist"/g) || []).length, 1);
+  assert.equal((html.match(/role="tab"/g) || []).length, 2);
+  assert.equal((html.match(/role="tabpanel"/g) || []).length, 2);
+  assert.match(html, /<button id="tab-quota" class="tab" type="button" role="tab" aria-controls="tabpanel-quota" aria-selected="true" tabindex="0">额度<\/button>/); // #65 + 默认选中
+  assert.match(html, /<button id="tab-stats" class="tab" type="button" role="tab" aria-controls="tabpanel-stats" aria-selected="false" tabindex="-1">统计<\/button>/); // #66 + roving tabindex
+  assert.match(html, /<div id="tabpanel-quota" role="tabpanel" aria-labelledby="tab-quota" tabindex="0">/);
+  assert.match(html, /<div id="tabpanel-stats" role="tabpanel" aria-labelledby="tab-stats" tabindex="0" hidden>/);
+  assert.match(html, /<div id="loading-quota" class="loading-group">/);
+  assert.match(html, /<div id="loading-stats" class="loading-group" hidden>/);
+  assert.ok(html.indexOf('</header>') < html.indexOf('id="tab-bar"'));
+  assert.ok(html.indexOf('id="refresh-status"') < html.indexOf('id="tab-bar"'));
+  assert.ok(html.indexOf('id="tab-bar"') < html.indexOf('id="page-empty"'));
+  // 既有属性整串不变：#expiry-notice、#page-loading、#reset-status（被静态断言整串匹配的节点移动时不得改写）
+  assert.match(html, /<section class="notice" id="expiry-notice" aria-label="订阅到期"><\/section>/);
+  assert.match(html, /id="page-loading" role="status" aria-busy="true" aria-label="正在加载"/);
+  // 面板归属与顺序（§13.1）：额度 = 套餐额度 → 重置卡 → 到期条 → 脚注；统计 = 活跃度 → 用量明细（含峰谷说明条）
+  const order = (a, b) => assert.ok(html.indexOf(a) < html.indexOf(b), `${a} 应在 ${b} 之前`);
+  order('id="tabpanel-quota"', 'id="quota-h"');
+  order('id="quota-h"', 'id="reset-section"');
+  order('id="reset-section"', 'id="expiry-notice"');
+  order('id="expiry-notice"', 'class="footnote"');
+  order('class="footnote"', 'id="tabpanel-stats"');
+  order('id="tabpanel-stats"', 'id="panel-activity"');
+  order('id="panel-activity"', 'id="panel-detail"');
+  order('id="detail-trend"', 'id="peak-note"');
+  order('id="peak-note"', '</main>');
+  // 额度骨架组：额度 ×3 → 重置卡 ×2 → 到期条；统计骨架组：两面板
+  const quotaSkeleton = html.slice(html.indexOf('id="loading-quota"'), html.indexOf('id="loading-stats"'));
+  assert.equal((quotaSkeleton.match(/quota-card skeleton-card/g) || []).length, 3);
+  assert.equal((quotaSkeleton.match(/reset-card skeleton-card/g) || []).length, 2);
+  assert.equal((quotaSkeleton.match(/notice skeleton-card/g) || []).length, 1);
+  const statsSkeleton = html.slice(html.indexOf('id="loading-stats"'), html.indexOf('</div>\n\n      <!-- 内容区'));
+  assert.equal((statsSkeleton.match(/panel skeleton-card/g) || []).length, 2);
+  // 弹窗仍在 main 之外；无新增壳层元素（标签栏之外不出现导航 / 侧栏）
+  assert.ok(html.indexOf('</main>') < html.indexOf('<dialog id="use-dialog"'));
+  assert.doesNotMatch(html, /<aside\b|<nav\b|class="[^"]*\b(sidebar|topbar|navbar|breadcrumb)\b/i);
+  // 既有静态计数不变（T-25）：role=alert 6、stale-bar 5
+  assert.equal((html.match(/role="alert"/g) || []).length, 6);
+  assert.equal((html.match(/class="stale-bar"/g) || []).length, 5);
+  // app.js：常量与状态；selectTab 守卫在前、不请求不渲染；render 四条出口各调一次 syncTabs；方向键；焦点守卫不用 closest
+  assert.match(app, /const TAB_IDS = Object\.freeze\(\['quota', 'stats'\]\);/);
+  assert.match(app, /activeTab: TAB_DEFAULT/);
+  assert.match(app, /function selectTab\(id\) \{\s*\n\s*if \(state\.dialog\) return;/);
+  const selectTabBody = app.slice(app.indexOf('function selectTab(id)'), app.indexOf('function selectTab(id)') + 520);
+  assert.doesNotMatch(selectTabBody, /fetch\(|api\(|postOnce\(|doRefresh|applySummary|\brender\(\)/); // 零出站、不触发渲染
+  assert.match(selectTabBody, /state\.activeTab = id;\s*\n\s*syncTabs\(\);\s*\n\s*tabButton\(id\)\?\.focus\(\);/);
+  assert.deepEqual(
+    [...app.matchAll(/syncTabs\('(loading|empty|error|content)'\)/g)].map((match) => match[1]).sort(),
+    ['content', 'empty', 'error', 'loading'], // 四条出口各恰一次
+  );
+  assert.match(app, /els\.tabBar\.addEventListener\('click'/); // #tab-bar 上委托
+  assert.match(app, /els\.tabBar\.addEventListener\('keydown'/);
+  assert.match(app, /event\.key !== 'ArrowRight' && event\.key !== 'ArrowLeft'/);
+  assert.doesNotMatch(app, /event\.key\s*[!=]==\s*'(ArrowDown|ArrowUp|Home|End)'/); // 仅两项：不实现 Home / End / 上下键
+  assert.match(app, /function inHiddenTabpanel\(node\)/); // 焦点归位守卫
+  assert.doesNotMatch(app, /\.closest\(/); // 沿 parentNode 上溯，不用 closest
+  assert.match(app, /tabButton\(state\.activeTab\)\?\.focus\(\)/);
+  // 会话内记忆只存内存：无本地存储、不改 URL / history / hash
+  assert.doesNotMatch(app, /localStorage|sessionStorage|history\.(push|replace)State|location\.hash|location\.href\s*=/);
+  // 五个区块渲染 / 刷新 / 倒计时函数未因标签而分叉：render() 仍依次渲染五区块
+  assert.match(app, /renderQuota\(\);\s*\n\s*renderReset\(\);\s*\n\s*renderExpiry\(\);\s*\n\s*renderActivity\(\);\s*\n\s*renderDetail\(\);\s*\n\s*updateCountdowns\(\);/);
+  // styles.css（§13.3 / §13.6）：下划线式页签；不设 overflow；只用既有 token；面板容器承接原 #content 的栅格；#content 纯包裹
+  const rule = (selector) => {
+    const start = css.indexOf(`${selector} {`);
+    assert.ok(start >= 0, `缺少规则 ${selector}`);
+    return css.slice(start, css.indexOf('}', start)).replace(/\/\*[^]*?\*\//g, ''); // 剥掉注释再断言
+  };
+  const bar = rule('#tab-bar');
+  assert.match(bar, /display:\s*flex/);
+  assert.match(bar, /gap:\s*8px/);
+  assert.match(bar, /min-height:\s*44px/);
+  assert.match(bar, /border-bottom:\s*1px solid var\(--sd-border-soft\)/);
+  assert.doesNotMatch(bar, /overflow|flex-wrap/); // 不滚动、不换行（不裁切焦点环）
+  const tab = rule('.tab');
+  assert.match(tab, /min-height:\s*40px/); // 命中高度 ≥ 40（--tap-min 量级；与页签栏 44 高配套）
+  assert.match(tab, /padding:\s*0 16px/);
+  assert.match(tab, /border-bottom:\s*2px solid transparent/);
+  assert.match(tab, /color:\s*var\(--color-muted\)/);
+  assert.match(tab, /font-size:\s*var\(--text-body\)/); // 15px
+  assert.match(tab, /font-weight:\s*500/);
+  assert.match(css, /\.tab\[aria-selected='true'\]\s*\{[^}]*color:\s*var\(--color-accent\)[^}]*border-bottom-color:\s*var\(--color-accent\)[^}]*font-weight:\s*600/); // 文字色 + 下划线 + 字重 + 语义四重表达
+  assert.doesNotMatch(css, /\.tab\b[^{]*\{[^}]*background:\s*var\(--color-accent/); // 选下划线不选胶囊：选中态无填充底
+  assert.match(css, /\[role='tabpanel'\],\n\.loading-group\s*\{[^}]*display:\s*grid[^}]*gap:\s*16px[^}]*min-width:\s*0/);
+  assert.doesNotMatch(rule('#content'), /display:\s*grid/); // #content 改为纯包裹
+  for (const selector of ['#tab-bar', '.tab', ".tab[aria-selected='true']"]) {
+    assert.doesNotMatch(rule(selector), /#[0-9a-fA-F]{3,8}\b|rgba?\(/, `${selector} 不得出现颜色字面量`);
+  }
+  const panelRuleStart = css.indexOf("[role='tabpanel'],"); // 分组选择器：面板 + 骨架分组共用一条规则
+  assert.doesNotMatch(css.slice(panelRuleStart, css.indexOf('}', panelRuleStart)), /#[0-9a-fA-F]{3,8}\b|rgba?\(/);
+  // 标签栏 / 面板规则不落在任何媒体查询内（不新增断点；断点集合仍由 T-27 断言为 390 / 720 / 900 / 1200）
+  const firstMedia = css.indexOf('@media (min-width: 720px)');
+  assert.ok(css.indexOf('#tab-bar {') < firstMedia);
+  assert.ok(css.indexOf("[role='tabpanel'],") < firstMedia);
+});
+
+test('T1b（03 §13.7 裁决）静态：PEAK 纹理覆盖层无任何 CSS fill 规则且 .bar-peak 死规则已删；pattern 仅趋势图定义一次；基线 / 提示行分隔样式只用既有 token；锚点规则用于三张图', () => {
+  const cssCode = css.replace(/\/\*[^]*?\*\//g, ''); // 断言用：先剥掉注释（注释里会提到类名）
+  const ruleOf = (selector) => {
+    const start = cssCode.indexOf(`${selector} {`);
+    return start >= 0 ? cssCode.slice(start, cssCode.indexOf('}', start)) : null;
+  };
+  // ① 纹理覆盖层：类名不命中任何 CSS 规则（CSS fill 会覆盖 SVG 表现属性 fill="url(#…)"）
+  assert.doesNotMatch(cssCode, /bar-peak-pattern[^{]*\{[^}]*\}/); // 不得为该类写任何规则
+  assert.equal(ruleOf('.chart-scroll svg .bar-peak'), null); // 首轮遗留的 .bar-peak { fill } 死规则已移除
+  assert.ok(ruleOf('.chart-scroll svg .bar'));
+  assert.match(app, /class: 'bar-peak-pattern',[\s\S]{0,160}fill: `url\(#\$\{PATTERN_STRIPE_ID\}\)`/); // 同一个 rect：类名 + 纹理引用
+  assert.equal((app.match(/fill: `url\(#\$\{PATTERN_STRIPE_ID\}\)`/g) || []).length, 1); // 纹理引用只在覆盖层
+  assert.equal((app.match(/patternDefs\(/g) || []).length, 2); // 定义 + 趋势图内的一次调用（每日图不再内嵌同 id pattern）
+  assert.match(app, /const children = \[patternDefs\(PATTERN_STRIPE_ID, 'stripe'\), baselineNode\(CHART_HEIGHT\)\]/);
+  assert.doesNotMatch(app, /const children = \[patternDefs\(PATTERN_STRIPE_ID, 'stripe'\)\];/);
+  // ② 标签带 / 基线 / 锚点
+  assert.match(app, /const AXIS_BAND = 16;/);
+  assert.match(app, /const PEAK_LABEL_BAND = 16;/);
+  assert.match(app, /const AXIS_LABEL_BASELINE_OFFSET = 5;/);
+  assert.equal((app.match(/baselineNode\(/g) || []).length, 4); // 定义 + 每日 / 迷你 / 趋势三张图各一
+  assert.equal((app.match(/chartLabelAnchor\(/g) || []).length, 4); // 格式化函数在页面侧的引用：导入 + 三张图（峰值标注经 peakLabelPlacement）
+  assert.match(app, /function peakLabelPlacement\(index, slotCount, centerPercent, barTop\)/);
+  assert.match(app, /barGeometry\(slot\.tokens, max, CHART_HEIGHT, PEAK_LABEL_BAND\)/); // 每日图顶部预留峰值标注带
+  assert.match(css, /\.chart-scroll svg \.chart-baseline\s*\{[^}]*stroke:\s*var\(--color-chart-axis\)[^}]*stroke-width:\s*1/);
+  // ③ 指标井提示行分隔：只用既有 token，无颜色字面量
+  const item = ruleOf('.stat-well .stat-hint-item');
+  const sep = ruleOf('.stat-well .stat-hint-sep');
+  assert.ok(item && /white-space:\s*nowrap/.test(item));
+  assert.ok(sep && /color:\s*var\(--color-muted\)/.test(sep) && /margin/.test(sep));
+  for (const text of [ruleOf('.chart-scroll svg .chart-baseline'), item, sep]) {
+    assert.doesNotMatch(text, /#[0-9a-fA-F]{3,8}\b|rgba?\(|url\(/);
+  }
+  assert.doesNotMatch(css, /url\(/); // T-110 既有约束保持：CSS（含注释）不出现 url(
 });

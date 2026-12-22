@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   chartGeometry,
+  chartLabelAnchor,
   collectFutureResets,
   formatAmount,
   formatAutoRefresh,
@@ -152,6 +153,28 @@ test('R1 显示层不二次换算：formatShare / formatTrend 只格式化后端
   // 显示层对 0–1 原值不做 ×100（换算只在后端 src/normalize.js 一处）：原值直入显示层会得到 1.0% / ↑0.8%，由后端归一保证不发生
   assert.equal(formatShare(0.9768), '1.0%');
   assert.equal(formatTrend({ direction: 'up', percent: 0.7747 }), '较上一周期 ↑0.8%');
+});
+
+test('T1b chartLabelAnchor：首槽 start 贴左缘、末两槽 end 贴右缘、其余 middle 居中（首末标签不被 SVG 边缘裁切）；非法输入 → middle', () => {
+  // 30 槽（每日图）
+  assert.deepEqual(chartLabelAnchor(0, 30), { anchor: 'start', x: 0 });
+  assert.deepEqual(chartLabelAnchor(1, 30), { anchor: 'middle', x: null });
+  assert.deepEqual(chartLabelAnchor(25, 30), { anchor: 'middle', x: null }); // 每 5 根的最后一个被标注槽（居中仍完整）
+  assert.deepEqual(chartLabelAnchor(28, 30), { anchor: 'end', x: 100 });
+  assert.deepEqual(chartLabelAnchor(29, 30), { anchor: 'end', x: 100 }); // 末槽（峰值日常在此）
+  // 49 桶（真实只读验证观测到的分桶数）：末桶恰是最后一个被标注的桶
+  assert.deepEqual(chartLabelAnchor(0, 49), { anchor: 'start', x: 0 });
+  assert.deepEqual(chartLabelAnchor(36, 49), { anchor: 'middle', x: null });
+  assert.deepEqual(chartLabelAnchor(48, 49), { anchor: 'end', x: 100 });
+  // 4 桶 / 2 槽 / 1 槽的退化情形：首槽优先 start，其余 end
+  assert.deepEqual(chartLabelAnchor(0, 4), { anchor: 'start', x: 0 });
+  assert.deepEqual(chartLabelAnchor(1, 4), { anchor: 'middle', x: null });
+  assert.deepEqual(chartLabelAnchor(2, 4), { anchor: 'end', x: 100 });
+  assert.deepEqual(chartLabelAnchor(1, 2), { anchor: 'end', x: 100 });
+  assert.deepEqual(chartLabelAnchor(0, 1), { anchor: 'start', x: 0 });
+  for (const bad of [[-1, 30], [30, 30], [0, 0], [1.5, 30], ['3', 30], [3, null], [NaN, 30]]) {
+    assert.deepEqual(chartLabelAnchor(...bad), { anchor: 'middle', x: null }, `输入 ${JSON.stringify(bad)}`);
+  }
 });
 
 test('T-62 formatDurationHours / formatStreak / formatShare：直取换算、缺失 → null（页面显示「—」）', () => {

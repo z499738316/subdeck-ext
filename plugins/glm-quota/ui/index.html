@@ -34,6 +34,12 @@
 
       <p id="refresh-status" class="sr-only" role="status" aria-live="polite"></p>
 
+      <!-- 标签栏（T1，02 §13）：视图切换「额度 / 统计」，常驻页头正下方；页面级空态 / 错误时由 app.js 隐藏。切换标签零出站 -->
+      <div id="tab-bar" role="tablist" aria-label="视图">
+        <button id="tab-quota" class="tab" type="button" role="tab" aria-controls="tabpanel-quota" aria-selected="true" tabindex="0">额度</button>
+        <button id="tab-stats" class="tab" type="button" role="tab" aria-controls="tabpanel-stats" aria-selected="false" tabindex="-1">统计</button>
+      </div>
+
       <!-- 页面级态：空态 / 错误 / 加载骨架（互斥，二选一替换下方全部区块） -->
       <section id="page-empty" class="empty" hidden>
         <h2>尚未配置智谱 API Key</h2>
@@ -45,133 +51,144 @@
         <button id="btn-page-retry" class="btn" type="button">重试</button>
       </section>
       <div id="page-loading" role="status" aria-busy="true" aria-label="正在加载">
-        <div class="quota-grid">
-          <div class="quota-card skeleton-card"><div class="skeleton-row w60"></div><div class="skeleton-row w40 big"></div><div class="skeleton-row w80"></div><div class="skeleton-row w70"></div></div>
-          <div class="quota-card skeleton-card"><div class="skeleton-row w60"></div><div class="skeleton-row w40 big"></div><div class="skeleton-row w80"></div><div class="skeleton-row w70"></div></div>
-          <div class="quota-card skeleton-card"><div class="skeleton-row w60"></div><div class="skeleton-row w40 big"></div><div class="skeleton-row w80"></div><div class="skeleton-row w70"></div></div>
-        </div>
-        <div class="notice skeleton-card"><div class="skeleton-row w80"></div></div>
-        <div class="reset-grid">
-          <div class="reset-card skeleton-card"><div class="skeleton-row w50"></div><div class="skeleton-row w40 big"></div><div class="skeleton-row w80"></div><div class="skeleton-row w70"></div></div>
-          <div class="reset-card skeleton-card"><div class="skeleton-row w50"></div><div class="skeleton-row w40 big"></div><div class="skeleton-row w80"></div><div class="skeleton-row w70"></div></div>
-        </div>
-        <section class="panel skeleton-card">
-          <div class="skeleton-row w40"></div>
-          <div class="stat-grid">
-            <div class="stat-well skeleton-card"><div class="skeleton-row w60"></div><div class="skeleton-row w40 big"></div></div>
-            <div class="stat-well skeleton-card"><div class="skeleton-row w60"></div><div class="skeleton-row w40 big"></div></div>
-            <div class="stat-well skeleton-card"><div class="skeleton-row w60"></div><div class="skeleton-row w40 big"></div></div>
-            <div class="stat-well skeleton-card"><div class="skeleton-row w60"></div><div class="skeleton-row w40 big"></div></div>
+        <!-- 骨架按当前标签分组显示（02 §13.7）：额度 = 额度 ×3 → 重置卡 ×2 → 到期条；统计 = 活跃度 + 明细 -->
+        <div id="loading-quota" class="loading-group">
+          <div class="quota-grid">
+            <div class="quota-card skeleton-card"><div class="skeleton-row w60"></div><div class="skeleton-row w40 big"></div><div class="skeleton-row w80"></div><div class="skeleton-row w70"></div></div>
+            <div class="quota-card skeleton-card"><div class="skeleton-row w60"></div><div class="skeleton-row w40 big"></div><div class="skeleton-row w80"></div><div class="skeleton-row w70"></div></div>
+            <div class="quota-card skeleton-card"><div class="skeleton-row w60"></div><div class="skeleton-row w40 big"></div><div class="skeleton-row w80"></div><div class="skeleton-row w70"></div></div>
           </div>
-          <div class="chart-block skeleton-card"><div class="skeleton-row w90"></div><div class="skeleton-row w70"></div></div>
-        </section>
-        <section class="panel skeleton-card">
-          <div class="skeleton-row w40"></div>
-          <div class="stat-grid">
-            <div class="stat-well skeleton-card"><div class="skeleton-row w60"></div><div class="skeleton-row w40 big"></div></div>
-            <div class="stat-well skeleton-card"><div class="skeleton-row w60"></div><div class="skeleton-row w40 big"></div></div>
-            <div class="stat-well skeleton-card"><div class="skeleton-row w60"></div><div class="skeleton-row w40 big"></div></div>
-            <div class="stat-well skeleton-card"><div class="skeleton-row w60"></div><div class="skeleton-row w40 big"></div></div>
+          <div class="reset-grid">
+            <div class="reset-card skeleton-card"><div class="skeleton-row w50"></div><div class="skeleton-row w40 big"></div><div class="skeleton-row w80"></div><div class="skeleton-row w70"></div></div>
+            <div class="reset-card skeleton-card"><div class="skeleton-row w50"></div><div class="skeleton-row w40 big"></div><div class="skeleton-row w80"></div><div class="skeleton-row w70"></div></div>
           </div>
-          <div class="chart-block skeleton-card"><div class="skeleton-row w90"></div><div class="skeleton-row w70"></div></div>
-          <div class="chart-block skeleton-card"><div class="skeleton-row w90"></div><div class="skeleton-row w70"></div></div>
-        </section>
+          <div class="notice skeleton-card"><div class="skeleton-row w80"></div></div>
+        </div>
+        <div id="loading-stats" class="loading-group" hidden>
+          <section class="panel skeleton-card">
+            <div class="skeleton-row w40"></div>
+            <div class="stat-grid">
+              <div class="stat-well skeleton-card"><div class="skeleton-row w60"></div><div class="skeleton-row w40 big"></div></div>
+              <div class="stat-well skeleton-card"><div class="skeleton-row w60"></div><div class="skeleton-row w40 big"></div></div>
+              <div class="stat-well skeleton-card"><div class="skeleton-row w60"></div><div class="skeleton-row w40 big"></div></div>
+              <div class="stat-well skeleton-card"><div class="skeleton-row w60"></div><div class="skeleton-row w40 big"></div></div>
+            </div>
+            <div class="chart-block skeleton-card"><div class="skeleton-row w90"></div><div class="skeleton-row w70"></div></div>
+          </section>
+          <section class="panel skeleton-card">
+            <div class="skeleton-row w40"></div>
+            <div class="stat-grid">
+              <div class="stat-well skeleton-card"><div class="skeleton-row w60"></div><div class="skeleton-row w40 big"></div></div>
+              <div class="stat-well skeleton-card"><div class="skeleton-row w60"></div><div class="skeleton-row w40 big"></div></div>
+              <div class="stat-well skeleton-card"><div class="skeleton-row w60"></div><div class="skeleton-row w40 big"></div></div>
+              <div class="stat-well skeleton-card"><div class="skeleton-row w60"></div><div class="skeleton-row w40 big"></div></div>
+            </div>
+            <div class="chart-block skeleton-card"><div class="skeleton-row w90"></div><div class="skeleton-row w70"></div></div>
+            <div class="chart-block skeleton-card"><div class="skeleton-row w90"></div><div class="skeleton-row w70"></div></div>
+          </section>
+        </div>
       </div>
 
-      <!-- 内容区（握手完成后由 app.js 渲染） -->
+      <!-- 内容区（握手完成后由 app.js 渲染）：两个面板常驻渲染，按当前标签切换 hidden（T1，02 §13.2） -->
       <div id="content" hidden>
-        <section aria-labelledby="quota-h" class="quota-section">
-          <div class="section-head">
-            <h2 id="quota-h">套餐额度</h2>
-            <div id="quota-stale" class="stale-bar" hidden>
-              <span id="quota-stale-text"></span>
-              <button id="btn-quota-retry" class="btn btn-text" type="button">重试</button>
-            </div>
-          </div>
-          <div id="quota-error" class="error-box" role="alert" hidden>
-            <p id="quota-error-text"></p>
-            <button id="btn-quota-error-retry" class="btn" type="button">重试</button>
-          </div>
-          <p id="quota-empty" class="state muted" hidden>未查询到套餐额度，请确认该 API Key 属于 GLM Coding Plan</p>
-          <div id="quota-grid" class="quota-grid"></div>
-        </section>
-
-        <section id="reset-section" aria-labelledby="reset-h" class="quota-section">
-          <div class="section-head">
-            <div class="section-heading">
-              <h2 id="reset-h">重置卡</h2>
-              <p id="reset-sub" class="muted">使用后立即回满对应窗口额度；每张卡只能用一次，不可撤销</p>
-            </div>
-            <div id="reset-stale" class="stale-bar" hidden>
-              <span id="reset-stale-text"></span>
-              <button id="btn-reset-retry" class="btn btn-text" type="button">重试</button>
-            </div>
-          </div>
-          <div id="reset-error" class="error-box" role="alert" hidden>
-            <p id="reset-error-text"></p>
-            <button id="btn-reset-error-retry" class="btn" type="button">重试</button>
-          </div>
-          <p id="reset-intl" class="notice" hidden>国际站暂不支持在插件内使用重置卡</p>
-          <p id="reset-status" class="status-line" role="status" tabindex="-1" hidden></p>
-          <div id="reset-grid" class="reset-grid"></div>
-        </section>
-
-        <section class="notice" id="expiry-notice" aria-label="订阅到期"></section>
-
-        <section class="panel" id="panel-activity" aria-labelledby="activity-h">
-          <div class="section-head">
-            <h2 id="activity-h">活跃度（近 30 天）</h2>
-            <span class="window mono" id="activity-window"></span>
-          </div>
-          <div id="activity-stale" class="stale-bar" hidden>
-            <span id="activity-stale-text"></span>
-            <button id="btn-activity-retry" class="btn btn-text" type="button">重试</button>
-          </div>
-          <div id="activity-error" class="error-box" role="alert" hidden>
-            <p id="activity-error-text"></p>
-            <button id="btn-activity-error-retry" class="btn" type="button">重试</button>
-          </div>
-          <p id="activity-empty" class="state muted" hidden>近 30 天暂无用量</p>
-          <div id="activity-body"></div>
-        </section>
-
-        <section class="panel" id="panel-detail" aria-labelledby="detail-h">
-          <div class="section-head">
-            <h2 id="detail-h">用量明细（近 3 天）</h2>
-            <span class="window mono" id="detail-window"></span>
-          </div>
-          <div id="detail-model-stale" class="stale-bar" hidden>
-            <span id="detail-model-stale-text"></span>
-            <button id="btn-detail-model-retry" class="btn btn-text" type="button">重试</button>
-          </div>
-          <div id="detail-model-error" class="error-box" role="alert" hidden>
-            <p id="detail-model-error-text"></p>
-            <button id="btn-detail-model-error-retry" class="btn" type="button">重试</button>
-          </div>
-          <div id="detail-body">
-            <div id="detail-tiles" class="stat-grid"></div>
-            <div id="detail-model-list"></div>
-            <div id="detail-mcp">
-              <div id="detail-mcp-stale" class="stale-bar" hidden>
-                <span id="detail-mcp-stale-text"></span>
-                <button id="btn-detail-mcp-retry" class="btn btn-text" type="button">重试</button>
+        <!-- 额度（默认）：套餐额度 ×3 → 重置卡区 → 到期条 → 脚注 -->
+        <div id="tabpanel-quota" role="tabpanel" aria-labelledby="tab-quota" tabindex="0">
+          <section aria-labelledby="quota-h" class="quota-section">
+            <div class="section-head">
+              <h2 id="quota-h">套餐额度</h2>
+              <div id="quota-stale" class="stale-bar" hidden>
+                <span id="quota-stale-text"></span>
+                <button id="btn-quota-retry" class="btn btn-text" type="button">重试</button>
               </div>
-              <div id="detail-mcp-error" class="error-box" role="alert" hidden>
-                <p id="detail-mcp-error-text"></p>
-                <button id="btn-detail-mcp-error-retry" class="btn" type="button">重试</button>
-              </div>
-              <div id="detail-mcp-body"></div>
             </div>
-            <div id="detail-trend"></div>
-            <p id="peak-note" class="notice">高峰期（周一至周五 14:00–18:00，UTC+8）按 3 倍计算，非高峰期按 1 倍；以智谱官方说明为准。</p>
-          </div>
-        </section>
+            <div id="quota-error" class="error-box" role="alert" hidden>
+              <p id="quota-error-text"></p>
+              <button id="btn-quota-error-retry" class="btn" type="button">重试</button>
+            </div>
+            <p id="quota-empty" class="state muted" hidden>未查询到套餐额度，请确认该 API Key 属于 GLM Coding Plan</p>
+            <div id="quota-grid" class="quota-grid"></div>
+          </section>
 
-        <p class="footnote">本插件查询智谱用量接口，仅在你确认后使用重置卡；不会调用模型或修改账号设置。额度与统计口径以智谱控制台为准。</p>
+          <section id="reset-section" aria-labelledby="reset-h" class="quota-section">
+            <div class="section-head">
+              <div class="section-heading">
+                <h2 id="reset-h">重置卡</h2>
+                <p id="reset-sub" class="muted">使用后立即回满对应窗口额度；每张卡只能用一次，不可撤销</p>
+              </div>
+              <div id="reset-stale" class="stale-bar" hidden>
+                <span id="reset-stale-text"></span>
+                <button id="btn-reset-retry" class="btn btn-text" type="button">重试</button>
+              </div>
+            </div>
+            <div id="reset-error" class="error-box" role="alert" hidden>
+              <p id="reset-error-text"></p>
+              <button id="btn-reset-error-retry" class="btn" type="button">重试</button>
+            </div>
+            <p id="reset-intl" class="notice" hidden>国际站暂不支持在插件内使用重置卡</p>
+            <p id="reset-status" class="status-line" role="status" tabindex="-1" hidden></p>
+            <div id="reset-grid" class="reset-grid"></div>
+          </section>
+
+          <section class="notice" id="expiry-notice" aria-label="订阅到期"></section>
+
+          <p class="footnote">本插件查询智谱用量接口，仅在你确认后使用重置卡；不会调用模型或修改账号设置。额度与统计口径以智谱控制台为准。</p>
+        </div>
+
+        <!-- 统计：活跃度 → 用量明细（含分桶趋势、峰谷说明条） -->
+        <div id="tabpanel-stats" role="tabpanel" aria-labelledby="tab-stats" tabindex="0" hidden>
+          <section class="panel" id="panel-activity" aria-labelledby="activity-h">
+            <div class="section-head">
+              <h2 id="activity-h">活跃度（近 30 天）</h2>
+              <span class="window mono" id="activity-window"></span>
+            </div>
+            <div id="activity-stale" class="stale-bar" hidden>
+              <span id="activity-stale-text"></span>
+              <button id="btn-activity-retry" class="btn btn-text" type="button">重试</button>
+            </div>
+            <div id="activity-error" class="error-box" role="alert" hidden>
+              <p id="activity-error-text"></p>
+              <button id="btn-activity-error-retry" class="btn" type="button">重试</button>
+            </div>
+            <p id="activity-empty" class="state muted" hidden>近 30 天暂无用量</p>
+            <div id="activity-body"></div>
+          </section>
+
+          <section class="panel" id="panel-detail" aria-labelledby="detail-h">
+            <div class="section-head">
+              <h2 id="detail-h">用量明细（近 3 天）</h2>
+              <span class="window mono" id="detail-window"></span>
+            </div>
+            <div id="detail-model-stale" class="stale-bar" hidden>
+              <span id="detail-model-stale-text"></span>
+              <button id="btn-detail-model-retry" class="btn btn-text" type="button">重试</button>
+            </div>
+            <div id="detail-model-error" class="error-box" role="alert" hidden>
+              <p id="detail-model-error-text"></p>
+              <button id="btn-detail-model-error-retry" class="btn" type="button">重试</button>
+            </div>
+            <div id="detail-body">
+              <div id="detail-tiles" class="stat-grid"></div>
+              <div id="detail-model-list"></div>
+              <div id="detail-mcp">
+                <div id="detail-mcp-stale" class="stale-bar" hidden>
+                  <span id="detail-mcp-stale-text"></span>
+                  <button id="btn-detail-mcp-retry" class="btn btn-text" type="button">重试</button>
+                </div>
+                <div id="detail-mcp-error" class="error-box" role="alert" hidden>
+                  <p id="detail-mcp-error-text"></p>
+                  <button id="btn-detail-mcp-error-retry" class="btn" type="button">重试</button>
+                </div>
+                <div id="detail-mcp-body"></div>
+              </div>
+              <div id="detail-trend"></div>
+              <p id="peak-note" class="notice">高峰期（周一至周五 14:00–18:00，UTC+8）按 3 倍计算，非高峰期按 1 倍；以智谱官方说明为准。</p>
+            </div>
+          </section>
+        </div>
       </div>
     </main>
 
-    <dialog id="use-dialog" aria-labelledby="use-dialog-title" aria-describedby="use-dialog-desc">
+    <dialog id="use-dialog" class="dialog" aria-labelledby="use-dialog-title" aria-describedby="use-dialog-desc">
       <h2 id="use-dialog-title"></h2>
       <p id="use-dialog-desc"></p>
       <p id="use-dialog-status" class="sr-only" role="status"></p>

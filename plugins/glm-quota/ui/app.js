@@ -1,11 +1,14 @@
-/* GLM Coding Plan 用量插件页面：postMessage 握手 + 短期 token + 只读渲染 + 页内确认弹窗（唯一写操作）。
+/* GLM Coding Plan 用量插件页面：postMessage 握手 + 短期 token + 只读渲染 + 页内确认弹窗（唯一写操作）
+ * + 页内多标签布局（T1，02 §13：「额度 / 统计」两个面板常驻渲染、按当前标签切换 hidden；切换标签零出站、不触发渲染）。
  * 安全红线 T-07/T-08/T-09/T-24/T-25：只用安全 DOM 构造（createElement / createTextNode / createElementNS，不拼接 HTML 字符串）；
  * token / nonce / sessionKey 只存内存；只请求 /plugin-api/glm-quota/<白名单路径>；无外链、无外部资源、无本地存储；
  * 写请求走独立的 postOnce()（零重放、30 秒超时、任何失败都不重试）；SVG 几何属性只接受校验后的有限数值，
  * 上游字符串只进 textContent / title，纹理 pattern id 为代码常量。
  */
 import {
+  CHART_SLOT_FILL,
   chartGeometry,
+  chartLabelAnchor,
   collectFutureResets,
   formatAmount,
   formatAutoRefresh,
@@ -98,9 +101,16 @@ const MINI_HEIGHT = 40;
 const DAILY_SLOT_WIDTH = 8; // 每日图槽宽下限（30 槽 = 240，不滚动）
 const TREND_SLOT_WIDTH = 12; // 分桶趋势槽宽下限（HOUR，72 桶 = 864）
 const TREND_DAY_SLOT_WIDTH = 24; // DAY 粒度
-const PATTERN_STRIPE_ID = 'glm-quota-pattern-stripe'; // 固定 id 的纹理（代码常量，上游字符串不进属性）
+const PATTERN_STRIPE_ID = 'glm-quota-pattern-stripe'; // 固定 id 的纹理（代码常量，上游字符串不进属性；只在趋势图 SVG 内定义一次）
+const AXIS_BAND = 16; // 柱区底部预留的 x 轴标签带（12px 文字的整行盒 ≈14px + 间隙）：标签不压柱、文字盒不出 SVG（T1b）
+const AXIS_LABEL_BASELINE_OFFSET = 5; // 轴标签基线距 SVG 底边（基线以下还有 descent，取 5px 让整行盒留在 SVG 内）
+const PEAK_LABEL_BAND = 16; // 每日图顶部预留的峰值标注带（11px 文字整行盒 ≈13px + 间隙）：柱顶永远到不了上沿，标注始终在柱顶上方的空隙里
 
 const BLOCK_KEYS = Object.freeze(['quota', 'reset', 'activity', 'detailModel', 'detailMcp']);
+
+/* 多标签布局（T1，02 §13）：标签 id 为代码常量，面板 / 骨架分组按 `tabpanel-<id>` / `loading-<id>` 对应；DOM 中标签按钮 id = `tab-<id>`。 */
+const TAB_IDS = Object.freeze(['quota', 'stats']);
+const TAB_DEFAULT = 'quota';
 
 const state = {
   summary: null,
@@ -117,6 +127,7 @@ const state = {
   activityDataOpen: false, // 活跃度每日图「查看数据」
   trendDataOpen: false, // 分桶趋势「查看数据」
   focusAfterRender: null,
+  activeTab: TAB_DEFAULT, // 当前标签（仅内存：重绘 / 刷新 / 主题切换后保持；页面重开回默认「额度」，不写存储、不改 URL）
 };
 
 const els = {
@@ -131,6 +142,8 @@ const els = {
   pageRetry: document.getElementById('btn-page-retry'),
   pageLoading: document.getElementById('page-loading'),
   content: document.getElementById('content'),
+  // 多标签布局（T1）
+  tabBar: document.getElementById('tab-bar'),
   quotaGrid: document.getElementById('quota-grid'),
   quotaEmpty: document.getElementById('quota-empty'),
   quotaError: document.getElementById('quota-error'),
@@ -544,7 +557,8 @@ function renderHead() {
     ]),
     ...(throttled ? [h('span', { class: 'sep', 'aria-hidden': 'true' }, '·'), h('span', { class: 'throttle-hint' }, '稍后可刷新')] : []),
   );
-  els.headMeta.append(...parts);
+  // parts 里有 null 项（无分隔符的位置）：原生 Element.append(null) 会生成文本节点 "null"，必须先滤掉。
+  els.headMeta.append(...parts.filter(Boolean));
   syncRefreshButton();
 }
 
@@ -745,11 +759,37 @@ function renderReset() {
 
 /* ==================== 图表构造（零依赖 SVG；T-25） ==================== */
 
-/** 几何属性只写校验后的有限数值（T-25-2）；柱高 = 值 / 最大值 × (高 − 4)，最大值为 0 时柱高全 0（除零保护）。 */
-function barGeometry(value, max, height) {
-  if (!Number.isFinite(value) || value <= 0 || !Number.isFinite(max) || max <= 0) return { y: height - 1, h: 0 };
-  const barHeight = Math.min(height - 4, Math.max(0, (value / max) * (height - 4)));
-  return { y: height - 1 - barHeight, h: barHeight };
+/**
+ * 柱区几何：属性只写校验后的有限数值（T-25-2）；柱高 = 值 / 最大值 × (柱区高 − 4)，最大值为 0 时柱高全 0（除零保护）。
+ * T1b：height 为 SVG 总高；底部 AXIS_BAND 留给 x 轴标签、顶部 topBand（仅每日图）留给峰值标注（容器内边距），
+ * 柱底停在基线上方、柱顶不进标注带。
+ */
+function barGeometry(value, max, height, topBand = 0) {
+  const plotHeight = height - AXIS_BAND - topBand;
+  if (!Number.isFinite(value) || value <= 0 || !Number.isFinite(max) || max <= 0) return { y: topBand + plotHeight - 1, h: 0 };
+  const barHeight = Math.min(plotHeight - 4, Math.max(0, (value / max) * (plotHeight - 4)));
+  return { y: topBand + plotHeight - 1 - barHeight, h: barHeight };
+}
+
+/** 柱区与标签带之间的 1px 基线（02 §5）；描边色只经 CSS 类。 */
+function baselineNode(height) {
+  const y = Math.round((height - AXIS_BAND - 0.5) * 100) / 100;
+  return svgH('line', { class: 'chart-baseline', x1: '0%', y1: y, x2: '100%', y2: y });
+}
+
+/** 槽内柱的左缘百分数（槽内居中占 CHART_SLOT_FILL）。 */
+function slotLeft(index, slotPercent) {
+  return index * slotPercent + slotPercent * (1 - CHART_SLOT_FILL) / 2;
+}
+
+/** 槽内柱中心的百分数。 */
+function slotCenter(index, slotPercent) {
+  return index * slotPercent + slotPercent * CHART_SLOT_FILL / 2;
+}
+
+/** 文本标签的定位属性：按锚点规则（首末槽贴边），居中时落在 fallbackPercent。 */
+function labelAttrs(anchor, fallbackPercent) {
+  return { 'text-anchor': anchor.anchor, x: `${anchor.x === null ? fallbackPercent : anchor.x}%` };
 }
 
 function patternDefs(id, kind) {
@@ -761,14 +801,21 @@ function patternDefs(id, kind) {
         : svgH('rect', { class: rectClass, x: 0, y: 2, width: 6, height: 2 })));
 }
 
-/** x 轴标签（部分柱，避免重叠）：MM-DD / HH:mm 文本由调用方给定。 */
-function axisLabelNode(xPercent, text, height) {
+/** x 轴标签（部分柱，避免重叠）：MM-DD / HH:mm 文本由调用方给定；锚点按 chartLabelAnchor（首末槽贴边，T1b）。 */
+function axisLabelNode(xPercent, text, height, anchor = { anchor: 'middle', x: null }) {
   return svgH('text', {
     class: 'axis',
-    x: `${xPercent}%`,
-    y: height - 2,
-    'text-anchor': 'middle',
+    ...labelAttrs(anchor, xPercent),
+    y: height - AXIS_LABEL_BASELINE_OFFSET,
   }, document.createTextNode(text));
+}
+
+/**
+ * 峰值标注定位（T1b）：始终在柱顶上方的标注带内（每日图为它预留了 PEAK_LABEL_BAND，柱顶到不了上沿）；
+ * 横向按 chartLabelAnchor——首末槽贴边，不被 SVG 左右缘裁切。
+ */
+function peakLabelPlacement(index, slotCount, centerPercent, barTop) {
+  return { ...labelAttrs(chartLabelAnchor(index, slotCount), centerPercent), y: Math.round((barTop - 5) * 100) / 100 };
 }
 
 /** 每日用量图（活跃度；30 槽 × 8px，不滚动；chart-1 实色；峰值日柱顶标 compact 值）。 */
@@ -776,13 +823,13 @@ function dailyChart(series, windowStartMs) {
   const geometry = chartGeometry(series.length, DAILY_SLOT_WIDTH);
   if (!geometry) return null;
   const max = series.reduce((peak, slot) => Math.max(peak, Number.isFinite(slot.tokens) ? slot.tokens : 0), 0);
-  const children = [patternDefs(PATTERN_STRIPE_ID, 'stripe')];
+  const children = [baselineNode(CHART_HEIGHT)]; // T1b：不再在此定义未被引用的同 id <pattern>（纹理 pattern 只在趋势图内定义）
   const slotCount = series.length;
   const slotPercent = 100 / slotCount;
   let peakMarked = false;
   series.forEach((slot, index) => {
-    const { y, h: barHeight } = barGeometry(slot.tokens, max, CHART_HEIGHT);
-    const x = index * slotPercent + slotPercent * (1 - 0.6) / 2;
+    const { y, h: barHeight } = barGeometry(slot.tokens, max, CHART_HEIGHT, PEAK_LABEL_BAND);
+    const x = slotLeft(index, slotPercent);
     const titleText = `${slot.date} · 每日 Tokens ${formatCount(slot.tokens)} · MCP 调用 ${formatCount(slot.mcpCalls)}`;
     const bar = svgH('rect', {
       class: 'bar',
@@ -792,19 +839,16 @@ function dailyChart(series, windowStartMs) {
       height: Math.round(barHeight * 100) / 100,
     }, svgH('title', {}, document.createTextNode(titleText)));
     children.push(bar);
-    // 峰值日柱顶标注（只标一根，出界时夹回容器内）。
+    // 峰值日柱顶标注（只标一根；T1b：落在顶部标注带内、不压任何柱，首末槽贴边不被 SVG 左右缘裁切）。
     if (!peakMarked && max > 0 && slot.tokens === max) {
       peakMarked = true;
-      const labelY = y - 4 < 12 ? 12 : y - 4;
       children.push(svgH('text', {
         class: 'bar-label',
-        x: `${x + slotPercent * 0.3}%`,
-        y: Math.round(labelY * 100) / 100,
-        'text-anchor': 'middle',
+        ...peakLabelPlacement(index, slotCount, slotCenter(index, slotPercent), y),
       }, document.createTextNode(formatCompact(slot.tokens))));
     }
     // 每 5 根一个 x 轴标签：MM-DD（接口 date 去年）。
-    if (index % 5 === 0) children.push(axisLabelNode(x + slotPercent * 0.3, slot.date.slice(5), CHART_HEIGHT));
+    if (index % 5 === 0) children.push(axisLabelNode(slotCenter(index, slotPercent), slot.date.slice(5), CHART_HEIGHT, chartLabelAnchor(index, slotCount)));
   });
   const svg = svgH('svg', {
     class: 'chart',
@@ -825,7 +869,7 @@ function mcpMiniChart(series) {
   const slotPercent = 100 / series.length;
   series.forEach((slot, index) => {
     const { y, h: barHeight } = barGeometry(slot.mcpCalls, max, MINI_HEIGHT);
-    const x = index * slotPercent + slotPercent * 0.2;
+    const x = slotLeft(index, slotPercent);
     children.push(svgH('rect', {
       class: 'bar-mcp',
       x: `${x}%`,
@@ -833,8 +877,9 @@ function mcpMiniChart(series) {
       width: `${slotPercent * 0.6}%`,
       height: Math.round(barHeight * 100) / 100,
     }, svgH('title', {}, document.createTextNode(`${slot.date} · MCP 调用 ${formatCount(slot.mcpCalls)}`))));
-    if (index % 5 === 0) children.push(axisLabelNode(x + slotPercent * 0.3, slot.date.slice(5), MINI_HEIGHT));
+    if (index % 5 === 0) children.push(axisLabelNode(slotCenter(index, slotPercent), slot.date.slice(5), MINI_HEIGHT, chartLabelAnchor(index, series.length)));
   });
+  children.push(baselineNode(MINI_HEIGHT));
   const svg = svgH('svg', { class: 'chart svg-mini', 'aria-hidden': 'true', focusable: 'false' }, children);
   svg.style.width = '100%';
   svg.style.minWidth = `${geometry.minWidth}px`;
@@ -847,12 +892,12 @@ function trendChart(buckets, granularity) {
   const geometry = chartGeometry(buckets.length, slotWidth);
   if (!geometry) return null;
   const max = buckets.reduce((peak, bucket) => Math.max(peak, Number.isFinite(bucket.tokens) ? bucket.tokens : 0), 0);
-  const children = [patternDefs(PATTERN_STRIPE_ID, 'stripe')];
+  const children = [patternDefs(PATTERN_STRIPE_ID, 'stripe'), baselineNode(CHART_HEIGHT)];
   const slotPercent = 100 / buckets.length;
   const hour12 = granularity === 'HOUR' ? 12 : 1;
   buckets.forEach((bucket, index) => {
     const { y, h: barHeight } = barGeometry(bucket.tokens, max, CHART_HEIGHT);
-    const x = index * slotPercent + slotPercent * 0.2;
+    const x = slotLeft(index, slotPercent);
     const at = bucket.at;
     const titleText = `${axisTextOf(at, granularity, true)} · ${bucket.peak ? '高峰' : '非高峰'} · Tokens ${formatCount(bucket.tokens)}`;
     children.push(svgH('rect', {
@@ -864,8 +909,9 @@ function trendChart(buckets, granularity) {
     }, svgH('title', {}, document.createTextNode(titleText))));
     if (bucket.peak) {
       // PEAK 桶叠加固定 id 的 stripe 纹理（深浅色下均可辨，非颜色唯一区分：另有图例与数据表「类型」列）。
+      // T1b：覆盖层不得带 .bar 类——CSS 的 `.bar { fill }` 会覆盖 fill 表现属性，纹理在真实浏览器不可见（首轮遗留）。
       children.push(svgH('rect', {
-        class: 'bar',
+        class: 'bar-peak-pattern',
         x: `${x}%`,
         y: Math.round(y * 100) / 100,
         width: `${slotPercent * 0.6}%`,
@@ -874,7 +920,8 @@ function trendChart(buckets, granularity) {
       }));
     }
     if (index % hour12 === 0) {
-      children.push(axisLabelNode(x + slotPercent * 0.3, axisTextOf(at, granularity, false), CHART_HEIGHT));
+      // 首末桶标签贴边（T1b）：真实 49 桶时末桶恰是最后一个被标注的桶，居中会被右缘裁掉一半。
+      children.push(axisLabelNode(slotCenter(index, slotPercent), axisTextOf(at, granularity, false), CHART_HEIGHT, chartLabelAnchor(index, buckets.length)));
     }
   });
   const svg = svgH('svg', { class: 'chart', 'aria-hidden': 'true', focusable: 'false' }, children);
@@ -924,11 +971,11 @@ function truncationNote(count) {
 
 /* ==================== 活跃度区（02 §6.1 / AC-12） ==================== */
 
-function statWell({ label, value, hint }) {
+function statWell({ label, value, hint }, ...hintRest) {
   return h('div', { class: 'stat-well' },
     h('p', { class: 'stat-label' }, label),
     h('p', { class: 'stat-value' }, value),
-    hint ? h('p', { class: 'stat-hint' }, hint) : null);
+    hint ? h('p', { class: 'stat-hint' }, hint, ...hintRest) : null);
 }
 
 function renderActivity() {
@@ -1022,6 +1069,15 @@ function detailMetricWell(metric) {
   const hintParts = [];
   if (!isRatio && Number.isFinite(value)) hintParts.push(formatCount(value));
   const trend = trendNode(metric.trend);
+  // T1b：完整值与趋势之间补分隔「·」（此前两项直接相连成「2,410,000,000较上一周期 ↑77.5%」）；
+  // 「完整值 ·」作为不可拆的一组，窄屏（390）下在分隔之后折行，分隔符不会落单到行首。
+  if (trend && hintParts.length) {
+    return statWell({
+      label,
+      value: main,
+      hint: h('span', { class: 'stat-hint-item' }, hintParts[0], h('span', { class: 'stat-hint-sep', 'aria-hidden': 'true' }, '·')),
+    }, trend);
+  }
   if (trend) hintParts.push(trend);
   return statWell({ label, value: main, hint: hintParts.length ? hintParts : null });
 }
@@ -1310,6 +1366,81 @@ els.btnUseCancel.addEventListener('click', () => {
 
 els.btnUseConfirm.addEventListener('click', () => void confirmUse());
 
+/* ==================== 多标签布局（T1，02 §13）：常驻渲染 + 容器 hidden 切换；切标签零出站 ==================== */
+
+function tabButton(id) {
+  return document.getElementById(`tab-${id}`);
+}
+
+/** 事件目标所属的标签 id（沿 parentNode 上溯到 role=tab；非标签栏内的标签按钮 → null）。 */
+function tabIdOf(node) {
+  for (let current = node; current && current !== els.tabBar; current = current.parentNode) {
+    if (current.getAttribute?.('role') === 'tab') {
+      const id = String(current.id || '').replace(/^tab-/, '');
+      return TAB_IDS.includes(id) ? id : null;
+    }
+  }
+  return null;
+}
+
+/** 目标是否位于「当前隐藏的面板」内（沿 parentNode 上溯到 role=tabpanel；不用 closest——测试桩不支持）。 */
+function inHiddenTabpanel(node) {
+  for (let current = node; current && typeof current === 'object'; current = current.parentNode) {
+    if (current.getAttribute?.('role') === 'tabpanel') return current.hidden === true;
+  }
+  return false;
+}
+
+/**
+ * 按当前标签同步标签栏、两个面板与两组骨架：aria-selected / tabindex（roving tabindex）、面板与骨架的 hidden。
+ * mode 由 render() 的出口给出：'loading' | 'content' → 显示标签栏；'empty' | 'error' → 隐藏（没有可切换的内容）；
+ * 未给出（selectTab 调用）→ 不改标签栏自身的显隐。不请求、不渲染、不改 summary。
+ */
+function syncTabs(mode) {
+  const active = TAB_IDS.includes(state.activeTab) ? state.activeTab : TAB_DEFAULT;
+  for (const id of TAB_IDS) {
+    const selected = id === active;
+    const tab = tabButton(id);
+    if (tab) {
+      tab.setAttribute('aria-selected', selected ? 'true' : 'false');
+      tab.setAttribute('tabindex', selected ? '0' : '-1');
+    }
+    const panel = document.getElementById(`tabpanel-${id}`);
+    if (panel) panel.hidden = !selected;
+    const skeleton = document.getElementById(`loading-${id}`);
+    if (skeleton) skeleton.hidden = !selected;
+  }
+  if (mode !== undefined) show(els.tabBar, mode === 'loading' || mode === 'content');
+}
+
+/**
+ * 切换标签（点击 / 方向键）：改 state.activeTab → 切面板与骨架组的 hidden → 更新 aria-selected / tabindex → 聚焦该标签。
+ * 不调用 fetch、不触发 render()、不改 summary（数据仍按刷新轮全量拉取，AC-16 计数公式不变）。
+ * 确认弹窗打开期间直接返回：原生 modal 已让页面其余部分 inert，这里是守卫的二次保险（提交中弹窗保持打开，同样被挡）。
+ */
+function selectTab(id) {
+  if (state.dialog) return;
+  if (!TAB_IDS.includes(id)) return;
+  state.activeTab = id;
+  syncTabs();
+  tabButton(id)?.focus(); // 点击：选中并显式聚焦（Safari 点击不聚焦按钮；指针触发的聚焦不显示 :focus-visible 环）
+}
+
+// 标签栏事件委托：点击 = 选中；→ / ← = 自动激活另一标签并把焦点移过去（仅两项，不实现 Home / End）。
+els.tabBar.addEventListener('click', (event) => {
+  const id = tabIdOf(event.target);
+  if (id) selectTab(id);
+});
+els.tabBar.addEventListener('keydown', (event) => {
+  if (state.dialog) return; // 弹窗打开 / 提交中：原生 modal 已让标签栏 inert，此处不拦截按键、不切换
+  if (event.key !== 'ArrowRight' && event.key !== 'ArrowLeft') return;
+  const current = tabIdOf(event.target);
+  if (!current) return;
+  event.preventDefault();
+  const step = event.key === 'ArrowRight' ? 1 : TAB_IDS.length - 1;
+  selectTab(TAB_IDS[(TAB_IDS.indexOf(current) + step) % TAB_IDS.length]);
+});
+
 /* ==================== 总渲染入口 ==================== */
 
 function renderPageError(message) {
@@ -1318,6 +1449,7 @@ function renderPageError(message) {
   show(els.pageEmpty, false);
   show(els.pageLoading, false);
   show(els.content, false);
+  syncTabs('error'); // 页面级错误：没有可切换的内容，隐藏标签栏
   syncRefreshButton();
   renderHead();
 }
@@ -1339,12 +1471,14 @@ function render() {
     show(els.pageLoading, true);
     show(els.content, false);
     show(els.pageEmpty, false);
+    syncTabs('loading'); // 加载：显示标签栏与当前标签的骨架组
     renderHead();
     return;
   }
   if (summary.configured === false) {
     show(els.pageEmpty, true);
     show(els.content, false);
+    syncTabs('empty'); // 页面级空态：隐藏标签栏
     renderHead();
     return;
   }
@@ -1357,12 +1491,17 @@ function render() {
   renderActivity();
   renderDetail();
   updateCountdowns();
+  syncTabs('content'); // 内容：两个面板都已重绘（隐藏的一并更新），只切换显隐；state.activeTab 不被重置
   if (state.focusAfterRender) {
     const raw = state.focusAfterRender;
     state.focusAfterRender = null;
     const target = raw === 'reset-status' ? els.resetStatus : document.getElementById(raw);
-    if (target && !target.disabled && !target.hidden && !state.dialog) target.focus();
-    else if (els.resetStatus && !els.resetStatus.hidden && !state.dialog) els.resetStatus.focus();
+    // T1 焦点归位守卫（02 §13.9-4）：目标落在当前隐藏的面板内 → 改为聚焦当前标签（兜底；触发按钮都在当前可见面板内）。
+    const targetHidden = inHiddenTabpanel(target);
+    const statusHidden = inHiddenTabpanel(els.resetStatus);
+    if (!state.dialog && target && !target.disabled && !target.hidden && !targetHidden) target.focus();
+    else if (!state.dialog && !statusHidden && els.resetStatus && !els.resetStatus.hidden) els.resetStatus.focus();
+    else if (!state.dialog && (targetHidden || statusHidden)) tabButton(state.activeTab)?.focus();
   }
 }
 

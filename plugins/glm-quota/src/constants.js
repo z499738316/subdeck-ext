@@ -138,10 +138,10 @@ export const MAX_USAGE_DETAILS = 50;
 export const MAX_LEVEL_LENGTH = 32;
 export const MAX_NAME_LENGTH = 128;
 export const MAX_UNIT_LENGTH = 32;
-/** UI 展示层字符串上限（02 §13-5：后端截断到 64）。 */
+/** UI 展示层字符串上限（02 §14-5：后端截断到 64）。 */
 export const MAX_DISPLAY_LENGTH = 64;
 
-/** 统计区上限（01 §3.3「桶数/条目数上限由研发定并写入 README」；02 §15-6 建议）。 */
+/** 统计区上限（01 §3.3「桶数/条目数上限由研发定并写入 README」；02 §16-6 建议）。 */
 export const MAX_ACTIVITY_DAYS = 31; // 每日序列（窗口 30 天）
 export const MAX_DETAIL_MODELS = 50; // 按模型条目
 export const MAX_DETAIL_MCPS = 50; // MCP 分布条目

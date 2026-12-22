@@ -1,7 +1,7 @@
 /* 页面渲染运行时冒烟（node:vm + 极简 DOM 桩，零依赖、不访问外网）：
  * app.js 在 Node 中真实执行一遍：握手、token、四态渲染、节流冷却、五区块降级与过期条、归零刷新判定、
  * 确认弹窗状态机（打开 / 取消零出站 / 确认恰 1 次 / 提交中禁用 / Esc / 结果文案）、上游字符串纯文本渲染。
- * 原生 inert 与真实视口 / 主题效果仍由安装冒烟截图核对（02 §15：原生 inert 由显式 Tab 循环断言替代）。
+ * 原生 inert 与真实视口 / 主题效果仍由安装冒烟截图核对（02 §16：原生 inert 由显式 Tab 循环断言替代）。
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -43,9 +43,10 @@ class Element {
     this._open = false; // <dialog> open 状态（showModal / close）
   }
   append(...nodes) {
+    // 与浏览器一致：非节点参数（含 null / undefined / false）一律字符串化为文本节点——原生 Element.append(null)
+    // 会生成字面量 "null"（首轮遗留缺陷曾在页头出现「Pro null · 智谱国内」而旧桩静默跳过）。调用方须自行滤掉空值。
     for (let node of nodes) {
-      if (typeof node === 'string' || typeof node === 'number') node = new TextNode(node);
-      if (!node) continue;
+      if (!(node instanceof TextNode) && !(node instanceof Element)) node = new TextNode(String(node));
       node.parentNode = this;
       this.children.push(node);
     }
@@ -81,7 +82,14 @@ class Element {
     (this.listeners[type] ||= []).push(handler);
   }
   dispatch(type, event = {}) {
-    for (const handler of this.listeners[type] ?? []) handler(event);
+    // T1（02 §13.9）：事件沿 parentNode 冒泡并自动补 target，与浏览器一致——原桩只在目标元素触发，
+    // 无法覆盖 #tab-bar 上的事件委托（标签点击 / 方向键）。页面内祖先链上只有 #tab-bar 有委托监听，既有用例不受影响。
+    if (event.target === undefined) event.target = this;
+    let stopped = false;
+    if (event.stopPropagation === undefined) event.stopPropagation = () => { stopped = true; };
+    for (let node = this; node && !stopped; node = node.parentNode) {
+      for (const handler of node.listeners?.[type] ?? []) handler(event);
+    }
   }
   get classList() {
     const self = this;
@@ -301,6 +309,61 @@ function loadPage({ startNow = Date.now() } = {}) {
       await flush();
     },
   };
+}
+
+/** T1 多标签（02 §13）：点标签。桩的 dispatch 不自动带 event.target（真实浏览器必有），这里显式给出。 */
+function clickTab(page, id) {
+  const tab = page.doc.getElementById(`tab-${id}`);
+  tab.dispatch('click', { target: tab });
+  return tab;
+}
+
+/** T1：在标签上按方向键（→ / ←），返回按键后应获得焦点的元素。 */
+function pressArrowOn(page, id, key) {
+  const tab = page.doc.getElementById(`tab-${id}`);
+  let prevented = false;
+  tab.dispatch('keydown', { key, target: tab, preventDefault: () => { prevented = true; } });
+  return { prevented };
+}
+
+/** T1：两个标签的当前态（aria-selected / tabindex / 面板 hidden / state.activeTab）。 */
+function tabState(page) {
+  const doc = page.doc;
+  const tab = (id) => ({
+    selected: doc.getElementById(`tab-${id}`).getAttribute('aria-selected'),
+    tabindex: doc.getElementById(`tab-${id}`).getAttribute('tabindex'),
+  });
+  return {
+    quota: tab('quota'),
+    stats: tab('stats'),
+    quotaPanelHidden: doc.getElementById('tabpanel-quota').hidden,
+    statsPanelHidden: doc.getElementById('tabpanel-stats').hidden,
+    activeTab: page.api.state.activeTab,
+  };
+}
+
+const TAB_DEFAULT_STATE = {
+  quota: { selected: 'true', tabindex: '0' },
+  stats: { selected: 'false', tabindex: '-1' },
+  quotaPanelHidden: false,
+  statsPanelHidden: true,
+  activeTab: 'quota',
+};
+const TAB_STATS_STATE = {
+  quota: { selected: 'false', tabindex: '-1' },
+  stats: { selected: 'true', tabindex: '0' },
+  quotaPanelHidden: true,
+  statsPanelHidden: false,
+  activeTab: 'stats',
+};
+
+/** T1：id 对应的元素是否位于 ancestorId 元素之内（沿 parentNode 上溯）。 */
+function inside(page, id, ancestorId) {
+  const ancestor = page.doc.getElementById(ancestorId);
+  for (let node = page.doc.getElementById(id); node; node = node.parentNode) {
+    if (node === ancestor) return true;
+  }
+  return false;
 }
 
 /** 30 槽每日序列（窗口 30 天：起点日 → 今天；缺失日已由后端补 0）。 */
@@ -538,7 +601,7 @@ test('页面运行时：空态（未配置）→ 不请求出站；成功态渲�
   assert.match(page.text('activity-body'), /查看数据（30）/);
   const activitySvgs = page.doc.getElementById('activity-body').queryAll((el) => el.tagName === 'SVG');
   assert.equal(activitySvgs.length, 2); // 每日图 + MCP 迷你图
-  assert.equal(page.doc.getElementById('activity-body').queryAll((el) => el.tagName === 'RECT').length, 61); // 30+30 柱 + pattern 内 1 条刮色条
+  assert.equal(page.doc.getElementById('activity-body').queryAll((el) => el.tagName === 'RECT').length, 60); // 30+30 柱（T1b：每日图不再内嵌未引用的 <pattern> 刮色条）
   // 明细：4 井 + 按模型 + MCP 分布 + 分桶趋势 + 峰谷说明
   assert.match(page.text('panel-detail'), /用量明细（近 3 天）/);
   assert.match(page.text('detail-body'), /合计 Tokens/);
@@ -561,7 +624,11 @@ test('页面运行时：空态（未配置）→ 不请求出站；成功态渲�
   const peakNote = peakLine.replace(/^.*>([^<]+)<.*$/u, '$1');
   assert.equal(page.text('peak-note'), peakNote); // 逐字（en dash 等字符以 index.html 为准）
   assert.doesNotMatch(page.doc.getElementById('content').innerText + page.text('head-meta'), /NaN|undefined|null|Infinity|\[object/);
-  // 查看数据披露（每日图）
+  // 脚注在「额度」面板内（T1）：在切标签之前断言（桩的 #content.innerText 按直接子面板的 hidden 聚合）
+  assert.match(page.doc.getElementById('content').innerText, /本插件查询智谱用量接口，仅在你确认后使用重置卡；不会调用模型或修改账号设置。额度与统计口径以智谱控制台为准。/);
+  // 查看数据披露（每日图）—— T1：该按钮在「统计」面板内，真实用户须先切到统计标签（焦点归位守卫对隐藏面板内的目标改为聚焦当前标签）
+  clickTab(page, 'stats');
+  assert.equal(page.api.state.activeTab, 'stats');
   const dataToggle = page.doc.getElementById('btn-activity-data');
   assert.equal(dataToggle.getAttribute('aria-expanded'), 'false');
   assert.equal(page.doc.getElementById('activity-data-table').hidden, true);
@@ -569,8 +636,7 @@ test('页面运行时：空态（未配置）→ 不请求出站；成功态渲�
   assert.equal(page.doc.getElementById('btn-activity-data').getAttribute('aria-expanded'), 'true');
   assert.equal(page.doc.getElementById('activity-data-table').hidden, false);
   assert.match(page.doc.getElementById('activity-data-table').innerText, /每日 Tokens/);
-  assert.equal(page.doc.activeElement?.id, 'btn-activity-data'); // 重绘后焦点回到触发按钮
-  assert.match(page.doc.getElementById('content').innerText, /本插件查询智谱用量接口，仅在你确认后使用重置卡；不会调用模型或修改账号设置。额度与统计口径以智谱控制台为准。/);
+  assert.equal(page.doc.activeElement?.id, 'btn-activity-data'); // 重绘后焦点回到触发按钮（统计标签下）
 });
 
 test('页面运行时：节流冷却（按钮禁用 + 「稍后可刷新」+ 更新时间不变）与 401 重取 token 一次（只读路由）', async () => {
@@ -916,6 +982,8 @@ test('页面运行时（T-34/T-67）：上游 HTML 字符串按纯文本渲染 �
   body.summary.blocks.quota.limits[2].usageDetails = [{ name: '<script>alert(1)</script>', value: 1, unit: null }];
   page.setResponder(async () => body);
   await page.handshake();
+  // T1：模型名 / MCP 名在「统计」面板内；桩的 #content.innerText 不含隐藏的直接子面板 → 先切到统计标签再断言
+  clickTab(page, 'stats');
   const content = page.doc.getElementById('content');
   const headMeta = page.doc.getElementById('head-meta');
   const rendered = [...content.queryAll(() => true), ...headMeta.queryAll(() => true)];
@@ -967,4 +1035,374 @@ test('页面运行时：接口不可达 / 握手超时 → 页面级固定错误
   assert.equal(slow.visible('page-error'), true);
   assert.equal(slow.text('page-error-text'), '宿主握手未完成，请重新打开插件页面');
   assert.equal(slow.fetchCalls.length, 0);
+});
+
+/* ==================== T1 多标签布局（02 §13）：常驻渲染 + 容器 hidden 切换；切换零出站 ==================== */
+
+test('页面运行时（T1 / 02 §13.2–13.5）：默认「额度」；点击与方向键切换只互换 aria-selected / tabindex / 面板 hidden 并聚焦新标签，零出站、不重渲染；加载态骨架随标签分组；焦点归位守卫', async () => {
+  const page = loadPage();
+  // 加载态（握手前）：标签栏可见，默认显示额度骨架组；加载中切换只换骨架组，零出站
+  await page.flush();
+  assert.equal(page.visible('tab-bar'), true);
+  assert.equal(page.visible('page-loading'), true);
+  assert.equal(page.doc.getElementById('loading-quota').hidden, false);
+  assert.equal(page.doc.getElementById('loading-stats').hidden, true);
+  clickTab(page, 'stats');
+  assert.equal(page.api.state.activeTab, 'stats');
+  assert.equal(page.doc.getElementById('loading-stats').hidden, false);
+  assert.equal(page.doc.getElementById('loading-quota').hidden, true);
+  clickTab(page, 'quota');
+  assert.equal(page.doc.getElementById('loading-quota').hidden, false);
+  assert.equal(page.fetchCalls.length, 0);
+
+  page.setResponder(async () => okSummary());
+  await page.handshake();
+  const quotaTab = page.doc.getElementById('tab-quota');
+  const statsTab = page.doc.getElementById('tab-stats');
+  const bar = page.doc.getElementById('tab-bar');
+  // needle #65「额度」/ #66「统计」/ #67「视图」逐字 + 结构语义（tablist / tab / tabpanel / aria-controls ↔ 面板 id）
+  assert.equal(quotaTab.innerText, '额度');
+  assert.equal(statsTab.innerText, '统计');
+  assert.equal(bar.getAttribute('aria-label'), '视图');
+  assert.equal(bar.getAttribute('role'), 'tablist');
+  assert.equal(bar.children.length, 2); // 无图标、无计数、无徽标：只有两个标签按钮
+  for (const [tab, panelId] of [[quotaTab, 'tabpanel-quota'], [statsTab, 'tabpanel-stats']]) {
+    assert.equal(tab.tagName, 'BUTTON');
+    assert.equal(tab.getAttribute('type'), 'button');
+    assert.equal(tab.getAttribute('role'), 'tab');
+    assert.equal(tab.getAttribute('aria-controls'), panelId);
+    const panel = page.doc.getElementById(panelId);
+    assert.equal(panel.getAttribute('role'), 'tabpanel');
+    assert.equal(panel.getAttribute('aria-labelledby'), tab.id);
+    assert.equal(panel.getAttribute('tabindex'), '0'); // Tab 从标签进入面板有确定停靠点
+  }
+  assert.deepEqual(tabState(page), TAB_DEFAULT_STATE);
+  assert.equal(page.doc.getElementById('page-loading').hidden, true);
+  assert.equal(page.visible('tab-bar'), true);
+  // 常驻渲染：隐藏的统计面板同样已渲染（两个面板的数据来自同一份 summary）
+  assert.match(page.text('quota-grid'), /87\.3/);
+  assert.match(page.text('reset-section'), /5 小时重置卡/);
+  assert.match(page.text('expiry-notice'), /智谱用量接口未提供订阅到期时间/);
+  assert.match(page.text('panel-activity'), /活跃度（近 30 天）/);
+  assert.match(page.text('panel-detail'), /用量明细（近 3 天）/);
+  // 面板归属：额度 = 套餐额度 + 重置卡 + 到期条 + 脚注；统计 = 活跃度 + 用量明细（含峰谷说明条）；弹窗仍在 main 之外
+  for (const id of ['quota-h', 'reset-section', 'expiry-notice']) assert.equal(inside(page, id, 'tabpanel-quota'), true, `${id} 应在额度面板`);
+  for (const id of ['panel-activity', 'panel-detail', 'peak-note']) assert.equal(inside(page, id, 'tabpanel-stats'), true, `${id} 应在统计面板`);
+  for (const id of ['quota-h', 'reset-section', 'expiry-notice']) assert.equal(inside(page, id, 'tabpanel-stats'), false, id);
+  for (const id of ['panel-activity', 'panel-detail']) assert.equal(inside(page, id, 'tabpanel-quota'), false, id);
+  const quotaPanel = page.doc.getElementById('tabpanel-quota');
+  assert.equal(quotaPanel.queryAll((el) => el.className.split(/\s+/).includes('footnote')).length, 1);
+  assert.equal(page.doc.getElementById('panel-detail').queryAll((el) => el.id === 'peak-note').length, 1);
+  assert.equal(inside(page, 'use-dialog', 'content'), false);
+
+  // 点击「统计」：只换状态与焦点；零出站、不重渲染（DOM 节点身份不变）、summary 不变
+  const fetchBefore = page.fetchCalls.length;
+  const postedBefore = page.posted.length;
+  const gridFirst = page.doc.getElementById('quota-grid').firstChild;
+  const activityFirst = page.doc.getElementById('activity-body').firstChild;
+  const summaryBefore = page.api.state.summary;
+  const statusBefore = page.text('refresh-status');
+  clickTab(page, 'stats');
+  assert.deepEqual(tabState(page), TAB_STATS_STATE);
+  assert.equal(page.doc.activeElement?.id, 'tab-stats'); // 选中并显式聚焦
+  assert.equal(page.fetchCalls.length, fetchBefore);
+  assert.equal(page.posted.length, postedBefore);
+  assert.equal(page.api.state.summary, summaryBefore);
+  assert.equal(page.doc.getElementById('quota-grid').firstChild, gridFirst);
+  assert.equal(page.doc.getElementById('activity-body').firstChild, activityFirst);
+  assert.equal(page.text('refresh-status'), statusBefore); // 切换不播报、不改写读屏状态
+  // ← 回「额度」、→ 再到「统计」（自动激活 + 焦点随标签移动；不自动跳进面板）
+  assert.equal(pressArrowOn(page, 'stats', 'ArrowLeft').prevented, true);
+  assert.deepEqual(tabState(page), TAB_DEFAULT_STATE);
+  assert.equal(page.doc.activeElement?.id, 'tab-quota');
+  assert.equal(pressArrowOn(page, 'quota', 'ArrowRight').prevented, true);
+  assert.deepEqual(tabState(page), TAB_STATS_STATE);
+  assert.equal(page.doc.activeElement?.id, 'tab-stats');
+  // 非方向键不处理、不拦截默认行为；点击已选中的标签不改变状态
+  assert.equal(pressArrowOn(page, 'stats', 'Enter').prevented, false);
+  assert.equal(tabState(page).activeTab, 'stats');
+  clickTab(page, 'stats');
+  assert.deepEqual(tabState(page), TAB_STATS_STATE);
+  assert.equal(page.fetchCalls.length, fetchBefore);
+  // 焦点归位守卫（02 §13.9-4，兜底）：归位目标落在当前隐藏的面板内 → 改聚焦当前标签
+  page.api.state.focusAfterRender = 'btn-use-5h'; // 额度面板内的按钮，此时额度面板隐藏
+  page.api.render();
+  assert.equal(page.doc.activeElement?.id, 'tab-stats');
+  clickTab(page, 'quota');
+  page.api.state.focusAfterRender = 'btn-activity-data'; // 统计面板内的按钮，此时统计面板隐藏
+  page.api.render();
+  assert.equal(page.doc.activeElement?.id, 'tab-quota');
+  // 归位目标在当前可见面板内：行为不变（焦点回到触发按钮）
+  page.api.state.focusAfterRender = 'btn-mcp-toggle';
+  page.api.render();
+  assert.equal(page.doc.activeElement?.id, 'btn-mcp-toggle');
+});
+
+test('页面运行时（T1 / 02 §13.4、§13.7）：停在「统计」刷新后仍是统计且两个面板同时重绘；隐藏的额度面板内倒计时照常走动且不产生请求；页面级空态 / 错误隐藏标签栏；重新打开回默认「额度」', async () => {
+  const start = Date.now();
+  const page = loadPage({ startNow: start });
+  const body = okSummary({ __now: start });
+  body.summary.blocks.quota.limits[0].nextResetAt = start + 2 * 60_000 + 30_000; // 2 分 30 秒后
+  page.setResponder(async () => body);
+  await page.handshake();
+  clickTab(page, 'stats');
+  assert.deepEqual(tabState(page), TAB_STATS_STATE);
+  // 主题切换只影响 CSS：标签保持
+  page.message({ source: 'subdeck', type: 'subdeck:theme', payload: { theme: 'light' } });
+  assert.equal(page.doc.documentElement.dataset.theme, 'light');
+  assert.equal(page.api.state.activeTab, 'stats');
+  // 停在统计标签触发一轮刷新：仍是统计；可见的统计面板与隐藏的额度面板同时更新（出站仍是一轮，与标签无关）
+  const next = okSummary({ __now: page.now() });
+  next.summary.blocks.quota.limits[0].remaining = 55.5;
+  next.summary.blocks.quota.limits[0].used = 44.5;
+  next.summary.blocks.quota.limits[0].nextResetAt = page.now() + 2 * 60_000 + 30_000;
+  next.summary.blocks.activity.summary.totalTokens = 3_210_987_654; // → 3.21B
+  next.summary.blocks.detailModel.metrics[0].value = 987_654_321; // → 987.7M
+  page.setResponder(async () => next);
+  const fetchBefore = page.fetchCalls.length;
+  page.doc.getElementById('btn-refresh').dispatch('click');
+  await page.flush(10);
+  assert.equal(page.fetchCalls.length, fetchBefore + 1); // 页面只调插件 API 一次（一轮 5 GET 由插件进程发出）
+  assert.deepEqual(tabState(page), TAB_STATS_STATE);
+  assert.equal(page.doc.activeElement?.id, 'tab-stats'); // 刷新不抢焦点、不重置标签（桩的点击不移动焦点）
+  assert.match(page.text('activity-body'), /3\.21B/);
+  assert.match(page.text('detail-tiles'), /987\.7M/);
+  assert.match(page.text('quota-grid'), /55\.5/); // 隐藏面板同步重绘
+  // 隐藏的额度面板内倒计时照常走动（updateCountdowns 扫描全部 [data-next-reset]，与可见性无关），不产生请求
+  assert.match(page.text('quota-grid'), /3 分钟后 · /); // 2 分 30 秒 → 分钟向上取整
+  page.advance(60_000);
+  for (const timer of page.timers.intervals.values()) timer.fn();
+  await page.flush();
+  assert.match(page.text('quota-grid'), /2 分钟后 · /); // 隐藏的额度面板内文本已随假时钟更新
+  assert.equal(page.api.state.activeTab, 'stats'); // 归零前不切标签、不刷新
+  assert.equal(page.fetchCalls.length, fetchBefore + 1);
+  // 切回额度：直接看到走动中的倒计时与刷新后的数据，无需再出站
+  clickTab(page, 'quota');
+  assert.deepEqual(tabState(page), TAB_DEFAULT_STATE);
+  assert.equal(page.fetchCalls.length, fetchBefore + 1);
+  assert.equal(page.visible('tab-quota'), true);
+
+  // 页面级空态（未配置 Key）：没有可切换的内容 → 标签栏隐藏；重新配置后恢复
+  const empty = okSummary({ __now: page.now() });
+  empty.summary.configured = false;
+  page.setResponder(async () => empty);
+  page.doc.getElementById('btn-refresh').dispatch('click');
+  await page.flush(10);
+  assert.equal(page.visible('page-empty'), true);
+  assert.equal(page.visible('tab-bar'), false);
+  page.setResponder(async () => next);
+  page.doc.getElementById('btn-empty-refresh').dispatch('click');
+  await page.flush(10);
+  assert.equal(page.visible('tab-bar'), true);
+  assert.deepEqual(tabState(page), TAB_DEFAULT_STATE); // 空态期间 activeTab 仍为额度（未改）
+
+  // 页面级错误（五区块同因全失败）：标签栏隐藏；「重试」恢复后显示
+  const allDown = okSummary({ __now: page.now() });
+  for (const key of ['quota', 'reset', 'activity', 'detailModel', 'detailMcp']) {
+    allDown.summary.blocks[key] = { state: 'error', error: { code: 'auth', message: 'API Key 无效或无权限，请到插件配置中检查' } };
+  }
+  page.setResponder(async () => allDown);
+  page.doc.getElementById('btn-refresh').dispatch('click');
+  await page.flush(10);
+  assert.equal(page.visible('page-error'), true);
+  assert.equal(page.visible('tab-bar'), false);
+  page.setResponder(async () => next);
+  page.doc.getElementById('btn-page-retry').dispatch('click');
+  await page.flush(10);
+  assert.equal(page.visible('tab-bar'), true);
+  // 区块级失败不隐藏、不禁用、不改写标签（02 §13.7）：统计端点失败时停在额度标签看不到任何错误
+  const statsDown = okSummary({ __now: page.now() });
+  statsDown.summary.blocks.activity = { state: 'error', error: { code: 'upstream', message: '智谱服务暂时不可用，请稍后重试' } };
+  page.setResponder(async () => statsDown);
+  page.doc.getElementById('btn-refresh').dispatch('click');
+  await page.flush(10);
+  assert.equal(page.visible('tab-bar'), true);
+  assert.equal(page.doc.getElementById('tab-stats').disabled, false);
+  assert.equal(page.doc.getElementById('tab-stats').getAttribute('aria-selected'), 'false');
+  assert.equal(page.visible('page-error'), false);
+  assert.deepEqual(tabState(page), TAB_DEFAULT_STATE);
+
+  // 握手 / 接口不可达的页面级错误：标签栏同样隐藏
+  const broken = loadPage();
+  broken.setResponder(async () => {
+    throw new Error('connect ECONNREFUSED 10.0.0.5');
+  });
+  await broken.handshake();
+  assert.equal(broken.visible('page-error'), true);
+  assert.equal(broken.visible('tab-bar'), false);
+  assert.equal(broken.api.state.activeTab, 'quota');
+
+  // 会话内记忆 vs 重开回落：切到统计后保持；重新打开（新的页面实例）回到默认「额度」
+  clickTab(page, 'stats');
+  assert.equal(page.api.state.activeTab, 'stats');
+  page.setResponder(async () => next);
+  page.doc.getElementById('btn-refresh').dispatch('click');
+  await page.flush(10);
+  assert.equal(page.api.state.activeTab, 'stats');
+  const reopened = loadPage();
+  reopened.setResponder(async () => next);
+  await reopened.handshake();
+  assert.deepEqual(tabState(reopened), TAB_DEFAULT_STATE);
+});
+
+test('页面运行时（T1 / 02 §13.4）：确认弹窗打开或提交中时点标签 / 按方向键均被守卫拦下（不切换、不动焦点、零出站）；关闭后仍在额度标签且可切换', async () => {
+  const page = loadPage();
+  page.setResponder(async () => okSummary());
+  await page.handshake();
+  page.doc.getElementById('btn-use-5h').dispatch('click');
+  await page.flush();
+  assert.equal(page.doc.getElementById('use-dialog').open, true);
+  const fetchBefore = page.fetchCalls.length;
+  clickTab(page, 'stats');
+  assert.deepEqual(tabState(page), TAB_DEFAULT_STATE);
+  assert.equal(page.doc.activeElement?.id, 'btn-use-cancel'); // 焦点仍在弹窗的「取消」上
+  assert.equal(pressArrowOn(page, 'quota', 'ArrowRight').prevented, false); // 弹窗打开时标签栏按键处理器直接返回：不拦截、不切换
+  assert.equal(page.api.state.activeTab, 'quota');
+  assert.equal(page.fetchCalls.length, fetchBefore);
+  // 提交中：弹窗保持打开（原生 modal 挡住页面），守卫同样拦下
+  page.doc.getElementById('btn-use-confirm').dispatch('click');
+  assert.equal(page.api.state.submitting, true);
+  clickTab(page, 'stats');
+  assert.equal(pressArrowOn(page, 'quota', 'ArrowRight').prevented, false);
+  assert.deepEqual(tabState(page), TAB_DEFAULT_STATE);
+  assert.equal(page.doc.getElementById('use-dialog').open, true);
+  assert.equal(page.doc.activeElement?.id, 'use-dialog'); // 提交中先聚焦 dialog 本身（既有行为不变）
+  await page.flush(12);
+  // 响应返回：弹窗关闭，仍在额度标签，焦点归位到「使用重置卡」按钮
+  assert.equal(page.doc.getElementById('use-dialog').open, false);
+  assert.equal(page.api.state.submitting, false);
+  assert.deepEqual(tabState(page), TAB_DEFAULT_STATE);
+  assert.equal(page.doc.activeElement?.id, 'btn-use-5h');
+  assert.equal(page.fetchCalls.filter((call) => String(call.url).endsWith('/reset-use')).length, 1);
+  assert.equal(page.visible('tab-bar'), true);
+  // 关闭后可切换
+  clickTab(page, 'stats');
+  assert.deepEqual(tabState(page), TAB_STATS_STATE);
+  // 使用结果的行内状态在额度面板内；切到统计不显示它（hidden 面板移出可访问性树）
+  assert.equal(inside(page, 'reset-status', 'tabpanel-quota'), true);
+});
+
+/* ==================== T1b 抛光（03 §13.7 裁决）：PEAK 纹理可见、图表标签不裁不压柱、指标井提示行分隔 ==================== */
+
+test('页面运行时（T1b / AC-14-2）：PEAK 纹理覆盖层存在且不被 .bar 类覆盖、文档内仅一个 pattern；柱区留出标签带与基线；首末标签贴边；峰值标注不压柱', async () => {
+  const page = loadPage();
+  page.setResponder(async () => okSummary());
+  await page.handshake();
+  clickTab(page, 'stats');
+  const doc = page.doc;
+  const svgOf = (id) => doc.getElementById(id).queryAll((el) => el.tagName === 'SVG');
+  const byClass = (root, cls) => root.queryAll((el) => (el.getAttribute('class') || '').split(/\s+/).includes(cls));
+  const hasClass = (el, cls) => (el.getAttribute('class') || '').split(/\s+/).includes(cls);
+  const ancestryHas = (node, ancestor) => {
+    for (let cur = node; cur; cur = cur.parentNode) if (cur === ancestor) return true;
+    return false;
+  };
+  const [dailySvg, miniSvg] = svgOf('activity-body');
+  const [trendSvg] = svgOf('detail-trend');
+  const HEIGHT = 144;
+  const AXIS_BAND = 16;
+
+  // ① PEAK 纹理：文档内恰一个 <pattern>（id 为代码常量），定义在趋势图 SVG 内；每日图不再内嵌未引用的同 id pattern
+  const patterns = doc.body.queryAll((el) => el.tagName === 'PATTERN');
+  assert.equal(patterns.length, 1);
+  assert.equal(patterns[0].id, 'glm-quota-pattern-stripe');
+  assert.equal(ancestryHas(patterns[0], trendSvg), true);
+  assert.equal(dailySvg.queryAll((el) => el.tagName === 'PATTERN').length, 0);
+  // fixture：4 桶，periodTypes = OFF_PEAK / PEAK / OFF_PEAK / WEIRD → 恰一个高峰桶
+  const overlays = byClass(trendSvg, 'bar-peak-pattern');
+  assert.equal(overlays.length, 1);
+  assert.equal(overlays[0].getAttribute('fill'), 'url(#glm-quota-pattern-stripe)');
+  assert.equal(hasClass(overlays[0], 'bar'), false); // 不得带 .bar：其 CSS fill 会覆盖表现属性（首轮遗留，纹理不可见）
+  // 覆盖层与所属高峰桶的矩形完全重合
+  const trendBars = byClass(trendSvg, 'bar');
+  assert.equal(trendBars.length, 4);
+  for (const attr of ['x', 'y', 'width', 'height']) {
+    assert.equal(overlays[0].getAttribute(attr), trendBars[1].getAttribute(attr), `覆盖层 ${attr} 应与 PEAK 桶一致`);
+  }
+  assert.equal(byClass(dailySvg, 'bar-peak-pattern').length, 0);
+
+  // ② 标签带与基线：每张图恰一条基线，位于柱区与标签带之间（y = 高 − 标签带 − 0.5）；柱底不越过基线
+  for (const [svg, height] of [[dailySvg, HEIGHT], [miniSvg, 40], [trendSvg, HEIGHT]]) {
+    const baselines = byClass(svg, 'chart-baseline');
+    assert.equal(baselines.length, 1);
+    assert.equal(baselines[0].tagName, 'LINE');
+    assert.equal(Number(baselines[0].getAttribute('y1')), height - AXIS_BAND - 0.5);
+    assert.equal(baselines[0].getAttribute('y2'), baselines[0].getAttribute('y1'));
+    for (const bar of [...byClass(svg, 'bar'), ...byClass(svg, 'bar-mcp')]) {
+      assert.ok(Number(bar.getAttribute('y')) + Number(bar.getAttribute('height')) <= height - AXIS_BAND - 1, '柱底应在基线上方');
+    }
+    // 轴标签整行落在标签带内（基线 = 高 − 5，其下仍有 descent）：不压柱
+    const axis = byClass(svg, 'axis');
+    assert.ok(axis.length >= 1);
+    for (const label of axis) {
+      assert.equal(Number(label.getAttribute('y')), height - 5);
+      assert.ok(Number(label.getAttribute('y')) - 12 >= height - AXIS_BAND - 1, '轴标签应在基线下方');
+    }
+  }
+
+  // ③ 首末标签贴边：首槽 start @0%；每日图峰值标注（末槽）end @100% 且落在顶部标注带内、不压柱
+  const firstAxisOf = (svg) => byClass(svg, 'axis')[0];
+  for (const svg of [dailySvg, miniSvg, trendSvg]) {
+    assert.equal(firstAxisOf(svg).getAttribute('text-anchor'), 'start');
+    assert.equal(firstAxisOf(svg).getAttribute('x'), '0%');
+  }
+  const peakLabels = byClass(dailySvg, 'bar-label');
+  assert.equal(peakLabels.length, 1);
+  assert.equal(peakLabels[0].getAttribute('text-anchor'), 'end');
+  assert.equal(peakLabels[0].getAttribute('x'), '100%');
+  assert.ok(Number(peakLabels[0].getAttribute('y')) < 16, '峰值标注应在顶部标注带内');
+  for (const bar of byClass(dailySvg, 'bar')) assert.ok(Number(bar.getAttribute('y')) >= 16, '每日图柱顶不得进入标注带');
+  // 居中槽仍为 middle（不在两端）
+  assert.equal(byClass(dailySvg, 'axis')[1].getAttribute('text-anchor'), 'middle');
+
+  // ④ 49 桶（真实只读验证观测到的分桶数）：末桶恰是最后一个被标注的桶 → end @100%；高峰桶各有一层纹理
+  const start3 = page.now() - 2 * 86_400_000;
+  const many = okSummary({ __now: page.now() });
+  many.summary.blocks.detailModel.buckets = {
+    items: Array.from({ length: 49 }, (_, i) => ({ at: start3 + i * 3_600_000, tokens: 1_000_000 * (i + 1), valid: true, peak: i >= 45 })),
+  };
+  page.setResponder(async () => many);
+  page.doc.getElementById('btn-refresh').dispatch('click');
+  await page.flush(10);
+  const [trendSvg49] = svgOf('detail-trend');
+  const axis49 = byClass(trendSvg49, 'axis');
+  assert.equal(axis49.length, 5); // 0 / 12 / 24 / 36 / 48
+  assert.equal(axis49.at(-1).getAttribute('text-anchor'), 'end');
+  assert.equal(axis49.at(-1).getAttribute('x'), '100%');
+  assert.equal(axis49[1].getAttribute('text-anchor'), 'middle');
+  assert.equal(byClass(trendSvg49, 'bar-peak-pattern').length, 4);
+  assert.equal(doc.body.queryAll((el) => el.tagName === 'PATTERN').length, 1);
+});
+
+test('页面运行时（T1b）：指标井提示行「完整值 ·」与趋势之间有分隔，窄屏折行时分隔符不落单；比率类指标无分隔', async () => {
+  const page = loadPage();
+  page.setResponder(async () => okSummary());
+  await page.handshake();
+  // HTML 元素的 class 由 h() 直接赋 className（桩的 getAttribute 不反映 className），这里按 className 匹配
+  const classOf = (el) => (el.className || '').split(/\s+/);
+  const wells = page.doc.getElementById('detail-tiles').queryAll((el) => classOf(el).includes('stat-well'));
+  assert.equal(wells.length, 4);
+  const hintOf = (well) => well.queryAll((el) => classOf(el).includes('stat-hint'))[0];
+  const [total, average, hitRate, offPeak] = wells;
+  for (const [well, fullValue] of [[total, '2,410,000,000'], [average, '803,000,000']]) {
+    const hint = hintOf(well);
+    assert.equal(hint.children.length, 2, '提示行 = [完整值 + 分隔] + 趋势');
+    const [item, trend] = hint.children;
+    assert.equal(classOf(item).includes('stat-hint-item'), true); // 「完整值 ·」为一组（nowrap）
+    assert.equal(item.children[0].textContent, fullValue);
+    const sep = item.children[1];
+    assert.equal(sep.className, 'stat-hint-sep');
+    assert.equal(sep.textContent, '·');
+    assert.equal(sep.getAttribute('aria-hidden'), 'true');
+    assert.match(trend.className, /^trend-(up|down)$/);
+    assert.match(hint.innerText.replace(/\s+/g, ' '), new RegExp(`^${fullValue.replaceAll(',', ',')} · 较上一周期 [↑↓]`)); // 有「 · 」分隔，不再相连
+  }
+  assert.equal(hintOf(average).children[1].textContent, '较上一周期 ↓10.6%');
+  assert.equal(hintOf(total).children[1].textContent, '较上一周期 ↑77.5%');
+  for (const well of [hitRate, offPeak]) {
+    const hint = hintOf(well);
+    assert.equal(hint.queryAll((el) => el.className === 'stat-hint-sep').length, 0); // 比率类只有趋势，无分隔
+    assert.equal(hint.children.length, 1);
+  }
+  assert.doesNotMatch(page.doc.getElementById('detail-tiles').innerText, /NaN|undefined|null|Infinity/);
 });
