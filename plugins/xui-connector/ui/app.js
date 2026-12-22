@@ -23,6 +23,115 @@ const state = {
   modal: null,
 };
 
+/* ---------- 面板更新（0.5.0）：检查三态与更新状态机（仅内存会话，不落页面存储） ---------- */
+
+// checks: panelId → { phase:'checking' } | { phase:'done', result } | { phase:'error', category, checkedAt }
+// updates: panelId → 后端更新状态（active/awaiting/done；页面刷新经 /meta 恢复）
+const updateState = {
+  checks: new Map(),
+  updates: new Map(),
+};
+
+// 检查失败固定类别文案（AC-01，与后端 category 对应；不含面板原始响应）
+const CHECK_ERROR_LABELS = {
+  unreachable: '连接失败 / 超时',
+  auth: '认证失败',
+  unsupported: '面板版本不支持该接口',
+  panel_error: '面板获取最新版本失败',
+  unknown: '未知错误',
+};
+
+// 更新终态徽标（02 §2.5：状态不只靠颜色，均有中文状态词）
+const UPDATE_RESULT_BADGES = {
+  success: ['更新完成', 'ok'],
+  panel_failed: ['更新失败', 'danger'],
+  version_unchanged: ['更新未生效', 'danger'],
+  timeout: ['更新超时', 'danger'],
+};
+
+// 活动阶段徽标（02 §2.5 阶段进度表，文案逐字对齐；starting = 服务端已占锁、尚未发出触发请求）
+const UPDATE_PHASE_VIEWS = {
+  starting: ['info', '提交中', '正在提交更新请求…'],
+  triggered: ['info', '已触发', '已提交更新请求'],
+  executing: ['info', '更新执行中', ''],
+  restarting: ['warn', '面板重启中，等待恢复', '面板尚未恢复响应，正在等待恢复（最长等待 10 分钟）'],
+  awaiting: ['warn', '结果待确认', '更新请求未确认返回，正在等待面板恢复后核对版本（不会自动重试）'],
+  verifying: ['info', '已确认版本', '正在核对面板版本'],
+};
+
+/**
+ * 返工 R1（ST-02/SR-02）：触发请求只有在插件明确回答「未执行更新」时才恢复「确认更新」可点态。
+ * 其余（fetch 网络失败、宿主路由 504/5xx、超时、401 重放失败、插件内部错误）无法确认请求是否已送达，
+ * 一律保持锁定并进入「结果待确认」，由轮询取回插件侧活动状态后收敛（未送达则解锁并提示）。
+ */
+const UPDATE_START_DEFINITE_CODES = new Set([
+  'auth_failed',
+  'not_found',
+  'not_supported',
+  'unsupported',
+  'panel_rejected',
+  'no_update_available',
+  'another_panel_updating',
+  'panel_updating',
+  'panel_disabled',
+  'credential_missing',
+  'credential_key_mismatch',
+  'config_required',
+  'permission_denied',
+  'invalid_params',
+  'validation_failed',
+  'bad_request',
+  // 返工 R2（SR-N04 b）：与服务层明确码对齐——宿主在请求离开前即拒绝（未触发）
+  'rate_limited',
+  'network_denied',
+]);
+
+/** 触发请求是否被插件明确回答「未执行更新」：以服务端 updateTriggered:false 标记为准，错误码清单兜底。 */
+function isDefiniteUpdateRejection(err) {
+  return err?.details?.updateTriggered === false || UPDATE_START_DEFINITE_CODES.has(String(err?.code || ''));
+}
+
+const UPDATE_POLL_MS = 2500;
+
+function updateInfoOf(panelId) {
+  return updateState.updates.get(panelId) || null;
+}
+
+function panelUpdateEligible(panel) {
+  // 已停用 / 旧版 API 面板不提供更新入口（AC-01；未探测允许检查）
+  return Boolean(panel) && panel.enabled !== false && panel.flavor !== 'legacy';
+}
+
+function panelIsUpdating(panelId) {
+  const info = updateState.updates.get(panelId);
+  return Boolean(info && info.active);
+}
+
+function otherPanelUpdating(panelId) {
+  for (const [id, info] of updateState.updates) {
+    if (id !== panelId && info && info.active) return true;
+  }
+  return false;
+}
+
+function checkButtonLabel(panel) {
+  const result = updateState.updates.get(panel.id)?.result;
+  if (result === 'timeout') return '重新检测';
+  if (result === 'panel_failed' || result === 'version_unchanged') return '重新检查更新';
+  return '检查更新';
+}
+
+/** 行内有效检查结果：终态之后重新检查的结果优先于旧终态展示（02 §2.5：重新检查刷新行内状态）。 */
+function effectiveCheckOf(panelId) {
+  const info = updateState.updates.get(panelId);
+  const check = updateState.checks.get(panelId);
+  if (check && check.phase === 'done') {
+    const newer = !info || !info.finishedAt || String(check.result?.checkedAt || '') > String(info.finishedAt);
+    if (newer) return check;
+  }
+  return null;
+}
+
 const els = {
   banner: document.getElementById('banner'),
   stats: document.getElementById('stats'),
@@ -219,6 +328,12 @@ function badge(label, tone = '') {
   return h('span', { class: `badge ${tone}`.trim() }, label);
 }
 
+/** 版本标签：去重前导 v 后统一加 v（真实面板 latestVersion 带 v 前缀、currentVersion / 面板记录不带，避免「vv3.12.0」）。 */
+function versionLabel(value, fallback = '版本未知') {
+  const text = String(value ?? '').trim().replace(/^v+/i, '');
+  return text ? `v${text}` : fallback;
+}
+
 function formatTime(iso) {
   if (!iso) return '—';
   const date = new Date(iso);
@@ -326,11 +441,19 @@ async function loadAll({ silent = false } = {}) {
     state.clients = clients.items || [];
     state.nodes = nodes.items || [];
     state.error = null;
+    // P1 刷新恢复：活动/最近更新状态经 /meta 恢复展示（重开页面不重复触发更新，只读轮询继续推进）。
+    for (const info of meta?.panelUpdates || []) {
+      if (info?.panelId) updateState.updates.set(info.panelId, info);
+    }
+    for (const panelId of [...updateState.updates.keys()]) {
+      if (!state.panels.some((panel) => panel.id === panelId)) updateState.updates.delete(panelId);
+    }
   } catch (err) {
     state.error = err?.message || '加载失败';
   } finally {
     state.loading = false;
     render();
+    ensureUpdatePolling();
   }
 }
 
@@ -347,6 +470,274 @@ async function runAction(key, fn) {
     state.busy.delete(key);
     render();
   }
+}
+
+// ---------- 面板更新：检查动作、确认弹窗与状态轮询（仅页面存在活动更新时轮询） ----------
+
+let updatePollTimer = null;
+let updatePollInFlight = false;
+let refocusPanelId = null;
+
+function updatePhaseKeyOf(info) {
+  if (!info) return 'none';
+  if (info.active) return `active:${info.phase}`;
+  if (info.status === 'done') return `done:${info.result}`;
+  return 'none';
+}
+
+async function pollActiveUpdates() {
+  // 返工 R1（ST-13/SR-05）：在途互斥——上一轮未返回则跳过本次 tick（含页面重新可见触发的额外调用），
+  // 避免面板重启窗口内多轮推进叠加占满宿主出站并发。
+  if (document.hidden || updatePollInFlight) return;
+  const actives = [...updateState.updates.entries()].filter(([, info]) => info && info.active);
+  if (actives.length === 0) {
+    stopUpdatePolling();
+    return;
+  }
+  updatePollInFlight = true;
+  let changed = false;
+  let anyActive = false;
+  try {
+    for (const [panelId] of actives) {
+      try {
+        const info = await api('GET', `/panels/${panelId}/update/status`);
+        const local = updateState.updates.get(panelId);
+        const before = updatePhaseKeyOf(local);
+        // SR-N04 a：插件只保留了提交前的旧终态（startedAt/finishedAt 与本地记录一致）→ 本次请求未登记。
+        const staleTerminal =
+          local?.attemptAfter
+          && info && info.status === 'done'
+          && info.startedAt === local.attemptAfter.startedAt
+          && info.finishedAt === local.attemptAfter.finishedAt;
+        if (info && (info.known === false || staleTerminal)) {
+          // 插件侧无本次登记（触发请求未送达）：解锁并提示，不留本地占位，也不把旧终态当本次结果展示。
+          updateState.updates.delete(panelId);
+          changed = true;
+          showToast('插件未登记本次更新请求，未触发更新；请重新检查更新后再试', 'warn');
+          continue;
+        }
+        updateState.updates.set(panelId, info);
+        if (updatePhaseKeyOf(info) !== before) changed = true;
+        if (info.active) anyActive = true;
+      } catch {
+        anyActive = true; // 轮询失败下轮重试，不中断展示
+      }
+    }
+  } finally {
+    updatePollInFlight = false;
+  }
+  if (changed) renderContent(); // 仅阶段/结果变化时更新行内文本（不重绘 toolbar/统计，避免焦点丢失）
+  if (!anyActive) {
+    stopUpdatePolling();
+    await loadAll({ silent: true });
+  }
+}
+
+function startUpdatePolling() {
+  if (updatePollTimer) return;
+  updatePollTimer = setInterval(() => void pollActiveUpdates(), UPDATE_POLL_MS);
+}
+
+function stopUpdatePolling() {
+  if (updatePollTimer) {
+    clearInterval(updatePollTimer);
+    updatePollTimer = null;
+  }
+}
+
+function ensureUpdatePolling() {
+  if ([...updateState.updates.values()].some((info) => info && info.active)) startUpdatePolling();
+  else stopUpdatePolling();
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) void pollActiveUpdates();
+});
+
+/** 检查更新（只读）：行内三态展示（不只靠 toast），进行中不可重复点击。 */
+async function checkPanelUpdateAction(panelId) {
+  const key = `panel-check-update:${panelId}`;
+  if (state.busy.has(key)) return;
+  state.busy.add(key);
+  updateState.checks.set(panelId, { phase: 'checking' });
+  render();
+  try {
+    const result = await api('POST', `/panels/${panelId}/update/check`, {});
+    updateState.checks.set(panelId, { phase: 'done', result });
+  } catch (err) {
+    updateState.checks.set(panelId, {
+      phase: 'error',
+      category: err?.details?.category || 'unknown',
+      checkedAt: new Date().toISOString(),
+    });
+  } finally {
+    state.busy.delete(key);
+    render();
+  }
+}
+
+/** 「更新面板」确认弹窗（AC-02）：弹窗内只读核对，取消/关闭/Esc/遮罩零更新请求、不写行状态。 */
+function openUpdateConfirmModal(panel) {
+  const verifyBox = h('div', { class: 'update-verify', role: 'status', 'aria-busy': 'true' }, '正在核对最新版本…');
+  const cancel = h('button', { class: 'btn', type: 'button', onclick: () => closeModal() }, '取消');
+  const confirm = h('button', { class: 'btn danger', type: 'button', disabled: true }, '确认更新');
+  const riskList = h(
+    'ul',
+    { class: 'risk-list' },
+    [
+      '将执行 3-x-ui 官方更新脚本并重启面板服务，期间面板短暂不可用。',
+      '更新期间，该面板的订阅实时抓取会短暂失败，节点代理连接可能短暂中断；面板恢复后自动继续。',
+      '只更新面板到稳定版最新版本，不更新 Xray 核心，不提供版本降级。',
+      '更新失败需到服务器排查，插件不提供自动回滚。',
+    ].map((text) => h('li', {}, text)),
+  );
+  const content = h(
+    'div',
+    { class: 'modal-body' },
+    verifyBox,
+    h('h3', {}, '更新说明与风险'),
+    riskList,
+    h(
+      'p',
+      { class: 'muted small' },
+      '预计 1–3 分钟（取决于服务器下载速度），最长等待 10 分钟；确认后该面板操作会锁定至更新结束或超时，超时后仅可重新检测，不会自动重试。',
+    ),
+    h('div', { class: 'modal-foot' }, cancel, confirm),
+  );
+  showModal({ title: '更新面板', subtitle: `面板：${panel.name}`, content, initialFocus: cancel });
+
+  // 只读核对：目标版本取点击时重新检查的结果（不使用过期检查结果）；核对结果只存在弹窗内。
+  void (async () => {
+    try {
+      const result = await api('POST', `/panels/${panel.id}/update/check`, {});
+      if (!state.modal) return; // 弹窗已关闭：丢弃核对结果
+      verifyBox.setAttribute('aria-busy', 'false');
+      if (result.hasUpdate) {
+        verifyBox.replaceChildren(
+          h('div', { class: 'cell-main', text: `当前 ${versionLabel(result.currentVersion, '?')} → 目标 ${versionLabel(result.latestVersion)}` }),
+        );
+        confirm.disabled = false;
+        confirm.dataset.targetVersion = result.latestVersion;
+      } else {
+        verifyBox.replaceChildren(
+          h('div', { class: 'cell-sub', text: `已是最新版本 ${versionLabel(result.latestVersion)}，无需更新` }),
+        );
+      }
+    } catch (err) {
+      if (!state.modal) return;
+      verifyBox.hidden = true;
+      state.modal.setError(`无法确认最新版本：${CHECK_ERROR_LABELS[err?.details?.category] || CHECK_ERROR_LABELS.unknown}`);
+    }
+  })();
+
+  confirm.addEventListener('click', async () => {
+    const targetVersion = confirm.dataset.targetVersion;
+    if (!targetVersion || confirm.disabled) return;
+    confirm.disabled = true;
+    cancel.disabled = true;
+    confirm.textContent = '提交中…';
+    let started = null;
+    let definiteRejection = null;
+    try {
+      started = await api('POST', `/panels/${panel.id}/update/start`, {});
+    } catch (err) {
+      if (isDefiniteUpdateRejection(err)) {
+        // 插件明确回答「未执行更新」（另一台更新中 / 已是最新 / 认证失败 / 面板明确拒绝 / 出站被宿主拒绝等）：就近显示并恢复按钮。
+        definiteRejection = err;
+      }
+    }
+    if (definiteRejection) {
+      state.modal?.setError(formatApiError(definiteRejection));
+      confirm.disabled = false;
+      cancel.disabled = false;
+      confirm.textContent = '确认更新';
+      return;
+    }
+    if (!started) {
+      // 传输失败 / 宿主路由错误 / 超时：无法确认是否已触发 → 保持锁定、显示「结果待确认」，
+      // 由轮询取回插件侧状态收敛（未送达则 known:false 解锁）。不恢复「确认更新」可点态（ST-02 / AC-04.4）。
+      // SR-N04 a：记下提交前插件为该面板保留的旧终态；轮询若只取回同一旧终态，说明本次请求未登记，按未送达处理。
+      const previous = updateState.updates.get(panel.id);
+      const previousTerminal =
+        previous && previous.status === 'done' && previous.startedAt && previous.finishedAt
+          ? { startedAt: previous.startedAt, finishedAt: previous.finishedAt }
+          : null;
+      updateState.updates.set(panel.id, {
+        panelId: panel.id,
+        known: true,
+        active: true,
+        status: 'awaiting',
+        phase: 'restarting',
+        targetVersion,
+        result: null,
+        resultMessage: '',
+        suggestion: '',
+        panelMessage: '',
+        startedAt: new Date().toISOString(),
+        finishedAt: null,
+        attemptAfter: previousTerminal,
+      });
+    } else {
+      updateState.updates.set(panel.id, started);
+    }
+    render(); // 先渲染出行内更新块，焦点归还时才能落到该行（触发按钮已禁用）
+    refocusPanelId = panel.id;
+    closeModal();
+    ensureUpdatePolling();
+    if (started) await loadAll({ silent: true });
+  });
+}
+
+/** 更新信息块（行内第 1 列；role=status：仅阶段/结果变化时更新文本）。 */
+function updateBlockNode(panel, { showMutexHint }) {
+  const info = updateState.updates.get(panel.id);
+  const check = effectiveCheckOf(panel.id);
+  const nodes = [];
+  const head = (badgeText, tone, text) =>
+    h('div', { class: 'update-head' }, badge(badgeText, tone), h('span', { class: 'update-text', text }));
+
+  if (info && info.active) {
+    const view = info.status === 'awaiting'
+      ? UPDATE_PHASE_VIEWS.awaiting
+      : UPDATE_PHASE_VIEWS[info.phase] || UPDATE_PHASE_VIEWS.triggered;
+    const detailText = info.phase === 'executing' && info.panelMessage ? info.panelMessage : view[2];
+    nodes.push(head(view[1], view[0], detailText || ''));
+    const block = h('div', { class: 'update-block', role: 'status', 'aria-live': 'polite' }, nodes);
+    block.dataset.panelId = panel.id;
+    return block;
+  }
+  if (info && info.status === 'done' && !check) {
+    const view = UPDATE_RESULT_BADGES[info.result];
+    if (view) {
+      nodes.push(head(view[0], view[1], info.resultMessage || ''));
+      if (info.suggestion) nodes.push(h('div', { class: 'update-suggestion', text: info.suggestion }));
+      if (info.finishedAt) nodes.push(h('div', { class: 'cell-sub', text: `完成于 ${formatTime(info.finishedAt)}` }));
+    }
+    const block = h('div', { class: 'update-block', role: 'status', 'aria-live': 'polite' }, nodes);
+    block.dataset.panelId = panel.id;
+    return block;
+  }
+  if (check) {
+    if (check.phase === 'checking') {
+      nodes.push(h('div', { class: 'update-text', text: '正在检查更新…' }));
+    } else if (check.phase === 'done') {
+      const result = check.result;
+      if (result.hasUpdate) {
+        nodes.push(head('有可用更新', 'warn', `当前 ${versionLabel(result.currentVersion, '?')} → 最新 ${versionLabel(result.latestVersion)}`));
+      } else {
+        nodes.push(head('已是最新', 'ok', `已是最新版本 ${versionLabel(result.latestVersion)}`));
+      }
+      nodes.push(h('div', { class: 'cell-sub', text: `检查于 ${formatTime(result.checkedAt)}` }));
+      if (showMutexHint) {
+        nodes.push(h('div', { class: 'update-suggestion', text: '另一台面板更新中，请稍后再试' }));
+      }
+    } else {
+      nodes.push(head('检查失败', 'danger', CHECK_ERROR_LABELS[check.category] || CHECK_ERROR_LABELS.unknown));
+      nodes.push(h('div', { class: 'cell-sub', text: `检查于 ${formatTime(check.checkedAt)}` }));
+    }
+    return nodes.length ? h('div', { class: 'update-block', role: 'status', 'aria-live': 'polite' }, nodes) : null;
+  }
+  return null;
 }
 
 // ---------- 渲染：头部/统计/标签 ----------
@@ -398,10 +789,10 @@ function renderTabs() {
 
 // ---------- 渲染：工具栏 ----------
 
-function segmented(options, active, onPick) {
+function segmented(options, active, onPick, ariaLabel = '') {
   return h(
     'div',
-    { class: 'segmented', role: 'group' },
+    { class: 'segmented', role: 'group', ...(ariaLabel ? { 'aria-label': ariaLabel } : {}) },
     options.map(([value, label]) =>
       h(
         'button',
@@ -452,6 +843,7 @@ function renderToolbar() {
           state.filters.panelStatus = value;
           render();
         },
+        '面板状态筛选',
       ),
       searchInput(state.filters.panelQuery, '搜索面板名称/地址', (value) => {
         state.filters.panelQuery = value;
@@ -475,6 +867,7 @@ function renderToolbar() {
           state.filters.clientStatus = value;
           render();
         },
+        '客户端同步状态筛选',
       ),
       panelSelect(state.filters.clientPanel, (value) => {
         state.filters.clientPanel = value;
@@ -756,100 +1149,156 @@ function renderPanelRows() {
   const rows = rowsData.map((panel) => {
     const busyTest = state.busy.has(`panel-test:${panel.id}`);
     const busySync = state.busy.has(`panel-sync:${panel.id}`);
+    const busyCheck = state.busy.has(`panel-check-update:${panel.id}`);
+    const eligible = panelUpdateEligible(panel);
+    const updating = panelIsUpdating(panel.id);
+    const mutexHint = !updating && otherPanelUpdating(panel.id);
+    const check = effectiveCheckOf(panel.id);
+    // 返工 R2（缺陷①）：历史终态（成功/失败/超时）不再永久否决入口——终态之后重新检查且发现新版本即恢复「更新面板」；
+    // effectiveCheckOf 已保证只有晚于终态完成时间的新检查才生效（旧检查结果不会让入口在终态后立刻重现）。
+    // 另一台面板更新中：入口可见但置灰（02 §2.1 / AC-02），行内另有可见提示。
+    const showUpdate =
+      eligible && !updating
+      && check?.phase === 'done' && check.result?.hasUpdate === true;
+
+    // 状态列：更新中/结果待确认时替代在线/离线徽标（不把重启窗口渲染为普通离线）
+    const statusCell = updating
+      ? h(
+          'td',
+          {},
+          h('div', {}, badge('更新中', 'info')),
+          h('div', { class: 'cell-sub', text: '该面板更新进行中，操作已锁定' }),
+        )
+      : h('td', {}, panelStatusBadge(panel), panel.enabled === false ? h('div', { class: 'cell-sub', text: '已停用' }) : null);
+
+    const actions = h('div', { class: 'actions actions-grid' });
+    actions.append(
+      h(
+        'button',
+        {
+          class: 'btn sm',
+          type: 'button',
+          disabled: updating || busyTest,
+          onclick: () =>
+            runAction(`panel-test:${panel.id}`, async () => {
+              const result = await api('POST', `/panels/${panel.id}/test`, {});
+              showToast(
+                `测试连接成功：${versionLabel(result.version)}，${result.flavor === 'v3' ? '3.x' : '旧版'} API，${result.nodeCount} 节点 / ${result.clientCount} 客户端`,
+                'success',
+              );
+            }),
+        },
+        busyTest ? '测试中…' : '测试连接',
+      ),
+      h(
+        'button',
+        {
+          class: 'btn sm',
+          type: 'button',
+          disabled: updating || busySync,
+          onclick: () =>
+            runAction(`panel-sync:${panel.id}`, async () => {
+              const result = await api('POST', `/panels/${panel.id}/sync`, {});
+              syncResultToast(result);
+            }),
+        },
+        busySync ? '同步中…' : '立即同步',
+      ),
+    );
+    if (eligible) {
+      actions.append(
+        h(
+          'button',
+          {
+            class: 'btn sm',
+            type: 'button',
+            'aria-busy': busyCheck ? 'true' : undefined,
+            disabled: updating || busyCheck,
+            onclick: () => checkPanelUpdateAction(panel.id),
+          },
+          busyCheck ? '检查中…' : checkButtonLabel(panel),
+        ),
+      );
+      if (showUpdate) {
+        actions.append(
+          h(
+            'button',
+            {
+              class: 'btn sm primary',
+              type: 'button',
+              disabled: mutexHint,
+              onclick: () => openUpdateConfirmModal(panel),
+            },
+            '更新面板',
+          ),
+        );
+      }
+    }
+    actions.append(
+      h('button', { class: 'btn sm', type: 'button', disabled: updating, onclick: () => openPanelModal(panel) }, '配置'),
+      h(
+        'button',
+        {
+          class: 'btn sm danger',
+          type: 'button',
+          disabled: updating,
+          onclick: () =>
+            openConfirm({
+              title: '删除面板',
+              message: `确认删除面板「${panel.name}」？将移除该面板的插件配置、缓存与客户端映射；Subdeck 中已创建的订阅不会被删除。`,
+              confirmLabel: '删除面板',
+              danger: true,
+              onConfirm: async () => {
+                const result = await api('DELETE', `/panels/${panel.id}`);
+                showToast(`面板已删除（移除 ${result.removedMappings} 条映射）`, 'success');
+              },
+            }),
+        },
+        '删除',
+      ),
+    );
+
     return h(
       'tr',
-      {},
+      updating ? { class: 'row-updating', 'aria-busy': 'true' } : {},
       h(
         'td',
         {},
-        h('div', { class: 'cell-main', text: panel.name }),
-        h(
-          'div',
-          { class: 'cell-sub' },
-          `v${panel.version || '?'} · ${panel.flavor === 'v3' ? '3.x API' : panel.flavor === 'legacy' ? '旧版 API' : '未探测'}`,
+        h('div', { class: 'panel-info' },
+          h('div', { class: 'cell-main', text: panel.name }),
+          h(
+            'div',
+            { class: 'cell-sub' },
+            `${versionLabel(panel.version, '?')} · ${panel.flavor === 'v3' ? '3.x API' : panel.flavor === 'legacy' ? '旧版 API' : '未探测'}`,
+          ),
+          updateBlockNode(panel, { showMutexHint: mutexHint && check?.phase === 'done' && check.result?.hasUpdate === true }),
         ),
       ),
       h(
         'td',
         {},
-        h('div', { class: 'mono', text: panel.baseUrl }),
-        (() => {
-          const mode = panelModeOf(panel);
-          const base = (panel.subscriptionBaseUrl || '').trim();
-          const modeLabel = mode === 'remote' ? '远程订阅' : '本地内容';
-          if (base) {
-            return h('div', { class: 'cell-sub', text: `${modeLabel} · 订阅内容地址 ${panel.subscriptionBaseUrl}` });
-          }
-          if (mode === 'remote') {
-            return h('div', { class: 'cell-sub' }, `${modeLabel} · `, h('span', { class: 'warn', text: '未填写订阅内容地址' }));
-          }
-          return h('div', { class: 'cell-sub', text: `${modeLabel} · 未填写时沿用面板地址` });
-        })(),
+        h('div', { class: 'cell-url' },
+          h('div', { class: 'mono', text: panel.baseUrl }),
+          (() => {
+            const mode = panelModeOf(panel);
+            const base = (panel.subscriptionBaseUrl || '').trim();
+            const modeLabel = mode === 'remote' ? '远程订阅' : '本地内容';
+            if (base) {
+              return h('div', { class: 'cell-sub', text: `${modeLabel} · 订阅内容地址 ${panel.subscriptionBaseUrl}` });
+            }
+            if (mode === 'remote') {
+              return h('div', { class: 'cell-sub' }, `${modeLabel} · `, h('span', { class: 'warn', text: '未填写订阅内容地址' }));
+            }
+            return h('div', { class: 'cell-sub', text: `${modeLabel} · 未填写时沿用面板地址` });
+          })(),
+        ),
         panel.region ? h('div', { class: 'cell-sub', text: panel.region }) : null,
       ),
       h('td', { text: String(panel.stats.nodes) }),
       h('td', { text: String(panel.stats.clients) }),
       h('td', {}, h('div', { text: formatTime(panel.lastSyncAt) }), panel.lastError ? h('div', { class: 'cell-sub', text: panel.lastError.message }) : null),
-      h('td', {}, panelStatusBadge(panel), panel.enabled === false ? h('div', { class: 'cell-sub', text: '已停用' }) : null),
-      h(
-        'td',
-        {},
-        h(
-          'div',
-          { class: 'actions' },
-          h(
-            'button',
-            {
-              class: 'btn sm',
-              type: 'button',
-              disabled: busyTest,
-              onclick: () =>
-                runAction(`panel-test:${panel.id}`, async () => {
-                  const result = await api('POST', `/panels/${panel.id}/test`, {});
-                  showToast(
-                    `测试连接成功：${result.version ? `v${result.version}` : '版本未知'}，${result.flavor === 'v3' ? '3.x' : '旧版'} API，${result.nodeCount} 节点 / ${result.clientCount} 客户端`,
-                    'success',
-                  );
-                }),
-            },
-            busyTest ? '测试中…' : '测试连接',
-          ),
-          h(
-            'button',
-            {
-              class: 'btn sm',
-              type: 'button',
-              disabled: busySync,
-              onclick: () =>
-                runAction(`panel-sync:${panel.id}`, async () => {
-                  const result = await api('POST', `/panels/${panel.id}/sync`, {});
-                  syncResultToast(result);
-                }),
-            },
-            busySync ? '同步中…' : '立即同步',
-          ),
-          h('button', { class: 'btn sm', type: 'button', onclick: () => openPanelModal(panel) }, '配置'),
-          h(
-            'button',
-            {
-              class: 'btn sm danger',
-              type: 'button',
-              onclick: () =>
-                openConfirm({
-                  title: '删除面板',
-                  message: `确认删除面板「${panel.name}」？将移除该面板的插件配置、缓存与客户端映射；Subdeck 中已创建的订阅不会被删除。`,
-                  confirmLabel: '删除面板',
-                  danger: true,
-                  onConfirm: async () => {
-                    const result = await api('DELETE', `/panels/${panel.id}`);
-                    showToast(`面板已删除（移除 ${result.removedMappings} 条映射）`, 'success');
-                  },
-                }),
-            },
-            '删除',
-          ),
-        ),
-      ),
+      statusCell,
+      h('td', {}, actions),
     );
   });
   return tableNode(['面板', '地址', '节点', '客户端', '最近同步', '状态', '操作'], rows);
@@ -907,6 +1356,8 @@ function renderClientRows() {
   const rows = rowsData.map((client) => {
     const panel = panelById(client.panelId);
     const expiry = formatExpiry(client.expiryTime);
+    // 更新窗口互斥（AC-05/02 §2.5）：归属更新中面板的客户端行写操作全部置灰并标注（只读查看可用）
+    const panelUpdating = panelIsUpdating(client.panelId);
     const busySync = state.busy.has(`panel-sync:${client.panelId}`);
     const busyMap = state.busy.has(`client-map:${client.panelId}:${client.emailKey}`);
     const busyDelete = state.busy.has(`client-del:${client.panelId}:${client.emailKey}`);
@@ -927,7 +1378,7 @@ function renderClientRows() {
           {
             class: 'btn sm danger',
             type: 'button',
-            disabled: busyDelete,
+            disabled: panelUpdating || busyDelete,
             onclick: () =>
               openConfirm({
                 title: '删除订阅映射',
@@ -955,7 +1406,7 @@ function renderClientRows() {
           {
             class: 'btn sm primary',
             type: 'button',
-            disabled: busyMap,
+            disabled: panelUpdating || busyMap,
             onclick: () =>
               runAction(`client-map:${client.panelId}:${client.emailKey}`, async () => {
                 const result = await api('POST', `/clients/${client.panelId}/${client.emailKey}/subscribe`, {});
@@ -965,7 +1416,18 @@ function renderClientRows() {
           busyMap ? mapBusyLabel : mapLabel,
         ),
       );
-      actionNodes.push(h('button', { class: 'btn sm', type: 'button', onclick: () => openClientModal('edit', client) }, '编辑'));
+      actionNodes.push(
+        h(
+          'button',
+          {
+            class: 'btn sm',
+            type: 'button',
+            disabled: panelUpdating,
+            onclick: () => openClientModal('edit', client),
+          },
+          '编辑',
+        ),
+      );
       if (panel?.flavor === 'v3') {
         actionNodes.push(
           h(
@@ -973,6 +1435,7 @@ function renderClientRows() {
             {
               class: 'btn sm',
               type: 'button',
+              disabled: panelUpdating,
               onclick: () =>
                 openConfirm({
                   title: '重置客户端流量',
@@ -995,14 +1458,14 @@ function renderClientRows() {
           {
             class: 'btn sm',
             type: 'button',
-            disabled: busySync,
+            disabled: panelUpdating || busySync,
             onclick: () =>
               runAction(`panel-sync:${client.panelId}`, async () => {
                 const result = await api('POST', `/panels/${client.panelId}/sync`, {});
                 syncResultToast(result);
               }),
           },
-          busySync ? '同步中…' : '同步',
+          panelUpdating ? '面板更新中' : busySync ? '同步中…' : '同步',
         ),
       );
       actionNodes.push(
@@ -1011,7 +1474,7 @@ function renderClientRows() {
           {
             class: 'btn sm danger',
             type: 'button',
-            disabled: busyDelete,
+            disabled: panelUpdating || busyDelete,
             onclick: () =>
               openConfirm({
                 title: '删除客户端',
@@ -1061,6 +1524,7 @@ function renderClientRows() {
         {},
         syncStatusBadge(client.syncStatus),
         h('div', { class: 'cell-sub', text: formatTime(client.lastSyncAt) }),
+        panelUpdating ? h('div', { class: 'cell-sub warn', text: '面板更新中' }) : null,
         mapping?.lastError ? h('div', { class: 'cell-sub', text: mapping.lastError.message }) : null,
       ),
       h('td', {}, h('div', { class: 'actions' }, actionNodes)),
@@ -1097,6 +1561,8 @@ function renderNodeRows() {
   }
 
   const rows = rowsData.map((node) => {
+    // 更新窗口互斥（02 §2.5）：归属更新中面板的节点行写操作全部置灰并标注（只读查看可用）
+    const panelUpdating = panelIsUpdating(node.panelId);
     const busyToggle = state.busy.has(`node-toggle:${node.panelId}:${node.inboundId}`);
     const chips = node.boundClients.slice(0, 3).map((email) => h('span', { class: 'chip', title: email }, email));
     if (node.boundClients.length > 3) chips.push(h('span', { class: 'chip' }, `+${node.boundClients.length - 3}`));
@@ -1113,21 +1579,26 @@ function renderNodeRows() {
       h('td', {}, nodeProtocolBadge(node)),
       h('td', { text: String(node.port) }),
       h('td', {}, chips.length ? h('div', { class: 'chips' }, chips) : h('span', { class: 'muted', text: '—' })),
-      h('td', {}, node.enable ? badge('启用', 'ok') : badge('停用', 'warn')),
+      h(
+        'td',
+        {},
+        node.enable ? badge('启用', 'ok') : badge('停用', 'warn'),
+        panelUpdating ? h('div', { class: 'cell-sub warn', text: '面板更新中' }) : null,
+      ),
       h(
         'td',
         {},
         h(
           'div',
           { class: 'actions' },
-          h('button', { class: 'btn sm', type: 'button', onclick: () => openBindModal(node) }, '绑定客户端'),
-          h('button', { class: 'btn sm', type: 'button', onclick: () => openNodeModal('edit', node) }, '编辑'),
+          h('button', { class: 'btn sm', type: 'button', disabled: panelUpdating, onclick: () => openBindModal(node) }, '绑定客户端'),
+          h('button', { class: 'btn sm', type: 'button', disabled: panelUpdating, onclick: () => openNodeModal('edit', node) }, '编辑'),
           h(
             'button',
             {
               class: 'btn sm',
               type: 'button',
-              disabled: busyToggle,
+              disabled: panelUpdating || busyToggle,
               onclick: () =>
                 runAction(`node-toggle:${node.panelId}:${node.inboundId}`, async () => {
                   await api('POST', `/nodes/${node.panelId}/${node.inboundId}/toggle`, { enable: !node.enable });
@@ -1141,6 +1612,7 @@ function renderNodeRows() {
             {
               class: 'btn sm danger',
               type: 'button',
+              disabled: panelUpdating,
               onclick: () =>
                 openConfirm({
                   title: '删除节点',
@@ -1193,7 +1665,7 @@ function renderContent() {
         h('div', { text: `加载失败：${state.error}` }),
         h(
           'div',
-          { style: 'margin-top:8px' },
+          { class: 'error-box-actions' },
           h(
             'button',
             {
@@ -1232,16 +1704,71 @@ function render() {
   els.addPanel.disabled = state.loading && !state.meta;
 }
 
-// ---------- 弹窗基础 ----------
+// ---------- 弹窗基础（焦点管理：圈闭 + 初始焦点 + 关闭归还） ----------
 
-function closeModal() {
-  state.modal = null;
-  els.modalRoot.replaceChildren();
+function focusFallbackTarget(panelId) {
+  if (panelId) {
+    const block = document.querySelector(`.update-block[data-panel-id="${panelId}"]`);
+    if (block) {
+      block.setAttribute('tabindex', '-1');
+      block.focus({ preventScroll: true });
+      return true;
+    }
+  }
+  const content = document.getElementById('content');
+  if (content) {
+    content.setAttribute('tabindex', '-1');
+    content.focus({ preventScroll: true });
+    return true;
+  }
+  return false;
 }
 
-function showModal({ title, subtitle = '', wide = false, content }) {
+function closeModal() {
+  const previous = state.modal?.previouslyFocused;
+  const panelId = refocusPanelId;
+  refocusPanelId = null;
+  state.modal = null;
+  els.modalRoot.replaceChildren();
+  if (previous && previous.isConnected && typeof previous.focus === 'function' && !previous.disabled) {
+    try {
+      previous.focus();
+      return;
+    } catch {
+      /* 焦点归还失败则回退 */
+    }
+  }
+  focusFallbackTarget(panelId);
+}
+
+function trapModalFocus(event) {
+  const modal = els.modalRoot.querySelector('.modal');
+  if (!modal) return;
+  const focusables = [...modal.querySelectorAll('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])')]
+    .filter((el) => !el.disabled && el.offsetParent !== null && !el.closest('[hidden]'));
+  if (focusables.length === 0) {
+    event.preventDefault();
+    modal.focus();
+    return;
+  }
+  const first = focusables[0];
+  const last = focusables[focusables.length - 1];
+  if (event.shiftKey && document.activeElement === first) {
+    event.preventDefault();
+    last.focus();
+  } else if (!event.shiftKey && document.activeElement === last) {
+    event.preventDefault();
+    first.focus();
+  } else if (!modal.contains(document.activeElement)) {
+    event.preventDefault();
+    first.focus();
+  }
+}
+
+function showModal({ title, subtitle = '', wide = false, content, initialFocus = null }) {
   closeModal();
-  const errorBox = h('div', { class: 'form-error', hidden: true });
+  const previouslyFocused = document.activeElement;
+  const errorBox = h('div', { class: 'form-error', role: 'alert', hidden: true });
   const setError = (message) => {
     if (message) {
       errorBox.hidden = false;
@@ -1253,7 +1780,7 @@ function showModal({ title, subtitle = '', wide = false, content }) {
   };
   const modal = h(
     'div',
-    { class: `modal${wide ? ' wide' : ''}`, role: 'dialog', 'aria-modal': 'true', 'aria-label': title },
+    { class: `modal${wide ? ' wide' : ''}`, role: 'dialog', 'aria-modal': 'true', 'aria-label': title, tabindex: '-1' },
     h(
       'div',
       { class: 'modal-head' },
@@ -1274,17 +1801,32 @@ function showModal({ title, subtitle = '', wide = false, content }) {
     modal,
   );
   els.modalRoot.replaceChildren(overlay);
-  state.modal = { setError, close: closeModal };
+  state.modal = { setError, close: closeModal, previouslyFocused };
+  const target = initialFocus && modal.contains(initialFocus) ? initialFocus : modal;
+  try {
+    target.focus({ preventScroll: true });
+  } catch {
+    /* 无焦点能力时忽略 */
+  }
   return { setError, modal };
 }
 
+let fieldSeq = 0;
+
 function field(label, control, { full = false, help, helpId } = {}) {
+  const isFormControl = control && ['INPUT', 'SELECT', 'TEXTAREA'].includes(control.tagName);
+  const controlId = isFormControl && !control.id ? `f-${(fieldSeq += 1)}` : control?.id || '';
+  if (isFormControl && !control.id) control.id = controlId;
+  const resolvedHelpId = helpId || (help && controlId ? `help-${controlId}` : '');
+  if (resolvedHelpId && isFormControl && !control.getAttribute('aria-describedby')) {
+    control.setAttribute('aria-describedby', resolvedHelpId);
+  }
   return h(
     'div',
     { class: `field${full ? ' full' : ''}` },
-    h('label', {}, label),
+    h('label', isFormControl && controlId ? { for: controlId } : {}, label),
     control,
-    help ? h('span', { class: 'help', text: help, ...(helpId ? { id: helpId } : {}) }) : null,
+    help ? h('span', { class: 'help', text: help, ...(resolvedHelpId ? { id: resolvedHelpId } : {}) }) : null,
   );
 }
 
@@ -1299,7 +1841,7 @@ function openConfirm({ title, message, confirmLabel = '确认', danger = false, 
     checkbox ? h('label', { class: 'check' }, checkInput, checkbox.label) : null,
     h('div', { class: 'modal-foot' }, cancel, confirm),
   );
-  const { setError } = showModal({ title, content });
+  const { setError } = showModal({ title, content, initialFocus: cancel });
   confirm.addEventListener('click', async () => {
     if (checkbox?.required && !checkInput.checked) {
       setError(checkbox.requiredMessage || '请先勾选确认');
@@ -1557,7 +2099,7 @@ function openPanelModal(panel = null) {
         try {
           const tested = await api('POST', `/panels/${saved.id}/test`, {});
           showToast(
-            `已保存并连接成功（${tested.version ? `v${tested.version}` : '版本未知'}，${tested.flavor === 'v3' ? '3.x' : '旧版'} API）`,
+            `已保存并连接成功（${versionLabel(tested.version)}，${tested.flavor === 'v3' ? '3.x' : '旧版'} API）`,
             'success',
           );
         } catch (err) {
@@ -2169,10 +2711,17 @@ els.syncAll.addEventListener('click', () => {
   void runAction('sync-all', async () => {
     const result = await api('POST', '/sync', {});
     const failed = (result.results || []).filter((item) => !item.ok);
+    const skipped = (result.results || []).filter((item) => item.skipped);
     if (failed.length) {
       showToast(
         `同步完成：成功 ${result.synced}，失败 ${result.failed}（${failed[0].name}：${failed[0].error?.message || '失败'}）`,
         'error',
+      );
+    } else if (skipped.length) {
+      // 面板更新中跳过不计为失败（AC-05）：中性提示，不误报
+      showToast(
+        `同步完成：成功 ${result.synced} 个面板；${skipped.map((item) => item.name).join('、')} 更新中已跳过`,
+        'info',
       );
     } else {
       showToast(`同步完成：成功 ${result.synced} 个面板`, 'success');
@@ -2181,7 +2730,12 @@ els.syncAll.addEventListener('click', () => {
 });
 
 document.addEventListener('keydown', (event) => {
-  if (event.key === 'Escape' && state.modal) closeModal();
+  if (!state.modal) return;
+  if (event.key === 'Escape') {
+    closeModal();
+    return;
+  }
+  if (event.key === 'Tab') trapModalFocus(event);
 });
 
 const params = new URLSearchParams(location.search);

@@ -33,12 +33,171 @@ test('插件 UI 静态约定：握手协议、仅走 /plugin-api、token 不落�
   assert.match(css, /\[data-theme='light'\]/);
   assert.match(css, /\[hidden\]\s*\{\s*display:\s*none\s*!important;/);
   assert.match(css, /@media \(max-width: 720px\)/);
-  assert.match(css, /@media \(max-width: 480px\)/);
+  // 0.5.0 排版走查 #1：固定断点 900/720/390；390 统计 2×2（480 单列规则删除）
+  assert.match(css, /@media \(max-width: 900px\)/);
+  assert.match(css, /@media \(max-width: 390px\)/);
+  assert.doesNotMatch(css, /@media \(max-width: 480px\)/);
+  assert.doesNotMatch(css, /@media \(max-width: 1020px\)/);
+  // 走查 #3：移除 overflow-x:hidden，不掩盖横向溢出
+  assert.doesNotMatch(css, /overflow-x:\s*hidden/);
   // fixed 只允许用于 iframe 内的弹窗遮罩与 toast
   const fixedRules = [...css.matchAll(/([^{}]+)\{[^}]*position:\s*fixed;/g)].map((m) => m[1].trim());
   for (const selector of fixedRules) {
     assert.match(selector, /\.(modal-backdrop|toast-root)/, `不允许对页面壳层使用 fixed：${selector}`);
   }
+});
+
+test('0.5.0 排版走查：触控命中、间距 8 倍数、弹窗档位、toast 穿透、分段焦点', () => {
+  const css = read('ui/styles.css');
+  // 走查 #1：≤900 统计 2 列（删除 480 单列）
+  const media900 = css.slice(css.indexOf('@media (max-width: 900px)'), css.indexOf('@media (max-width: 900px)') + 200);
+  assert.match(media900, /repeat\(2, minmax\(0, 1fr\)\)/);
+  // 走查 #2：窄屏触控命中 ≥40（页签/分段/复选/输入/选择卡片）
+  const media720 = css.slice(css.indexOf('@media (max-width: 720px)'), css.indexOf('@media (max-width: 390px)'));
+  for (const needle of ['min-height: 40px']) {
+    assert.ok(media720.includes(needle), `720 媒体查询缺少 ${needle}`);
+  }
+  assert.match(css, /\.tab\s*\{[^}]*min-height:\s*40px/);
+  assert.match(css, /\.toolbar \.spacer\s*\{\s*display:\s*none/);
+  // 走查 #8：弹窗 480/640 档、圆角 20、限高滚动 + footer 吸底（sticky 而非 fixed）
+  assert.match(css, /width:\s*min\(480px,\s*100%\)/);
+  assert.match(css, /\.modal\.wide\s*\{[^}]*min\(640px,\s*100%\)/);
+  assert.match(css, /border-radius:\s*var\(--radius-xl\)/);
+  assert.match(css, /max-height:\s*calc\(100dvh - 32px\)/);
+  assert.match(css, /\.modal-foot\s*\{[^}]*position:\s*sticky/);
+  assert.match(css, /background:\s*var\(--overlay\)/);
+  // 走查 #3/线索 10：窄屏 toast 全宽 + 容器点击穿透
+  assert.match(media720, /pointer-events:\s*none/);
+  assert.match(media720, /pointer-events:\s*auto/);
+  // 走查 #10：分段筛选焦点不被裁切
+  assert.match(css, /\.segmented\s*\{[^}]*overflow:\s*visible/);
+  // 走查 #11：控件边框用 control token、浅色遮罩主题化
+  assert.match(css, /\.input,\s*\n\s*\.select,\s*\n\s*\.textarea\s*\{[^}]*var\(--border-control\)/);
+  assert.match(css, /--overlay: rgba\(16, 36, 52, 0\.4\)/);
+  // 走查 #4：面板行 3 列固定网格
+  assert.match(css, /\.actions-grid\s*\{[^}]*repeat\(3, minmax\(0, 1fr\)\)/);
+  assert.match(css, /\.actions-grid\s*\{[^}]*width:\s*240px/);
+  // 走查 #7：地址列与面板列限宽换行
+  assert.match(css, /\.cell-url\s*\{[^}]*max-width:\s*200px/);
+  assert.match(css, /\.panel-info\s*\{[^}]*max-width:\s*260px/);
+  assert.match(css, /\.mono\s*\{[^}]*overflow-wrap:\s*anywhere/);
+});
+
+test('0.5.0 面板更新 UI：入口条件、检查三态、确认弹窗、互斥提示、无自动检查（A4）', () => {
+  const js = read('ui/app.js');
+  const css = read('ui/styles.css');
+  // 入口显示/隐藏规则：已停用 / 旧版 API 面板不提供更新入口（AC-01/PU-013 UI 层）
+  assert.match(js, /function panelUpdateEligible\(panel\)/);
+  assert.match(js, /panel\.enabled !== false && panel\.flavor !== 'legacy'/);
+  // 检查三态文案（02 §2.3 逐字）
+  for (const needle of ['已是最新', '有可用更新', '检查失败', '检查于 ', '正在检查更新…', '检查中…']) {
+    assert.ok(js.includes(needle), `app.js 缺少检查三态文案 ${needle}`);
+  }
+  for (const needle of ['连接失败 / 超时', '认证失败', '面板版本不支持该接口', '面板获取最新版本失败', '未知错误']) {
+    assert.ok(js.includes(needle), `app.js 缺少检查失败类别 ${needle}`);
+  }
+  // 检查结果行内展示（不只靠 toast）：update-block + role=status
+  assert.match(js, /class: 'update-block', role: 'status', 'aria-live': 'polite'/);
+  assert.match(css, /\.update-block\s*\{/);
+  // 确认弹窗：标题/副标题/四条风险/预计窗口/取消默认焦点/确认 danger 且初始禁用（AC-02/PU-022）
+  for (const needle of [
+    'title: \'更新面板\'',
+    '更新说明与风险',
+    '将执行 3-x-ui 官方更新脚本并重启面板服务，期间面板短暂不可用。',
+    '更新期间，该面板的订阅实时抓取会短暂失败，节点代理连接可能短暂中断；面板恢复后自动继续。',
+    '只更新面板到稳定版最新版本，不更新 Xray 核心，不提供版本降级。',
+    '更新失败需到服务器排查，插件不提供自动回滚。',
+    '最长等待 10 分钟；确认后该面板操作会锁定至更新结束或超时，超时后仅可重新检测，不会自动重试。',
+    '正在核对最新版本…',
+    '当前 ${versionLabel(result.currentVersion, \'?\')} → 目标 ${versionLabel(result.latestVersion)}', // R2：版本标签去重 v
+    '已是最新版本 ${versionLabel(result.latestVersion)}，无需更新',
+    '无需更新',
+    '无法确认最新版本：',
+    'class: \'btn danger\', type: \'button\', disabled: true',
+    "initialFocus: cancel",
+    '提交中…',
+  ]) {
+    assert.ok(js.includes(needle), `app.js 缺少确认弹窗要素 ${needle}`);
+  }
+  // 取消安全：取消/关闭/Esc/遮罩只 closeModal（零更新请求），核对结果丢弃
+  assert.match(js, /onclick: \(\) => closeModal\(\)\s*\}, '取消'\);/);
+  assert.match(js, /if \(!state\.modal\) return; \/\/ 弹窗已关闭：丢弃核对结果/);
+  // 弹窗内核对为只读检查接口，不发更新请求；仅确认提交才 POST start
+  assert.match(js, /api\('POST', `\/panels\/\$\{panel\.id\}\/update\/check`/);
+  assert.match(js, /api\('POST', `\/panels\/\$\{panel\.id\}\/update\/start`/);
+  assert.equal((js.match(/update\/start/g) || []).length, 1, 'update/start 仅在确认提交处出现');
+  // 更新阶段/终态文案（02 §2.5 逐字）
+  for (const needle of [
+    '已触发', '已提交更新请求',
+    '更新执行中',
+    '面板重启中，等待恢复', '面板尚未恢复响应，正在等待恢复（最长等待 10 分钟）',
+    '结果待确认', '更新请求未确认返回，正在等待面板恢复后核对版本（不会自动重试）',
+    '已确认版本', '正在核对面板版本',
+    '更新完成', '更新失败', '更新未生效', '更新超时',
+    '完成于 ',
+  ]) {
+    assert.ok(js.includes(needle), `app.js 缺少更新阶段/终态文案 ${needle}`);
+  }
+  // 失败后的重试入口文案变体（重新检查更新 / 重新检测）
+  assert.match(js, /function checkButtonLabel\(panel\)/);
+  assert.ok(js.includes("'重新检查更新'"));
+  assert.ok(js.includes("'重新检测'"));
+  // 互斥（A2）：更新面板置灰 + 行内可见提示（不只靠 title）
+  assert.ok(js.includes('另一台面板更新中，请稍后再试'), '缺少互斥提示文案');
+  // 更新中行：6 操作全部置灰（服务层另有守卫）
+  assert.match(js, /disabled: updating \|\| busyTest/);
+  assert.match(js, /disabled: updating \|\| busySync/);
+  assert.match(js, /disabled: updating \|\| busyCheck/);
+  assert.match(js, /disabled: updating, onclick: \(\) => openPanelModal\(panel\)/);
+  // 轮询：仅活动更新时启用；页面隐藏暂停（visibilitychange 跳过）；终态停止
+  assert.match(js, /UPDATE_POLL_MS = 2500/);
+  assert.match(js, /if \(document\.hidden \|\| updatePollInFlight\) return;/); // 返工 R1：页面隐藏暂停 + 在途互斥
+  assert.match(js, /function stopUpdatePolling\(\)/);
+  // A4：页面加载不自动检查更新（启动序列只有主题/handshake/loadAll）
+  const boot = js.slice(js.indexOf('const params = new URLSearchParams(location.search)'));
+  assert.doesNotMatch(boot, /check|Update/i, '启动序列不得自动触发检查更新');
+  // 跨 tab 置灰与标注（AC-05）
+  assert.ok(js.includes("'面板更新中'"), '缺少跨 tab 更新中标注');
+  // 同步全部：跳过面板中性提示，不计失败
+  assert.ok(js.includes('更新中已跳过'), '缺少同步跳过中性提示');
+  // 弹窗焦点管理与 label 关联（走查 #9）
+  assert.match(js, /function trapModalFocus\(event\)/);
+  assert.match(js, /previouslyFocused/);
+  assert.match(js, /class: 'form-error', role: 'alert'/);
+  assert.match(js, /'aria-label': ariaLabel/);
+  assert.ok(js.includes("'面板状态筛选'"), '缺少分段筛选 group 名称（面板）');
+  assert.ok(js.includes("'客户端同步状态筛选'"), '缺少分段筛选 group 名称（客户端）');
+  assert.match(js, /h\('label', isFormControl && controlId \? \{ for: controlId \} : \{\}, label\)/);
+});
+
+test('返工 R1（security-threats ST-02/ST-13）：触发传输失败保持锁定、轮询在途互斥、互斥入口置灰', () => {
+  const js = read('ui/app.js');
+  // ST-02/SR-02：只有插件明确回答「未执行更新」的错误码才恢复「确认更新」可点态
+  assert.match(js, /const UPDATE_START_DEFINITE_CODES = new Set\(\[/);
+  for (const code of ['another_panel_updating', 'panel_updating', 'no_update_available', 'auth_failed', 'panel_rejected', 'panel_disabled']) {
+    assert.ok(js.includes(`'${code}'`), `明确错误码集合缺少 ${code}`);
+  }
+  // 非明确错误（网络失败/宿主路由错误/超时）：不恢复按钮，进入「结果待确认」并由轮询收敛
+  const handler = js.slice(js.indexOf("confirm.addEventListener('click'"), js.indexOf('/** 更新信息块'));
+  // R2 起明确判定收敛到 isDefiniteUpdateRejection（服务端 updateTriggered:false 优先、错误码清单兜底）
+  assert.ok(handler.includes('isDefiniteUpdateRejection(err)'), 'catch 分支须按明确错误码区分');
+  assert.ok(handler.includes("status: 'awaiting'"), '非明确失败须进入结果待确认占位');
+  assert.ok(handler.includes('ensureUpdatePolling()'), '非明确失败须启动轮询收敛');
+  const restoreCount = (handler.match(/confirm\.disabled = false/g) || []).length;
+  assert.equal(restoreCount, 1, '只允许在明确拒绝分支恢复一次确认按钮');
+  assert.ok(handler.indexOf('isDefiniteUpdateRejection(err)') < handler.indexOf('confirm.disabled = false'), '恢复按钮只能发生在明确拒绝分支');
+  // 插件侧无登记（请求未送达）→ 解锁并提示，不残留本地占位
+  assert.ok(js.includes('info.known === false'), '缺少 known:false 解锁分支');
+  assert.ok(js.includes('未触发更新；请重新检查更新后再试'), '缺少未送达提示');
+  // ST-13/SR-05：轮询在途互斥
+  assert.match(js, /if \(document\.hidden \|\| updatePollInFlight\) return;/);
+  assert.match(js, /updatePollInFlight = true;/);
+  assert.match(js, /updatePollInFlight = false;/);
+  // 阶段视图：awaiting 映射「结果待确认」、占位 starting
+  assert.ok(js.includes("info.status === 'awaiting'"));
+  assert.ok(js.includes('正在提交更新请求…'));
+  // 互斥：入口可见但置灰（02 §2.1）
+  assert.match(js, /disabled: mutexHint/);
 });
 
 test('S-03 握手符合宿主 4.26.0 契约：nonce + sessionKey + load 后 ready', () => {
@@ -183,3 +342,40 @@ test('v0.4.0 远程订阅模式 UI：模式卡片、远程三态、转换按钮�
   assert.doesNotMatch(js, /\/sub\//);
   assert.doesNotMatch(js, /subIdMasked \+|subscriptionUrl/);
 });
+
+test('返工 R2（04-test 缺陷① + security-review SR-N04/双 v）：终态后入口恢复、收敛不失真、版本标签去重', () => {
+  const js = read('ui/app.js');
+  // 缺陷①：历史终态不再永久否决「更新面板」入口（showUpdate 不含 hasFinishedResult；仍以晚于终态的新检查结果为准）
+  assert.doesNotMatch(js, /hasFinishedResult/, 'showUpdate 不得再被历史终态否决');
+  const showUpdate = js.slice(js.indexOf('const showUpdate ='), js.indexOf('const showUpdate =') + 260);
+  assert.match(showUpdate, /eligible && !updating/);
+  assert.match(showUpdate, /check\?\.phase === 'done' && check\.result\?\.hasUpdate === true/);
+  assert.match(js, /function effectiveCheckOf\(panelId\)/, '仍只采用晚于终态完成时间的新检查结果');
+  // SR-N04 b：明确拒绝以服务端 updateTriggered:false 为准，错误码清单兜底且与服务层对齐
+  assert.match(js, /function isDefiniteUpdateRejection\(err\)/);
+  assert.match(js, /err\?\.details\?\.updateTriggered === false/);
+  const handler = js.slice(js.indexOf("confirm.addEventListener('click'"), js.indexOf('/** 更新信息块'));
+  assert.ok(handler.includes('isDefiniteUpdateRejection(err)'), '提交处理器须使用统一判定');
+  for (const code of ['rate_limited', 'network_denied']) {
+    assert.ok(js.includes(`'${code}'`), `明确码集合应与服务层对齐：${code}`);
+  }
+  // SR-N04 a：提交前记下旧终态；轮询取回同一旧终态 → 视为本次未登记，不当本次结果展示
+  assert.match(js, /attemptAfter: previousTerminal/);
+  assert.match(js, /const staleTerminal =/);
+  assert.match(js, /info\.known === false \|\| staleTerminal/);
+  // 双 v 去重：版本拼接统一走 versionLabel，不再直接 `v${…}`
+  assert.match(js, /function versionLabel\(value, fallback = '版本未知'\)/);
+  assert.match(js, /replace\(\/\^v\+\/i, ''\)/);
+  const rawConcat = [...js.matchAll(/`[^`]*\bv\$\{/g)];
+  assert.equal(rawConcat.length, 1, '除 versionLabel 自身外不得再有 v${…} 拼接');
+  for (const needle of [
+    '当前 ${versionLabel(result.currentVersion',
+    '目标 ${versionLabel(result.latestVersion)}',
+    '最新 ${versionLabel(result.latestVersion)}',
+    '已是最新版本 ${versionLabel(result.latestVersion)}',
+    '${versionLabel(panel.version, \'?\')}',
+  ]) {
+    assert.ok(js.includes(needle), `缺少版本标签渲染：${needle}`);
+  }
+});
+

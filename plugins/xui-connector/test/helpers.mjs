@@ -515,6 +515,8 @@ export function createXuiBackend({
   // 订阅内容端点所在 base（忠实还原「面板端口 / 订阅端口分离」的面板）：
   // 未设置时与面板 base 相同；设置时面板 base 下的 /sub/ 返回 404，仅 subscriptionBaseUrl 下的 /sub/ 提供内容。
   subscriptionBaseUrl = null,
+  // 面板更新（0.5.0）：getPanelUpdateInfo 的当前/最新版本；latestVersion 缺省与 version 相同（视为已是最新）。
+  latestVersion = null,
 } = {}) {
   const subBase = subscriptionBaseUrl || baseUrl;
   const isRead = (req) => ['GET', 'HEAD'].includes(String(req.method || 'GET').toUpperCase());
@@ -525,6 +527,26 @@ export function createXuiBackend({
   const subRequests = [];
   let subMode = subscriptionMode;
   const subBodyOverrides = new Map();
+  // ---- 面板更新替身状态（忠实 3.11.0 假设形态，RE-2 抓取后回填）----
+  let panelVersion = version;
+  let updateInfoCurrent = version;
+  let updateInfoLatest = latestVersion || version;
+  let updateInfoMode = 'ok'; // ok | timeout | rate | unauthorized | unsupported | panel_error
+  let updateInfoOverridden = false; // setUpdateInfo 显式设置后，重启切版不再联动 currentVersion
+  let updateTriggerMode = 'ok'; // ok | timeout | unauthorized | unsupported | panel_error | restart
+  const updatePanelCalls = [];
+  let updateStatusMode = 'idle'; // idle | running | failed | done | lost | unavailable | zero | custom
+  let updateStatusMessage = '';
+  let updateStatusObject = null; // custom 模式的原始 obj（RE-2 真实形态）
+  let restartUntil = 0;
+  let restartPendingVersion = null;
+  // 确定性控制（优先于时间窗口）：'down' → server/status 503；'ok' + pendingVersion → 恢复并切版本。
+  let serverStatusOverride = null;
+  let serverStatusPendingVersion = null;
+  let serverStatusVersionText = null; // 非 null 时 /server/status 原样返回该 panelVersion（SR-N01 白名单负例）
+  // 闸门（并发/在途用例）：非 null 时对应端点在响应前先 await 该 Promise；resolve 由测试控制。
+  let updateTriggerGate = null;
+  let serverStatusGate = null;
 
   function settingsOf(inbound) {
     return typeof inbound.settings === 'string' ? JSON.parse(inbound.settings) : inbound.settings;
@@ -765,7 +787,75 @@ export function createXuiBackend({
       }
       const rest = segments.slice(2);
       if (rest[0] === 'server' && rest[1] === 'status' && method === 'GET') {
-        return success({ panelVersion: version, cpu: 1 });
+        if (serverStatusGate) await serverStatusGate;
+        // 面板重启窗口（simulateRestart / setServerStatusMode）：不可达 → 503；恢复后切换为新版本。
+        if (serverStatusOverride === 'down') {
+          return json(503, { success: false, msg: 'panel restarting', obj: null });
+        }
+        if (serverStatusOverride === 'timeout') {
+          throw hostError('network_denied', '请求面板超时: context deadline exceeded');
+        }
+        if (restartUntil && Date.now() < restartUntil) {
+          return json(503, { success: false, msg: 'panel restarting', obj: null });
+        }
+        if (serverStatusPendingVersion) {
+          panelVersion = serverStatusPendingVersion;
+          serverStatusPendingVersion = null;
+          restartPendingVersion = null;
+          if (!updateInfoOverridden) updateInfoCurrent = panelVersion;
+        }
+        if (restartPendingVersion) {
+          panelVersion = restartPendingVersion;
+          restartPendingVersion = null;
+          // 面板实际运行版本联动：getPanelUpdateInfo 的 currentVersion 与 /server/status 一致（未显式 setUpdateInfo 时）
+          if (!updateInfoOverridden) updateInfoCurrent = panelVersion;
+        }
+        return success({ panelVersion: serverStatusVersionText ?? panelVersion, cpu: 1 });
+      }
+      // ---- 3.11.0 面板更新三端点（响应形态按合理假设构造，RE-2 真实抓取后回填）----
+      if (rest[0] === 'server' && rest[1] === 'getPanelUpdateInfo' && method === 'GET') {
+        if (updateInfoMode === 'timeout') throw hostError('network_denied', '请求面板超时: context deadline exceeded');
+        if (updateInfoMode === 'rate') throw hostError('rate_limited', '请求过于频繁');
+        if (updateInfoMode === 'unsupported') return text(404, 'not found');
+        if (updateInfoMode === 'unauthorized') return json(401, { success: false, msg: 'unauthorized', obj: null });
+        if (updateInfoMode === 'panel_error') return failure('failed to fetch latest release');
+        return success({ currentVersion: updateInfoCurrent, latestVersion: updateInfoLatest });
+      }
+      if (rest[0] === 'server' && rest[1] === 'updatePanel' && method === 'POST') {
+        const contentType = String(
+          req.headers['content-type'] || req.headers['Content-Type'] || '',
+        ).toLowerCase();
+        if (!contentType.includes('application/x-www-form-urlencoded')) {
+          return failure('updatePanel requires form body');
+        }
+        updatePanelCalls.push(clone(req));
+        if (updateTriggerGate) await updateTriggerGate;
+        if (updateTriggerMode === 'timeout') throw hostError('network_denied', '请求面板超时: context deadline exceeded');
+        if (updateTriggerMode === 'unsupported') return text(404, 'not found');
+        if (updateTriggerMode === 'unauthorized') return json(401, { success: false, msg: 'unauthorized', obj: null });
+        if (updateTriggerMode === 'panel_error') return failure('update not allowed by panel');
+        // SR-N02：HTTP 200 但响应不可判（非 JSON / 缺 success 字段）——面板是否已执行更新未知
+        if (updateTriggerMode === 'nonjson') return text(200, 'ok');
+        if (updateTriggerMode === 'nosuccess') return json(200, { msg: '', obj: { runId: 'run-implicit' } });
+        if (updateTriggerMode === 'restart') {
+          restartUntil = Date.now() + 150;
+          updateStatusMode = 'lost';
+          return success({ runId: `run-${updatePanelCalls.length}` });
+        }
+        return success({ runId: `run-${updatePanelCalls.length}` });
+      }
+      if (rest[0] === 'server' && rest[1] === 'getUpdateStatus' && method === 'GET') {
+        if (updateStatusMode === 'custom') return success(clone(updateStatusObject));
+        if (updateStatusMode === 'unavailable') return failure('update status not available');
+        if (updateStatusMode === 'lost') return failure('update state lost after restart');
+        if (updateStatusMode === 'running') return success({ running: true, progress: 'downloading' });
+        if (updateStatusMode === 'failed') {
+          return success({ running: false, finished: true, success: false, message: updateStatusMessage || 'download failed' });
+        }
+        if (updateStatusMode === 'done') return success({ running: false, finished: true, success: true });
+        // ST-11：面板重启后对旧 runId 返回零值对象（Go 零值 success:false）——不得被判为失败
+        if (updateStatusMode === 'zero') return success({ running: false, finished: false, success: false, error: '' });
+        return success({ running: false, finished: false });
       }
       if (rest[0] === 'clients' && rest[1] === 'list' && method === 'GET') {
         if (flavor !== 'v3') return text(404, 'not found');
@@ -1049,6 +1139,80 @@ export function createXuiBackend({
     /** 面板订阅端点收到的请求（url + headers），用于不带凭据与 URL 构造断言。 */
     subRequests,
     inbounds,
+    /* ---- 面板更新替身控制（0.5.0）---- */
+    /** getPanelUpdateInfo 的当前/最新版本（面板恢复后 setUpdateInfo 切版本供「重查判据」）。 */
+    setUpdateInfo({ currentVersion, latestVersion: nextLatest, mode } = {}) {
+      if (currentVersion !== undefined) {
+        updateInfoCurrent = currentVersion;
+        updateInfoOverridden = true;
+      }
+      if (nextLatest !== undefined) updateInfoLatest = nextLatest;
+      if (mode !== undefined) updateInfoMode = mode;
+    },
+    /** updatePanel 触发模式：ok / timeout / unauthorized / unsupported / panel_error / restart。 */
+    setUpdateTriggerMode(mode) {
+      updateTriggerMode = mode;
+    },
+    /** getUpdateStatus 内存态：idle / running / failed / done / lost（重启丢失）/ unavailable。 */
+    setUpdateStatusMode(mode, message = '') {
+      updateStatusMode = mode;
+      updateStatusMessage = message;
+    },
+    /** RE-2 真实形态（R2 回填）：obj = { runId, state, exitCode, finishedAt }，原样返回。 */
+    setUpdateStatusObject(obj) {
+      updateStatusObject = obj;
+      updateStatusMode = 'custom';
+    },
+    /** /server/status 自报版本原文（SR-N01：含换行/控制字符/超长的负例）。传 null 恢复。 */
+    setPanelVersionText(value) {
+      serverStatusVersionText = value;
+    },
+    /** 模拟面板重启：server/status 短暂不可达（默认 150ms），恢复后切换版本；重启清空内存态。 */
+    simulateRestart({ downtimeMs = 150, newVersion = null } = {}) {
+      restartUntil = Date.now() + downtimeMs;
+      restartPendingVersion = newVersion;
+      updateStatusMode = 'lost';
+      updateStatusMessage = '';
+    },
+    /** 确定性控制（优先于时间窗口，测试用）：'down'=server/status 503；'ok'+newVersion=恢复并切版本。 */
+    setServerStatusMode(mode, newVersion = null) {
+      serverStatusOverride = mode === 'ok' ? null : mode;
+      serverStatusPendingVersion = mode === 'ok' ? newVersion : null;
+      if (mode === 'ok') {
+        restartUntil = 0; // 手动控制优先：清除可能残留的 simulateRestart 时间窗口
+        restartPendingVersion = null;
+      }
+      if (newVersion) {
+        updateStatusMode = 'lost';
+        updateStatusMessage = '';
+      }
+    },
+    /** updatePanel 请求记录（表单编码断言与「恰一次」计数）。 */
+    getUpdatePanelCalls() {
+      return updatePanelCalls;
+    },
+    /** 闸门：挂起 updatePanel 响应直到 release()（并发/触发在途用例）。 */
+    holdUpdateTrigger() {
+      let release = () => {};
+      updateTriggerGate = new Promise((resolve) => {
+        release = resolve;
+      });
+      return () => {
+        updateTriggerGate = null;
+        release();
+      };
+    },
+    /** 闸门：挂起 server/status 响应直到 release()（重叠轮询/在途合并用例）。 */
+    holdServerStatus() {
+      let release = () => {};
+      serverStatusGate = new Promise((resolve) => {
+        release = resolve;
+      });
+      return () => {
+        serverStatusGate = null;
+        release();
+      };
+    },
   };
 }
 

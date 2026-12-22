@@ -1,6 +1,6 @@
 /* 插件常量与默认配置。 */
 export const PLUGIN_ID = 'xui-connector';
-export const PLUGIN_VERSION = '0.4.4';
+export const PLUGIN_VERSION = '0.5.0';
 
 export const DEFAULT_TIMEOUT_MS = 10000;
 export const MAX_TIMEOUT_MS = 30000;
@@ -70,7 +70,29 @@ export const SUBSCRIPTION_PATH = '/sub';
 export const REMOTE_NO_CACHE = true;
 export const MAX_CONTENT_BYTES = 1024 * 1024;
 export const CONTENT_FETCH_TIMEOUT_MS = 10000;
-export const SUB_FETCH_USER_AGENT = 'Subdeck-xui-connector/0.4.4';
+export const SUB_FETCH_USER_AGENT = 'Subdeck-xui-connector/0.5.0';
+
+/**
+ * 面板更新（0.5.0，3x-ui v3.11.0 接口）：
+ * - 「检查更新」只读 getPanelUpdateInfo；「更新面板」经确认弹窗后触发 updatePanel（逐台、手动、恰一次）；
+ * - 成功与否以「面板恢复后重新核对版本」为唯一判据，getUpdateStatus 仅作辅助展示（重启后内存态丢失）；
+ * - 触发后最长等待 10 分钟（A3），超时只提供只读重新检测；任何路径都不自动重发更新请求；
+ * - 更新中该面板互斥：拒绝并发更新与该面板的全部写操作触发；同一时间只允许一台面板更新（A2）；
+ * - 不做定时/自动/批量更新、不降级、不碰 Xray 安装（installXray 不调用）。
+ */
+export const PANEL_UPDATE_TIMEOUT_MS = 10 * 60 * 1000;
+/**
+ * 返工 R1（ST-10/SR-03）：判「更新未生效」前的最短等待窗口。
+ * 触发后面板可达且版本未变、辅助状态又不可判（无 runId / 内存态丢失 / 响应形态不符）时，
+ * 窗口内只展示进度、不终态不解锁；仅「辅助状态明确结束」或「已过最短等待」才允许判 version_unchanged。
+ */
+export const PANEL_UPDATE_MIN_WAIT_MS = 90 * 1000;
+/** 更新失败/终态的固定排查建议（不含面板原始响应、凭据；02 §2.5）。 */
+export const PANEL_UPDATE_SUGGESTIONS = Object.freeze({
+  panel_failed: '请登录服务器查看面板更新日志后重新检查更新。',
+  version_unchanged: '请登录服务器查看更新脚本输出后重新检查更新。',
+  timeout: '请登录服务器检查 3-x-ui 服务与更新日志后重新检测。',
+});
 
 /**
  * 内容同步失败原因：固定枚举 + 固定文案（不含订阅地址、完整 sub_id、响应正文、凭据），

@@ -21,6 +21,9 @@ import {
   PLUGIN_ID,
   PLUGIN_VERSION,
   SUBSCRIPTION_CONTENT_WRITABLE,
+  PANEL_UPDATE_TIMEOUT_MS,
+  PANEL_UPDATE_MIN_WAIT_MS,
+  PANEL_UPDATE_SUGGESTIONS,
 } from './constants.js';
 import {
   ApiError,
@@ -33,8 +36,14 @@ import {
   errorBody,
 } from './errors.js';
 import { randomId, sha256Hex } from './crypto.js';
-import { createStore } from './storage.js';
-import { normalizeBaseUrl as normalizeSubscriptionBaseOf } from './xui.js';
+import { createStore, isValidPanelId } from './storage.js';
+import {
+  normalizeBaseUrl as normalizeSubscriptionBaseOf,
+  versionEquals,
+  sanitizeText,
+  sanitizeVersionText,
+  versionLabel,
+} from './xui.js';
 import {
   createXuiClient,
   deriveSnapshot,
@@ -248,6 +257,58 @@ function sanitizeStoredError(error) {
   };
 }
 
+/* ---------- 面板更新：检查失败固定分类（AC-01 五类，不含面板原始响应/凭据） ---------- */
+
+const PANEL_UPDATE_CHECK_CATEGORIES = Object.freeze({
+  auth: '认证失败',
+  unreachable: '连接失败 / 超时',
+  unsupported: '面板版本不支持该接口',
+  panel_error: '面板获取最新版本失败',
+  unknown: '未知错误',
+});
+
+/** 触发请求的明确错误码（弹窗就近显示，不进入「结果待确认」）；其余视为结果未知。 */
+const PANEL_UPDATE_TRIGGER_DEFINITE_CODES = Object.freeze([
+  'auth_failed',
+  'not_found',
+  'unsupported',
+  'panel_rejected',
+  'permission_denied',
+  'invalid_params',
+  'credential_missing',
+  'config_required',
+  'credential_key_mismatch',
+  // 宿主在请求离开前即拒绝（出站限流 / 策略拒绝内网地址）：面板必然未收到触发请求，属明确失败。
+  'rate_limited',
+  'network_denied',
+]);
+
+function updateCheckCategoryOf(apiErr) {
+  const code = String(apiErr?.code || '');
+  if (code === 'auth_failed') return 'auth';
+  if (['timeout', 'network_error', 'dns_error', 'network_denied', 'response_too_large'].includes(code)) {
+    return 'unreachable';
+  }
+  if (['not_found', 'not_supported', 'unsupported'].includes(code)) return 'unsupported';
+  if (
+    [
+      'panel_rejected',
+      'update_info_invalid',
+      'panel_unavailable',
+      'invalid_response',
+      'login_failed',
+      'upstream_error',
+      'credential_missing',
+      'config_required',
+      'credential_key_mismatch',
+      'engine_unavailable',
+    ].includes(code)
+  ) {
+    return 'panel_error';
+  }
+  return 'unknown';
+}
+
 function buildClientPatch(body) {
   const patch = {};
   const legacy = {};
@@ -313,6 +374,10 @@ export function createService(options) {
   let syncTimer = null;
   const sessions = new Map();
   const inFlightSync = new Map();
+  /** 面板更新状态机：内存为准 + 活动态持久化到插件 KV（ST-12），进程启动时经 loadPanelUpdates 恢复。 */
+  const panelUpdates = new Map();
+  /** 同一面板在途的状态推进（ST-13：并发状态查询合并为同一 Promise）。 */
+  const inFlightUpdateAdvances = new Map();
 
   function log(level, message, meta) {
     const payload = { level, message: String(message).slice(0, 500) };
@@ -351,6 +416,7 @@ export function createService(options) {
 
   async function activate() {
     await reloadConfig();
+    await loadPanelUpdates();
     log('info', 'xui-connector activated', { version: PLUGIN_VERSION });
   }
 
@@ -362,6 +428,8 @@ export function createService(options) {
   function deactivate() {
     clearTimer();
     sessions.clear();
+    panelUpdates.clear();
+    inFlightUpdateAdvances.clear();
   }
 
   // ---------- 面板与连接 ----------
@@ -648,6 +716,7 @@ export function createService(options) {
 
   async function updatePanel(panelId, body) {
     const existing = await requirePanel(panelId);
+    ensurePanelNotUpdating(panelId);
     if (!isPlainObject(body)) throw badRequest('请求体必须是对象');
     const nextAuthType = body.authType ?? existing.authType;
     const fields = validatePanelFields(
@@ -731,15 +800,19 @@ export function createService(options) {
 
   async function deletePanel(panelId) {
     const panel = await requirePanel(panelId);
+    ensurePanelNotUpdating(panelId);
     const removedMappings = await store.deletePanelMappings(panelId);
     await store.deletePanelRaw(panelId);
     invalidateSession(panelId);
+    panelUpdates.delete(panelId);
+    await deletePanelUpdateRecord(panelId);
     log('info', 'panel deleted', { panelId, removedMappings });
     return { deleted: true, panelId: panel.id, removedMappings };
   }
 
   async function testPanel(panelId) {
     const panel = await requirePanel(panelId);
+    ensurePanelNotUpdating(panelId);
     const creds = await credentialsFor(panel);
     const client = clientFor(panel, creds, { fresh: true });
     try {
@@ -761,6 +834,532 @@ export function createService(options) {
       log('warn', 'panel connection test failed', { panelId, category: apiErr.code });
       throw apiErr;
     }
+  }
+
+  // ---------- 面板更新（0.5.0：逐台、手动、确认后触发；成功以恢复后重查版本为唯一判据） ----------
+
+  /*
+   * 返工 R1（prep/security-threats.md）：
+   * - ST-01 / SR-01：互斥检查与占位状态登记在同一同步段完成（中间无 await），登记先于凭据读取、版本重查与
+   *   updatePanel 触发；明确失败回滚占位；触发窗口内该面板写操作与删除被拒绝；面板已不存在的状态在读路径丢弃。
+   * - ST-10 / SR-03：判 version_unchanged 前至少满足「辅助状态明确结束」或「已过最短等待」之一；
+   *   窗口内面板可达且版本未变只展示进度，不终态、不解锁。panel_failed 只在面板显式报告失败时成立（ST-11 保守解析）。
+   * - ST-12 / SR-04：活动状态持久化到插件 KV（panel-update:<panelId>；0.4.4 不读该前缀，忽略不报错）；
+   *   读时按 startedAt 判过期并惰性收尾为 timeout —— 无人轮询、会话恢复、进程重启后都不产生永久锁或幽灵状态。
+   * - ST-13 / SR-05：同一面板并发状态查询合并为同一 Promise，不叠加面板请求、不占满宿主出站并发。
+   */
+  const PANEL_UPDATE_KEY_PREFIX = 'panel-update:';
+
+  function panelUpdateKey(panelId) {
+    return `${PANEL_UPDATE_KEY_PREFIX}${panelId}`;
+  }
+
+  function newPanelUpdateState(panelId, init = {}) {
+    return {
+      panelId,
+      status: 'running',
+      phase: 'starting',
+      runId: null,
+      targetVersion: null,
+      result: null,
+      resultMessage: '',
+      panelMessage: '',
+      observedDown: false,
+      auxFinishedSeen: false,
+      settling: false,
+      startedAt: toIso(now()),
+      finishedAt: null,
+      ...init,
+    };
+  }
+
+  /** 持久化更新状态（ST-12）：失败只记日志，不影响本进程内的状态机（内存态为准）。 */
+  async function persistPanelUpdate(state) {
+    if (!state) return;
+    try {
+      await store.kv.set(panelUpdateKey(state.panelId), {
+        v: 1,
+        panelId: state.panelId,
+        status: state.status,
+        phase: String(state.phase || '').slice(0, 32),
+        runId: typeof state.runId === 'string' ? state.runId.slice(0, 128) : null,
+        targetVersion: typeof state.targetVersion === 'string' ? state.targetVersion.slice(0, 32) : null,
+        result: state.result || null,
+        resultMessage: String(state.resultMessage || '').slice(0, 200),
+        panelMessage: String(state.panelMessage || '').slice(0, 160),
+        observedDown: state.observedDown === true,
+        auxFinishedSeen: state.auxFinishedSeen === true,
+        startedAt: state.startedAt,
+        finishedAt: state.finishedAt || null,
+      });
+    } catch (error) {
+      log('warn', 'panel update state persist failed', {
+        panelId: state.panelId,
+        category: normalizeError(error).code,
+      });
+    }
+  }
+
+  async function deletePanelUpdateRecord(panelId) {
+    if (!isValidPanelId(panelId)) return;
+    try {
+      await store.kv.delete(panelUpdateKey(panelId));
+    } catch {
+      /* 清理失败不影响流程；残留记录下次读取按过期收尾 */
+    }
+  }
+
+  /** 进程启动时从 KV 恢复更新状态（ST-12/ST-15）：只认合法 panelId、合法 status 与限长字段。 */
+  async function loadPanelUpdates() {
+    panelUpdates.clear();
+    let keys = [];
+    try {
+      const result = await store.kv.list(PANEL_UPDATE_KEY_PREFIX);
+      keys = Array.isArray(result?.keys) ? result.keys : [];
+    } catch {
+      return;
+    }
+    for (const key of Array.isArray(keys) ? keys : []) {
+      const id = String(key).slice(PANEL_UPDATE_KEY_PREFIX.length);
+      if (!isValidPanelId(id)) continue;
+      let value = null;
+      try {
+        value = await store.kv.get(key);
+      } catch {
+        value = null;
+      }
+      if (!isPlainObject(value) || value.panelId !== id) continue;
+      if (value.status !== 'running' && value.status !== 'awaiting' && value.status !== 'done') continue;
+      panelUpdates.set(id, newPanelUpdateState(id, {
+        status: value.status,
+        phase: String(value.phase || 'executing').slice(0, 32),
+        runId: typeof value.runId === 'string' ? value.runId.slice(0, 128) : null,
+        targetVersion: typeof value.targetVersion === 'string' ? value.targetVersion.slice(0, 32) : null,
+        result: value.result || null,
+        resultMessage: typeof value.resultMessage === 'string' ? value.resultMessage.slice(0, 200) : '',
+        panelMessage: String(value.panelMessage || '').slice(0, 160),
+        observedDown: value.observedDown === true,
+        auxFinishedSeen: value.auxFinishedSeen === true,
+        startedAt: typeof value.startedAt === 'string' ? value.startedAt : toIso(now()),
+        finishedAt: typeof value.finishedAt === 'string' ? value.finishedAt : null,
+      }));
+    }
+  }
+
+  function elapsedOfPanelUpdate(state) {
+    const startedMs = Date.parse(state?.startedAt || '');
+    const nowMs = now();
+    // 时间戳不可读、或时钟被回拨使 startedAt 落后当前时钟 60s 以上（SR-N03）：按已过期处理（fail-open 释放锁，不产生永久锁）。
+    if (!Number.isFinite(startedMs) || startedMs > nowMs + 60_000) return PANEL_UPDATE_TIMEOUT_MS;
+    return Math.max(0, nowMs - startedMs);
+  }
+
+  function isPanelUpdateExpired(state) {
+    return Boolean(state) && state.status !== 'done' && elapsedOfPanelUpdate(state) >= PANEL_UPDATE_TIMEOUT_MS;
+  }
+
+  function isActivePanelUpdate(state) {
+    return Boolean(state) && (state.status === 'running' || state.status === 'awaiting');
+  }
+
+  /**
+   * 惰性收尾过期状态（ST-12/SR-04）：读时发现超过 10 分钟上限 → 直接判 timeout 终态（面板标离线）。
+   * 不依赖轮询在途；settling 标记防止并发重复收尾。
+   */
+  async function settleExpiredPanelUpdate(panelId) {
+    const state = panelUpdates.get(panelId);
+    if (!isPanelUpdateExpired(state) || state.settling) return;
+    state.settling = true;
+    try {
+      const panel = await store.getPanel(panelId);
+      if (!panel) {
+        panelUpdates.delete(panelId);
+        await deletePanelUpdateRecord(panelId);
+        return;
+      }
+      finalizePanelUpdate(panel, state, 'timeout');
+    } catch (error) {
+      log('warn', 'panel update expire settle failed', {
+        panelId,
+        category: normalizeError(error).code,
+      });
+    } finally {
+      state.settling = false;
+    }
+  }
+
+  /** 活动更新状态：过期即视为不占用锁（并异步收尾），终态不占用锁。 */
+  function activeUpdateOf(panelId) {
+    const state = panelUpdates.get(panelId);
+    if (!isActivePanelUpdate(state)) return null;
+    if (isPanelUpdateExpired(state)) {
+      void settleExpiredPanelUpdate(panelId);
+      return null;
+    }
+    return state;
+  }
+
+  /** 该面板更新中 → 拒绝写操作触发（AC-03 六操作置灰的服务层兜底，PU-032；SR-01 触发窗口内同样生效）。 */
+  function ensurePanelNotUpdating(panelId) {
+    if (activeUpdateOf(panelId)) {
+      throw conflict('panel_updating', '面板更新中，请等待更新结束或超时后再操作');
+    }
+  }
+
+  function publicUpdateState(state) {
+    if (!state) return null;
+    return {
+      panelId: state.panelId,
+      active: state.status !== 'done' && !isPanelUpdateExpired(state),
+      status: state.status,
+      phase: state.phase,
+      targetVersion: state.targetVersion || null,
+      result: state.result || null,
+      resultMessage: state.resultMessage || '',
+      suggestion: state.result && state.result !== 'success' ? PANEL_UPDATE_SUGGESTIONS[state.result] || '' : '',
+      panelMessage: state.panelMessage || '',
+      startedAt: state.startedAt || null,
+      finishedAt: state.finishedAt || null,
+    };
+  }
+
+  function finalizePanelUpdate(panel, state, result, { panelMessage = '' } = {}) {
+    if (!state || state.status === 'done') return;
+    // SR-N05：状态归属已变更（新一轮 start 已登记新占位）→ 旧状态不再写回面板记录与 KV。
+    if (panelUpdates.get(panel.id) !== state) return;
+    const finishedAt = toIso(now());
+    state.status = 'done';
+    state.phase = 'done';
+    state.result = result;
+    state.panelMessage = panelMessage;
+    state.finishedAt = finishedAt;
+    if (result === 'success') {
+      state.resultMessage = `已更新到 ${versionLabel(state.targetVersion, 'v?')}`;
+      panel.version = state.targetVersion;
+      panel.lastStatus = PANEL_STATUS.ONLINE;
+      panel.lastError = null;
+    } else if (result === 'panel_failed') {
+      state.resultMessage = `面板报告更新失败${panelMessage ? `：${panelMessage}` : ''}`;
+      panel.lastStatus = PANEL_STATUS.ONLINE;
+    } else if (result === 'version_unchanged') {
+      state.resultMessage = '面板已恢复，但版本未变化（更新未生效）';
+      panel.lastStatus = PANEL_STATUS.ONLINE;
+    } else {
+      state.resultMessage = '更新超时：面板尚未恢复';
+      panel.lastStatus = PANEL_STATUS.OFFLINE;
+      panel.lastError = { category: 'panel_update_timeout', message: state.resultMessage, at: finishedAt };
+    }
+    store.savePanel(panel).catch(() => {});
+    void persistPanelUpdate(state);
+    const logMeta = {
+      panelId: panel.id,
+      result,
+      targetVersion: sanitizeText(state.targetVersion, 32), // SR-N01：进日志的面板来源文本先收敛
+      ...(panelMessage ? { detail: sanitizeText(panelMessage, 120) } : {}),
+    };
+    if (result === 'success') log('info', 'panel update finished', logMeta);
+    else log('warn', 'panel update finished', logMeta);
+  }
+
+  /** 检查更新（只读，AC-01）：不写入任何更新状态；结果带检查时间。 */
+  async function checkPanelUpdate(panelId) {
+    const panel = await requirePanel(panelId);
+    ensurePanelNotUpdating(panelId);
+    if (panel.enabled === false) {
+      throw conflict('panel_disabled', '面板已停用，请先启用后再检查更新');
+    }
+    if (panel.flavor === 'legacy') {
+      throw new ApiError(422, 'unsupported', '旧版 API 面板不支持检查更新');
+    }
+    const creds = await credentialsFor(panel);
+    const client = clientFor(panel, creds);
+    try {
+      const info = await client.getPanelUpdateInfo();
+      log('info', 'panel update checked', {
+        panelId,
+        currentVersion: sanitizeText(info.currentVersion, 32), // SR-N01
+        latestVersion: sanitizeText(info.latestVersion, 32),
+        hasUpdate: info.hasUpdate,
+      });
+      return {
+        panelId,
+        currentVersion: info.currentVersion,
+        latestVersion: info.latestVersion,
+        hasUpdate: info.hasUpdate,
+        checkedAt: toIso(now()),
+      };
+    } catch (error) {
+      const apiErr = normalizeError(error);
+      const category = updateCheckCategoryOf(apiErr);
+      log('warn', 'panel update check failed', { panelId, category });
+      throw new ApiError(apiErr.status || 502, apiErr.code || 'upstream_error', apiErr.message, { category });
+    }
+  }
+
+  /**
+   * 触发面板更新（AC-03；返工 R1 ST-01）：
+   * - 互斥检查通过后，在同一同步段登记占位状态（phase:'starting'），之后才做任何 await；
+   *   并发/重放的 update/start 至多产生一次面板 updatePanel 调用（SR-01）；
+   * - 目标版本取触发前重新检查的结果（AC-02）；触发前任何失败（已是最新/认证/不支持/凭据缺失）→ 回滚占位；
+   * - 触发请求面板明确拒绝 → 回滚占位并抛出（弹窗就近显示）；传输失败/超时/结果未知 → 不判失败、不重发，
+   *   进入「结果待确认」走恢复探测（AC-04.4）。
+   */
+  async function startPanelUpdate(panelId) {
+    const panel = await requirePanel(panelId);
+    // 返工 R2（SR-N04 b）：明确「未执行更新」的拒绝统一带 updateTriggered:false，页面据此恢复按钮，
+    // 不依赖页面侧与错误码清单保持同步。
+    const notTriggered = (error) => {
+      error.extra = { ...(error.extra || {}), updateTriggered: false };
+      return error;
+    };
+    if (panel.enabled === false) {
+      throw notTriggered(conflict('panel_disabled', '面板已停用，无法更新'));
+    }
+    if (panel.flavor === 'legacy') {
+      throw notTriggered(new ApiError(422, 'unsupported', '旧版 API 面板不支持面板更新'));
+    }
+    // 本面板上一轮若已过期：先惰性收尾，避免把过期活动态当作「上一终态」恢复。
+    await settleExpiredPanelUpdate(panelId);
+    // ST-01：互斥检查 + 占位登记在同一同步段（无 await），先占锁再做任何后续 I/O。
+    for (const [otherId, other] of panelUpdates.entries()) {
+      if (!isActivePanelUpdate(other) || isPanelUpdateExpired(other)) continue;
+      if (otherId === panelId) throw notTriggered(conflict('panel_updating', '该面板正在更新中'));
+      throw notTriggered(conflict('another_panel_updating', '另一台面板更新中，请稍后再试'));
+    }
+    const previous = panelUpdates.get(panelId) || null;
+    const previousTerminal = previous && previous.status === 'done' ? previous : null;
+    const state = newPanelUpdateState(panelId, { status: 'running', phase: 'starting' });
+    panelUpdates.set(panelId, state);
+    let triggerSent = false;
+    const rollback = async (error) => {
+      if (panelUpdates.get(panelId) !== state) throw error; // SR-N05：归属已变更，不动当前状态
+      notTriggered(error);
+      if (previousTerminal) {
+        panelUpdates.set(panelId, previousTerminal);
+        void persistPanelUpdate(previousTerminal);
+      } else {
+        panelUpdates.delete(panelId);
+        await deletePanelUpdateRecord(panelId);
+      }
+      throw error;
+    };
+    const categorized = (apiErr) =>
+      new ApiError(apiErr.status || 502, apiErr.code || 'upstream_error', apiErr.message, {
+        category: updateCheckCategoryOf(apiErr),
+        updateTriggered: false,
+      });
+    try {
+      await persistPanelUpdate(state);
+      const creds = await credentialsFor(panel);
+      const client = clientFor(panel, creds);
+      let verified = null;
+      try {
+        verified = await client.getPanelUpdateInfo();
+      } catch (error) {
+        // 触发前的只读重查失败：面板未被触发，属明确失败 → 回滚占位。
+        await rollback(categorized(normalizeError(error)));
+      }
+      if (!verified.hasUpdate) {
+        await rollback(
+          conflict(
+            'no_update_available',
+            `已是最新版本${verified.currentVersion ? ` ${versionLabel(verified.currentVersion, 'v?')}` : ''}，无需更新`,
+          ),
+        );
+      }
+      state.targetVersion = verified.latestVersion;
+      state.phase = 'triggered';
+      triggerSent = true;
+      let triggered = null;
+      try {
+        triggered = await client.updatePanel();
+      } catch (error) {
+        const apiErr = normalizeError(error);
+        if (PANEL_UPDATE_TRIGGER_DEFINITE_CODES.includes(String(apiErr.code))) {
+          // 面板/宿主明确拒绝（未执行更新）：回滚占位并抛出，由确认弹窗就近显示。
+          log('warn', 'panel update trigger rejected', { panelId, category: apiErr.code });
+          await rollback(categorized(apiErr));
+        }
+        // 传输失败/超时/结果未知：不判失败、不重发，保持锁定进入「结果待确认」走恢复探测（AC-04.4）。
+        state.status = 'awaiting';
+        state.phase = 'restarting';
+        await persistPanelUpdate(state);
+        log('warn', 'panel update trigger unconfirmed', { panelId, category: apiErr.code });
+        return publicUpdateState(state);
+      }
+      state.runId = triggered?.runId || null;
+      await persistPanelUpdate(state);
+      log('info', 'panel update started', {
+        panelId,
+        targetVersion: sanitizeText(state.targetVersion, 32), // SR-N01
+        runIdProvided: Boolean(state.runId),
+      });
+      return publicUpdateState(state);
+    } catch (error) {
+      // 兜底：触发前出现任何未归类异常 → 回滚占位，不留幽灵锁（rollback 已处理的不会重复）。
+      if (!triggerSent && panelUpdates.get(panelId) === state) {
+        panelUpdates.delete(panelId);
+        await deletePanelUpdateRecord(panelId).catch(() => {});
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * 状态机推进（前端轮询驱动，惰性执行；无定时器）：
+   * 每次调用最多一轮 = 一次辅助状态查询（可选）+ 一次恢复探测 + 一次版本重查（≤3 个面板请求）。
+   * 阶段：starting → triggered/executing → restarting → verifying → done；10 分钟 deadline（A3）注入时钟可测。
+   * 成功与否只看「探测恢复后的版本比对」；panel_failed 只在面板显式报告失败时提前终态；
+   * version_unchanged 受最短等待宽限约束（ST-10）。
+   */
+  async function advancePanelUpdate(panelId, state) {
+    if (!state || state.status === 'done') return;
+    const panel = await store.getPanel(panelId);
+    if (!panel) {
+      // 面板已不存在：丢弃状态（读路径同样处理，ST-01 幽灵状态）。
+      panelUpdates.delete(panelId);
+      await deletePanelUpdateRecord(panelId);
+      return;
+    }
+    if (panelUpdates.get(panelId) !== state) return; // SR-N05：状态归属已变更（新一轮已登记），旧状态不再推进
+    const elapsed = elapsedOfPanelUpdate(state);
+    if (elapsed >= PANEL_UPDATE_TIMEOUT_MS) {
+      finalizePanelUpdate(panel, state, 'timeout');
+      return;
+    }
+    let client = null;
+    try {
+      const creds = await credentialsFor(panel);
+      client = clientFor(panel, creds);
+    } catch (error) {
+      // 凭据缺失等无法推进：保持当前阶段，等待超时兜底（不误判失败）。
+      log('warn', 'panel update advance skipped', { panelId, category: normalizeError(error).code });
+      return;
+    }
+
+    // 1) 辅助状态查询（有 runId 才查）：只记录面板自报结论，是否终态统一在探测之后判定——
+    //    面板「显式报告失败」且仍可达（未重启）→ panel_failed（AC-04.1）；若正在重启（不可达）则等恢复后按版本判定，
+    //    避免把「失败后重启」误收尾。其余（不可用/丢失/形态不符/零值）不作判据（ST-11 / SR-N06）。
+    let auxRunning = false;
+    let auxFinished = false;
+    let auxFailed = false;
+    let auxMessage = '';
+    if (state.runId) {
+      try {
+        const status = await client.getUpdateStatus(state.runId);
+        auxRunning = status.running === true;
+        auxFinished = status.finished === true;
+        auxFailed = status.failed === true;
+        auxMessage = status.message || '';
+      } catch {
+        auxRunning = false;
+        auxFinished = false;
+        auxFailed = false;
+      }
+    }
+
+    // 2) 恢复探测：/server/status 不可达 → 重启窗口，等待恢复（PU-033；不按普通离线报错）。
+    let statusVersion = null;
+    try {
+      const status = await client.getStatus();
+      const rawVersion = status ? String(status.panelVersion || status.version || '').trim() : '';
+      // SR-N01：/server/status 自报版本先过白名单；不合规但存在时只作截断比较值（不会等于目标，按版本未变处理）。
+      statusVersion = rawVersion ? sanitizeVersionText(rawVersion) || rawVersion.slice(0, 32) : null;
+    } catch {
+      statusVersion = null;
+    }
+    if (!statusVersion) {
+      state.observedDown = true;
+      if (state.phase !== 'restarting') {
+        state.phase = 'restarting';
+        void persistPanelUpdate(state);
+      }
+      return;
+    }
+
+    // 3) 面板已响应且版本已等于目标 → 成功（任何时候成立；版本重查是唯一成功判据）。
+    if (versionEquals(statusVersion, state.targetVersion)) {
+      state.phase = 'verifying';
+      finalizePanelUpdate(panel, state, 'success');
+      return;
+    }
+
+    // 4) 面板可达且显式报告任务失败（未重启、版本未变）→ panel_failed（AC-04.1，真实形态 state:"failed"+exitCode）。
+    if (auxFailed) {
+      finalizePanelUpdate(panel, state, 'panel_failed', {
+        panelMessage: auxMessage || '面板未提供原因',
+      });
+      return;
+    }
+
+    // 5) 版本未变：面板仍自报执行中 → 继续轮询（R2：真实形态 running/pending 继续轮询）。
+    if (auxRunning) {
+      if (state.phase !== 'executing') {
+        state.phase = 'executing';
+        void persistPanelUpdate(state);
+      }
+      return;
+    }
+
+    // 6) 辅助状态首次报告「结束」：再等一轮回探才允许判未生效（SR-N06 b：防「先报 finished、后异步重启」）。
+    if (auxFinished && !state.auxFinishedSeen) {
+      state.auxFinishedSeen = true;
+      if (state.phase !== 'executing') {
+        state.phase = 'executing';
+      }
+      void persistPanelUpdate(state);
+      return;
+    }
+
+    // 7) 其余：须满足宽限条件（已过最短等待，或辅助状态已确认结束）才允许判 version_unchanged（ST-10/SR-03）。
+    if (!(auxFinished || elapsed >= PANEL_UPDATE_MIN_WAIT_MS)) {
+      if (state.phase !== 'executing') {
+        state.phase = 'executing';
+        void persistPanelUpdate(state);
+      }
+      return;
+    }
+
+    // 8) 宽限已过：重查版本作为唯一成功判据（PU-041；PU-080 版本 ≠ 目标 → version_unchanged）。
+    state.phase = 'verifying';
+    let currentVersion = statusVersion;
+    try {
+      const info = await client.getPanelUpdateInfo();
+      if (info.currentVersion) currentVersion = info.currentVersion;
+    } catch {
+      // 版本重查失败：退回 /server/status 自报版本。
+    }
+    if (versionEquals(currentVersion, state.targetVersion)) {
+      finalizePanelUpdate(panel, state, 'success');
+    } else {
+      finalizePanelUpdate(panel, state, 'version_unchanged');
+    }
+  }
+
+  /** ST-13/SR-05：同一面板并发状态查询合并为同一 Promise（在途互斥），不叠加面板请求。 */
+  function advancePanelUpdateOnce(panelId, state) {
+    const existing = inFlightUpdateAdvances.get(panelId);
+    if (existing) return existing;
+    const promise = advancePanelUpdate(panelId, state)
+      .catch((error) => {
+        log('warn', 'panel update advance failed', { panelId, category: normalizeError(error).code });
+      })
+      .finally(() => {
+        if (inFlightUpdateAdvances.get(panelId) === promise) inFlightUpdateAdvances.delete(panelId);
+      });
+    inFlightUpdateAdvances.set(panelId, promise);
+    return promise;
+  }
+
+  /** 轮询入口：返回当前状态（无状态时 active:false / known:false）；活动更新时推进一轮（并发合并）。 */
+  async function getPanelUpdateStatus(panelId) {
+    const state = panelUpdates.get(panelId);
+    if (!state) return { panelId, active: false, known: false };
+    if (state.status !== 'done') {
+      if (isPanelUpdateExpired(state)) await settleExpiredPanelUpdate(panelId);
+      else await advancePanelUpdateOnce(panelId, state);
+    }
+    return publicUpdateState(state) || { panelId, active: false, known: false };
   }
 
   // ---------- 同步与映射 ----------
@@ -1221,6 +1820,8 @@ export function createService(options) {
 
   async function doSyncPanel(panelId, { reason = 'manual' } = {}) {
     const panel = await requirePanel(panelId);
+    // 更新窗口互斥（AC-05）：手动立即同步直接拒绝（UI 已置灰）；批量/定时同步由 syncAll 跳过并标注。
+    ensurePanelNotUpdating(panelId);
     try {
       const creds = await credentialsFor(panel);
       const client = clientFor(panel, creds);
@@ -1304,6 +1905,18 @@ export function createService(options) {
         cursor += 1;
         if (index >= panels.length) return;
         const panel = panels[index];
+        // 更新窗口守卫（AC-05，手动与定时共用本分支，PU-074）：跳过更新中面板，标注「面板更新中」，不计为失败。
+        if (activeUpdateOf(panel.id)) {
+          results.push({
+            panelId: panel.id,
+            name: panel.name,
+            ok: true,
+            skipped: true,
+            skipReason: 'panel_updating',
+            note: '面板更新中，已跳过本轮同步',
+          });
+          continue;
+        }
         try {
           const result = await syncPanel(panel.id, { reason });
           results.push({
@@ -1322,6 +1935,7 @@ export function createService(options) {
             panelId: panel.id,
             name: panel.name,
             ok: false,
+            skipped: apiErr.code === 'panel_updating',
             error: { code: apiErr.code, message: apiErr.message },
           });
         }
@@ -1331,7 +1945,8 @@ export function createService(options) {
     results.sort((a, b) => a.panelId.localeCompare(b.panelId));
     return {
       results,
-      synced: results.filter((item) => item.ok).length,
+      synced: results.filter((item) => item.ok && !item.skipped).length,
+      skipped: results.filter((item) => item.skipped).length,
       failed: results.filter((item) => !item.ok).length,
     };
   }
@@ -1372,6 +1987,7 @@ export function createService(options) {
    */
   async function subscribeClient(panelId, emailKey, body = {}) {
     const panel = await requirePanel(panelId);
+    ensurePanelNotUpdating(panelId);
     const panelMode = panelModeOf(panel);
     if (panelMode === null) {
       throw new ApiError(422, 'mode_invalid', CONTENT_ERRORS.mode_invalid);
@@ -1739,6 +2355,7 @@ export function createService(options) {
     const panelId = typeof body.panelId === 'string' ? body.panelId : '';
     if (!panelId) throw validationError('缺少面板', [{ field: 'panelId', message: '请选择面板' }]);
     const panel = await requirePanel(panelId);
+    ensurePanelNotUpdating(panelId);
     const createBody = buildClientCreateBodyV3(body);
     const email = createBody.email;
     const inboundIds = parseInboundIds(body.inboundIds);
@@ -1833,6 +2450,7 @@ export function createService(options) {
   async function updateClient(panelId, emailKey, body) {
     if (!isPlainObject(body)) throw badRequest('请求体必须是对象');
     const panel = await requirePanel(panelId);
+    ensurePanelNotUpdating(panelId);
     const cache = getPanelCache(panelId);
     const existing = cache?.snapshot?.clients?.find((item) => item.emailKey === emailKey);
     if (!existing) throw notFound('客户端不存在或尚无同步缓存，请先同步面板');
@@ -1977,6 +2595,7 @@ export function createService(options) {
 
   async function deleteClient(panelId, emailKey, { deleteSubscription = false } = {}) {
     const panel = await requirePanel(panelId);
+    ensurePanelNotUpdating(panelId);
     const cache = getPanelCache(panelId);
     const existing = cache?.snapshot?.clients?.find((item) => item.emailKey === emailKey);
     if (!existing) throw notFound('客户端不存在或尚无同步缓存，请先同步面板');
@@ -2055,6 +2674,7 @@ export function createService(options) {
 
   async function deleteClientMapping(panelId, emailKey, { deleteSubscription = false } = {}) {
     const panel = await requirePanel(panelId);
+    ensurePanelNotUpdating(panelId);
     const mapping = await store.getMapping(panelId, emailKey);
     if (!mapping) throw notFound('订阅映射不存在');
     let subscriptionAction = 'none';
@@ -2076,6 +2696,7 @@ export function createService(options) {
 
   async function resetClientTraffic(panelId, emailKey) {
     const panel = await requirePanel(panelId);
+    ensurePanelNotUpdating(panelId);
     const cache = getPanelCache(panelId);
     const existing = cache?.snapshot?.clients?.find((item) => item.emailKey === emailKey);
     if (!existing) throw notFound('客户端不存在或尚无同步缓存，请先同步面板');
@@ -2103,6 +2724,7 @@ export function createService(options) {
     const panelId = typeof body.panelId === 'string' ? body.panelId : '';
     if (!panelId) throw validationError('缺少面板', [{ field: 'panelId', message: '请选择面板' }]);
     const panel = await requirePanel(panelId);
+    ensurePanelNotUpdating(panelId);
     const payload = buildNodePayload(body.type, body);
     const creds = await credentialsFor(panel);
     const client = clientFor(panel, creds);
@@ -2136,6 +2758,7 @@ export function createService(options) {
   async function updateNode(panelId, inboundId, body) {
     if (!isPlainObject(body)) throw badRequest('请求体必须是对象');
     const panel = await requirePanel(panelId);
+    ensurePanelNotUpdating(panelId);
     const id = parseInboundId(inboundId);
     const creds = await credentialsFor(panel);
     const client = clientFor(panel, creds);
@@ -2174,6 +2797,7 @@ export function createService(options) {
       throw validationError('启用状态无效', [{ field: 'enable', message: 'enable 必须是布尔值' }]);
     }
     const panel = await requirePanel(panelId);
+    ensurePanelNotUpdating(panelId);
     const id = parseInboundId(inboundId);
     const creds = await credentialsFor(panel);
     const client = clientFor(panel, creds);
@@ -2194,6 +2818,7 @@ export function createService(options) {
 
   async function deleteNode(panelId, inboundId, { force = false } = {}) {
     const panel = await requirePanel(panelId);
+    ensurePanelNotUpdating(panelId);
     const id = parseInboundId(inboundId);
     const creds = await credentialsFor(panel);
     const client = clientFor(panel, creds);
@@ -2308,7 +2933,24 @@ export function createService(options) {
   }
 
   async function getMeta() {
-    const panels = await store.listPanels();
+    const listed = await store.listPanels();
+    // 返工 R1（ST-12/SR-04、ST-01）：读路径惰性收尾过期更新状态（无人轮询 / 会话恢复时直接判超时）；
+    // 面板已不存在的状态丢弃并清理持久化记录（不留幽灵锁）。收尾后重读面板列表以反映离线标记。
+    const knownIds = new Set(listed.map((panel) => panel.id));
+    let settled = false;
+    for (const id of [...panelUpdates.keys()]) {
+      if (!knownIds.has(id)) {
+        panelUpdates.delete(id);
+        void deletePanelUpdateRecord(id);
+        continue;
+      }
+      const state = panelUpdates.get(id);
+      if (isActivePanelUpdate(state) && isPanelUpdateExpired(state)) {
+        await settleExpiredPanelUpdate(id);
+        settled = true;
+      }
+    }
+    const panels = settled ? await store.listPanels() : listed;
     let online = 0;
     let clientsTotal = 0;
     let clientsEnabled = 0;
@@ -2368,6 +3010,7 @@ export function createService(options) {
       lastSyncAt,
       subscriptionContentWritable: SUBSCRIPTION_CONTENT_WRITABLE,
       limitation: '',
+      panelUpdates: [...panelUpdates.values()].map((state) => publicUpdateState(state)).filter(Boolean),
     };
   }
 
@@ -2386,6 +3029,16 @@ export function createService(options) {
       if (parts.length === 3 && parts[2] === 'test' && method === 'POST') return testPanel(parts[1]);
       if (parts.length === 3 && parts[2] === 'sync' && method === 'POST') {
         return syncPanel(parts[1], { reason: 'manual' });
+      }
+      // 面板更新（0.5.0）：只读检查 / 触发（确认后） / 状态轮询（AC-01～AC-04）
+      if (parts.length === 4 && parts[2] === 'update' && parts[3] === 'check' && method === 'POST') {
+        return checkPanelUpdate(parts[1]);
+      }
+      if (parts.length === 4 && parts[2] === 'update' && parts[3] === 'start' && method === 'POST') {
+        return startPanelUpdate(parts[1]);
+      }
+      if (parts.length === 4 && parts[2] === 'update' && parts[3] === 'status' && method === 'GET') {
+        return getPanelUpdateStatus(parts[1]);
       }
     }
     if (parts[0] === 'sync' && parts.length === 1 && method === 'POST') {

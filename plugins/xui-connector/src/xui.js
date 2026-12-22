@@ -559,6 +559,52 @@ function redactPanelMessage(msg) {
   return text;
 }
 
+/**
+ * 面板自报版本串收敛（返工 R1 ST-06/SR-06；R2 SR-N01 扩展到全部来源）：形如 v3.11.0 / 3.11.0 /
+ * v3.11.0-beta.1，≤32 字符；不合规返回 null。返回值统一去掉前导 v（真实面板 latestVersion 带 v 前缀而
+ * currentVersion 不带，展示层再统一加 v，避免「vv3.12.0」）。
+ * 所有面板自报版本入口（getPanelUpdateInfo、/server/status 回退、testConnection）都必须经过本函数。
+ */
+const VERSION_TEXT_PATTERN = /^v?\d{1,4}(?:\.\d{1,4}){0,3}[A-Za-z0-9.+_-]{0,24}$/;
+
+export function sanitizeVersionText(value) {
+  const text =
+    typeof value === 'number' && Number.isFinite(value)
+      ? String(value)
+      : typeof value === 'string'
+        ? value.trim()
+        : '';
+  if (!text || text.length > 32 || !VERSION_TEXT_PATTERN.test(text)) return null;
+  return text.replace(/^v/i, '');
+}
+
+function pickVersionField(obj, keys) {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+  for (const key of keys) {
+    const version = sanitizeVersionText(obj[key]);
+    if (version) return version;
+  }
+  return null;
+}
+
+/** 展示用版本标签：去重前导 v 后统一加 v（面板记录 version 可能为 v3.11.0 / 3.11.0）。 */
+export function versionLabel(value, fallback = '?') {
+  const text = String(value ?? '').trim().replace(/^v+/i, '');
+  return text ? `v${text}` : fallback;
+}
+
+/** 版本比较用归一化：去前导 v、去空白、小写（3x-ui 版本形如 v3.11.0 / 3.11.0）。 */
+export function normalizeVersionText(value) {
+  const text = String(value ?? '').trim();
+  return text ? text.replace(/^v/i, '').toLowerCase() : '';
+}
+
+export function versionEquals(a, b) {
+  const left = normalizeVersionText(a);
+  const right = normalizeVersionText(b);
+  return Boolean(left) && Boolean(right) && left === right;
+}
+
 export function createXuiClient({
   baseUrl,
   subscriptionBaseUrl = '',
@@ -828,7 +874,8 @@ export function createXuiClient({
       const version =
         (status.ok && (status.json?.obj?.panelVersion || status.json?.obj?.version)) ||
         null;
-      session.version = version ? String(version) : null;
+      // SR-N01：/server/status 自报版本过同一白名单（否则为 null，不得把未收敛字符串回退给检查结果）。
+      session.version = sanitizeVersionText(version);
       return {
         ok: true,
         version: session.version,
@@ -889,6 +936,138 @@ export function createXuiClient({
 
     async getFlavor() {
       return detectFlavor();
+    },
+
+    /**
+     * 3.x `GET /panel/api/server/getPanelUpdateInfo`（只读）：当前版本 + 官方最新版本。
+     * 响应字段以真实实例抓取为准（RE-2 回填），此处按 obj 对象宽松提取常见字段名；
+     * 未返回最新版本 → 「面板获取最新版本失败」（AC-01 分类）。
+     */
+    async getPanelUpdateInfo() {
+      const res = await call('GET', '/panel/api/server/getPanelUpdateInfo');
+      const obj = res?.obj;
+      const currentVersion = pickVersionField(obj, [
+        'currentVersion',
+        'current_version',
+        'version',
+        'current',
+      ]);
+      const latestVersion = pickVersionField(obj, [
+        'latestVersion',
+        'latest_version',
+        'newVersion',
+        'latest',
+        'targetVersion',
+        'target_version',
+      ]);
+      if (!latestVersion) {
+        throw upstreamError('update_info_invalid', '面板获取最新版本失败');
+      }
+      const current = currentVersion || sanitizeVersionText(session.version) || null;
+      return {
+        currentVersion: current,
+        latestVersion,
+        hasUpdate: !versionEquals(current, latestVersion),
+      };
+    },
+
+    /**
+     * 3.x `POST /panel/api/server/updatePanel`：表单编码端点，无参数时也发送空表单体
+     * （部分 Go 路由依赖 content-type 解析空表单）。触发官方 update.sh 下载安装并重启面板服务。
+     * 只负责触发与 runId 提取；成功与否由服务层「恢复后重查版本」判定。
+     */
+    async updatePanel() {
+      await sessionForRequest(true);
+      const headers = { ...authHeaders(true), 'content-type': 'application/x-www-form-urlencoded' };
+      const res = await sendHttp('POST', '/panel/api/server/updatePanel', { headers, body: '' });
+      let json = null;
+      try {
+        json = res.text ? JSON.parse(res.text) : null;
+      } catch {
+        json = null;
+      }
+      if (res.status === 401 || res.status === 403) {
+        throw new ApiError(401, 'auth_failed', '面板认证失败，请检查凭据');
+      }
+      if (res.status === 404) {
+        throw new ApiError(404, 'not_found', '面板接口不存在或地址路径有误');
+      }
+      if (res.status >= 400) {
+        throw upstreamError('panel_unavailable', '面板服务暂时不可用');
+      }
+      if (!json || typeof json !== 'object') {
+        // SR-N02：HTTP<400 但响应不是 JSON（空体、网关页、重定向后的 HTML）——无法判断面板是否已执行更新，
+        // 不得当作「面板明确拒绝」回滚占位（否则用户可立即再点形成双触发）；按结果未知进入「结果待确认」。
+        throw upstreamError('invalid_response', '面板返回了无法解析的响应');
+      }
+      if (json.success === false) {
+        const msg = redactPanelMessage(json.msg || '');
+        if (msg === '__AUTH__') throw new ApiError(401, 'auth_failed', '面板认证失败，请检查凭据');
+        throw upstreamError('panel_rejected', msg || '面板拒绝更新请求');
+      }
+      if (json.success !== true) {
+        // 缺少 success 字段：同样不可判，走待确认（RE-2 已证实真实成功响应为 success:true，此处仅防御其它形态）。
+        throw upstreamError('invalid_response', '面板返回了无法确认的响应');
+      }
+      const obj = json.obj;
+      let runId = null;
+      if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+        runId = typeof obj.runId === 'string' && obj.runId.trim() ? obj.runId.trim() : null;
+        if (!runId && typeof obj.id === 'string' && obj.id.trim()) runId = obj.id.trim();
+      } else if (typeof obj === 'string' && obj.trim()) {
+        runId = obj.trim();
+      }
+      return { runId };
+    },
+
+    /**
+     * 3.x `GET /panel/api/server/getUpdateStatus`（按 runId 查询，面板内存态，重启后丢失）。
+     * 仅作辅助展示。返工 R2 按 RE-2 真实形态回填：
+     *   {"success":true,"obj":{"runId":"…","state":"failed","exitCode":2,"finishedAt":1797929387}}
+     * - state ∈ {failed, error} → 面板显式报告失败（AC-04.1）；`expired` 仅在带非零 exitCode（任务确实跑过并以失败退出）时
+     *   才算失败——无 exitCode 的 expired 可能是重启后记录过期的内存态残留，按不可判处理（04-test / SR-N06）；
+     * - state ∈ {running, pending, started, …} → 仍在执行，继续轮询；
+     * - finishedAt > 0 / finished / done / isDone → 任务完结标记；
+     * - 兼容旧假设字段（running/isRunning/finished/done/isDone/success/error/status/message/progress）；
+     * - 零值对象、未知形态一律「不可判」，交由恢复探测与最短等待收尾（ST-11）。
+     */
+    async getUpdateStatus(runId) {
+      const suffix = runId ? `?runId=${encodeURIComponent(String(runId))}` : '';
+      const res = await call('GET', `/panel/api/server/getUpdateStatus${suffix}`);
+      const obj = res?.obj;
+      let running = false;
+      let finished = false;
+      let failed = false;
+      let message = '';
+      if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+        const stateText = String(obj.state || obj.status || '').toLowerCase();
+        const exitCode = Number.isFinite(Number(obj.exitCode)) ? Number(obj.exitCode) : null;
+        running =
+          ['running', 'pending', 'started', 'queued', 'downloading', 'installing', 'in_progress'].includes(stateText)
+          || obj.running === true
+          || obj.isRunning === true;
+        const finishedAt = Number(obj.finishedAt);
+        finished =
+          (Number.isFinite(finishedAt) && finishedAt > 0)
+          || obj.finished === true
+          || obj.done === true
+          || obj.isDone === true
+          || ['finished', 'done', 'completed', 'success', 'succeeded'].includes(stateText);
+        const errorText = typeof obj.error === 'string' ? obj.error.trim() : '';
+        failed =
+          !running
+          && (['failed', 'error'].includes(stateText)
+            || (stateText === 'expired' && exitCode !== null && exitCode !== 0)
+            || (obj.success === false && (finished || errorText !== '')));
+        const parts = [];
+        if (exitCode !== null && exitCode !== 0) parts.push(`exit code ${exitCode}`);
+        const detail = sanitizeText(obj.msg || obj.message || obj.error || obj.progress || '', 120);
+        if (detail) parts.push(detail);
+        message = parts.join('；');
+      } else if (typeof obj === 'string' && obj.trim()) {
+        message = sanitizeText(obj, 120);
+      }
+      return { running, finished, failed, message };
     },
 
     async addClientV3(client, inboundIds) {
