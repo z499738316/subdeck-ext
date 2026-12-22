@@ -541,6 +541,22 @@ function metricOf(entry, { ratio = false, fractionDomain = false } = {}) {
   };
 }
 
+/**
+ * 模型分列序列（A-23，0.2.1）：条目的 totalTokensUsage 数组 → 每元素经 finiteInteger 校验后的数组；
+ * 数组非数组 / 空 / 任一元素非法 → null（该模型不参与桶求和，与其他模型的求和不受影响）。
+ * 返回值长度 = 原数组长度（缺位补齐由调用方按桶下标处理）。
+ */
+function sumCountArraySeries(raw) {
+  if (!Array.isArray(raw) || raw.length === 0) return null;
+  const out = [];
+  for (const item of raw) {
+    const value = finiteInteger(item, { min: 0 });
+    if (value === null) return null;
+    out.push(value);
+  }
+  return out;
+}
+
 /** 模型名（T-22）：modelName → modelCode 回退；≤128、去控制字符；两者皆无 → null（该条目不显示）。 */
 function modelNameOf(item) {
   for (const candidate of [item.modelName, item.modelCode]) {
@@ -555,7 +571,9 @@ function modelNameOf(item) {
  * - MODEL：granularity（只认 HOUR/DAY，其余 null 不画分桶图）、metrics 4 项直取（不自算；比率 value 与 trend
  *   按整响应证据从真实 0–1 量纲归一到 0–100，见 isFractionRatioDomain）、
  *   models（三段数组求和 + totalTokensUsage 求和、按 total 降序、名称 modelName→modelCode）、
- *   buckets（periodTypes + totalTokensUsage 按最短取值、未知值按非高峰；at = 窗口起点 + granularity × 桶序号，A-21）。
+ *   buckets（A-23，0.2.1：合计 = 各模型 totalTokensUsage 同下标求和、桶数以 periodTypes 长度为准，模型数组
+ *   短 / 缺按 0 补齐；仅当没有任何模型带分列数组时回退顶层 totalTokensUsage 键（按最短取值的兼容形态）；
+ *   periodTypes 只认 PEAK/OFF_PEAK（未知按非高峰）；at = 窗口起点 + granularity × 桶序号，A-21）。
  * - MCP：totalCalls（totalUsage.totalMcpCalls 直取）、items（mcpCallCount 求和 + 占比分母 totalMcpCalls、降序、
  *   名称回退链按区服）。
  * - 超上限截断并标记 truncated（页面提示「数据较多，仅显示前 N 项」）。
@@ -619,6 +637,9 @@ export function normalizeUsageDetailResponse(data, { usageType, region = 'cn', s
 
   const rawModels = Array.isArray(section.modelDataList) ? section.modelDataList : [];
   const models = [];
+  // A-23（0.2.1）：与本条目「按模型」展示同源的分列序列（totalTokensUsage 按桶），供趋势桶求和；
+  // 在同一循环内收集（过滤 / 截断后下标与 rawModels 不再对应，不能事后按下标取）。数组非法 / 空 → null（不参与求和）。
+  const modelSeriesList = [];
   const truncatedModels = rawModels.length > MAX_DETAIL_MODELS;
   for (const item of rawModels.slice(0, MAX_DETAIL_MODELS)) {
     if (!isPlainObject(item) || hasDangerousKey(item)) continue;
@@ -630,25 +651,57 @@ export function normalizeUsageDetailResponse(data, { usageType, region = 'cn', s
     const total = sumCountArray(item.totalTokensUsage);
     if (cached === null && uncached === null && output === null && total === null) continue;
     models.push({ name, cached, uncached, output, total });
+    modelSeriesList.push(sumCountArraySeries(item.totalTokensUsage));
   }
   models.sort((a, b) => (b.total ?? -1) - (a.total ?? -1) || a.name.localeCompare(b.name));
-
-  // 分桶趋势（P1 / AC-14）：periodTypes 只认 PEAK/OFF_PEAK（未知按非高峰）；两数组按最短取值、多余丢弃。
+  // 分桶趋势（P1 / AC-14 / A-23，0.2.1 修复）：
+  // 合计 = 各模型 totalTokensUsage[bucket] 按同下标求和（与「按模型」图同源、两图总数自洽）；桶数以
+  // periodTypes 长度为准（上限 MAX_BUCKETS，超出截断并标记）：某模型数组较短 / 为空 / 缺失时缺位按 0，
+  // 不因此截断或整图消失，模型数组超出桶数的部分丢弃。仅当没有任何模型带可用 totalTokensUsage 序列时
+  // 才回退顶层 totalTokensUsage 键（0.2.0 的按最短取值，兼容形态）；两者皆无 → buckets=null。
+  // periodTypes 只认 PEAK/OFF_PEAK（未知值按非高峰）。脏值沿用桶级规则：tokens=0、valid=false，不产生 NaN。
   const periodTypes = Array.isArray(section.periodTypes) ? section.periodTypes : null;
-  const bucketValues = Array.isArray(section.totalTokensUsage) ? section.totalTokensUsage : null;
+  const bucketSource = Array.isArray(section.totalTokensUsage) ? section.totalTokensUsage : null;
+  const modelSeries = modelSeriesList.filter((series) => series !== null); // 序列非法 / 空的模型不参与求和（与其「按模型」合计 = — 一致）
   let buckets = null;
-  if (periodTypes && bucketValues && granularity && granularityHint !== false) {
-    const length = Math.min(periodTypes.length, bucketValues.length, MAX_BUCKETS);
-    const totalLength = Math.min(periodTypes.length, bucketValues.length);
-    if (length > 0) {
+  if (periodTypes && granularity && granularityHint !== false && (modelSeries.length > 0 || bucketSource)) {
+    const length = Math.min(periodTypes.length, MAX_BUCKETS);
+    const topLength = bucketSource ? Math.min(periodTypes.length, bucketSource.length, MAX_BUCKETS) : 0;
+    const itemCount = modelSeries.length > 0 ? length : topLength;
+    // 截断标记：按模型求和时桶数以 periodTypes 为准；顶层键兼容形态沿用「按最短取值」的判定
+    const totalLength = modelSeries.length > 0 ? periodTypes.length : Math.min(periodTypes.length, bucketSource ? bucketSource.length : 0);
+    if (itemCount > 0) {
       const stepMs = granularity === 'DAY' ? 86_400_000 : 3_600_000;
       const items = [];
-      for (let index = 0; index < length; index += 1) {
-        const tokens = finiteInteger(bucketValues[index], { min: 0 });
+      for (let index = 0; index < itemCount; index += 1) {
+        let tokens;
+        let valid;
+        if (modelSeries.length > 0) {
+          // 按模型同下标求和；缺位按 0（数组较短 / 为空 / 缺失的模型不贡献该桶）；求和超安全整数 → 视为无效桶
+          let sum = 0;
+          let hasValue = false;
+          let overflow = false;
+          for (const series of modelSeries) {
+            const value = series[index];
+            if (value === undefined) continue;
+            sum += value;
+            hasValue = true;
+            if (!Number.isSafeInteger(sum)) {
+              overflow = true;
+              break;
+            }
+          }
+          valid = hasValue && !overflow;
+          tokens = valid ? sum : null;
+        } else {
+          const parsed = finiteInteger(bucketSource[index], { min: 0 });
+          tokens = parsed;
+          valid = parsed !== null;
+        }
         items.push({
           at: startMs !== undefined && Number.isFinite(startMs) ? startMs + index * stepMs : null,
           tokens: tokens ?? 0,
-          valid: tokens !== null,
+          valid,
           peak: periodTypes[index] === 'PEAK',
         });
       }

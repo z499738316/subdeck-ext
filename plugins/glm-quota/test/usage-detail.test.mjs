@@ -58,6 +58,13 @@ test('T-68 4 个指标：计数类 value 原值直取（字符串数值一次严
   assert.deepEqual(metrics.cacheHitRate.trend, { direction: 'up', percent: 0.9 }); // '0.0086' → 0.86 → ↑0.9%（旧实现误判「持平」）
   assert.equal(metrics.offPeakUsageRate.value, 85.7); // '0.8570'
   assert.deepEqual(metrics.offPeakUsageRate.trend, { direction: 'down', percent: 0.1 }); // '-0.0011' → -0.11 → ↓0.1%
+  // A-23（0.2.1 / DEF-1）：真实形状无顶层合计键 → 趋势桶 = 各模型 totalTokensUsage 同下标求和（缺位按 0）
+  const buckets = model.buckets.items;
+  assert.equal(buckets.length, 4); // 桶数 = periodTypes 长度（模型数组较短不截断）
+  assert.deepEqual(buckets.map((bucket) => bucket.tokens), [1_170_016_000, 60_200_000, 0, 0]);
+  assert.deepEqual(buckets.map((bucket) => bucket.valid), [true, true, false, false]); // 后两桶全部模型缺位 → valid=false
+  assert.deepEqual(buckets.map((bucket) => bucket.peak), [false, true, false, false]); // WEIRD → 非高峰
+  assert.equal(model.buckets.truncated, undefined);
   harness.service.deactivate();
 });
 
@@ -327,13 +334,13 @@ test('T-70 占比分母缺失 / 0 → share null（页面不显示占比）；�
   harness.service.deactivate();
 });
 
-test('T-71 容错：数组长度与 periodTypes 不一致 → 按最短取值；未知 periodTypes → 非高峰；超上限截断 + 提示标记', async () => {
+test('T-71 兼容形态（仅顶层合计键）：数组长度与 periodTypes 不一致 → 按最短取值；未知 periodTypes → 非高峰；超上限截断 + 提示标记', async () => {
   const harness = await harnessWith({
     detailModel: jsonResponse(usageDetailBody('MODEL', {
       data: {
         modelUsage: {
           periodTypes: ['PEAK', 'OFF_PEAK', 'WEIRD', 'PEAK'], // 4 项
-          totalTokensUsage: [10, 20, 30], // 3 项 → 按最短 3 取
+          totalTokensUsage: [10, 20, 30], // 3 项 → 按最短 3 取（顶层键为 A-23 的回退兼容形态）
           modelDataList: [],
         },
       },
@@ -351,7 +358,7 @@ test('T-71 容错：数组长度与 periodTypes 不一致 → 按最短取值；
       data: {
         modelUsage: {
           periodTypes: Array.from({ length: 120 }, (_, i) => (i % 2 ? 'OFF_PEAK' : 'PEAK')),
-          totalTokensUsage: Array.from({ length: 120 }, (_, i) => i),
+          totalTokensUsage: Array.from({ length: 120 }, (_, i) => i), // 顶层键兼容形态（A-23 回退）
           modelDataList: [],
         },
       },
@@ -428,6 +435,7 @@ test('T-75 分桶横轴推算（A-21）：at = 窗口起点 + granularity × 桶
   assert.equal(buckets[3].at, START3 + 3 * 3_600_000);
   harness.service.deactivate();
   // DAY 粒度（T-77）：步长 1 天
+  // 顶层键兼容形态（A-23 回退）
   const dayHarness = await harnessWith({
     detailModel: jsonResponse(usageDetailBody('MODEL', { data: { granularity: 'DAY', modelUsage: { periodTypes: ['OFF_PEAK', 'PEAK'], totalTokensUsage: [10, 20], modelDataList: [] } } })),
   });
@@ -440,8 +448,120 @@ test('T-75 分桶横轴推算（A-21）：at = 窗口起点 + granularity × 桶
   dayHarness.service.deactivate();
 });
 
+test('A-23（0.2.1 / AC-21）趋势桶取数顺序：按模型求和优先；顶层键为回退；两者皆无 → buckets=null（四指标 / 按模型 / MCP 不受影响）', async () => {
+  const metricOf = async (harness) => {
+    const { data } = await refresh(harness.service);
+    const block = data.summary.blocks.detailModel;
+    return { buckets: block.buckets, models: block.models, metrics: block.metrics, mcp: data.summary.blocks.detailMcp };
+  };
+  // 两者都有 → 以求和为准（顶层键被忽略）
+  const both = await metricOf(await harnessWith({
+    detailModel: jsonResponse(usageDetailBody('MODEL', { data: { granularity: 'HOUR', modelUsage: {
+      periodTypes: ['OFF_PEAK', 'PEAK'],
+      totalTokensUsage: [10, 20],
+      modelDataList: [{ modelCode: 'a', totalTokensUsage: [1, 2] }],
+    } } })),
+  }));
+  assert.deepEqual(both.buckets.items.map((bucket) => bucket.tokens), [1, 2]);
+  assert.equal(both.models.length, 1);
+  assert.equal(both.mcp.state, 'ok');
+  both.harness?.deactivate?.();
+  // 真实形状：2 模型、其一数组较短（缺位按 0，不截断）
+  const realShape = await metricOf(await harnessWith({
+    detailModel: jsonResponse(usageDetailBody('MODEL', { data: { granularity: 'HOUR', modelUsage: {
+      periodTypes: ['OFF_PEAK', 'PEAK', 'OFF_PEAK', 'PEAK'],
+      modelDataList: [
+        { modelCode: 'a', modelName: 'A', totalTokensUsage: [10, 20, 30, 40] },
+        { modelCode: 'b', totalTokensUsage: [1, 2] }, // 短数组：桶 2、3 缺位按 0
+      ],
+    } } })),
+  }));
+  assert.equal(realShape.buckets.items.length, 4); // 桶数 = periodTypes 长度
+  assert.deepEqual(realShape.buckets.items.map((bucket) => bucket.tokens), [11, 22, 30, 40]);
+  assert.deepEqual(realShape.buckets.items.map((bucket) => bucket.peak), [false, true, false, true]);
+  realShape.harness?.deactivate?.();
+  // 仅顶层键 → 回退（按最短取值）
+  const topOnly = await metricOf(await harnessWith({
+    detailModel: jsonResponse(usageDetailBody('MODEL', { data: { granularity: 'HOUR', modelUsage: {
+      periodTypes: ['OFF_PEAK', 'PEAK'],
+      totalTokensUsage: [10, 20],
+      modelDataList: [{ modelCode: 'a' }], // 无 totalTokensUsage 分列
+    } } })),
+  }));
+  assert.deepEqual(topOnly.buckets.items.map((bucket) => bucket.tokens), [10, 20]);
+  topOnly.harness?.deactivate?.();
+  // 两者皆无（模型有三分列、但无 totalTokensUsage 分列）→ buckets=null；四指标 / 按模型 / MCP 不受影响
+  const none = await metricOf(await harnessWith({
+    detailModel: jsonResponse(usageDetailBody('MODEL', { data: { granularity: 'HOUR', modelUsage: {
+      periodTypes: ['OFF_PEAK', 'PEAK'],
+      modelDataList: [{ modelCode: 'a', cachedInputTokensUsage: [1] }],
+    } } })),
+  }));
+  assert.equal(none.buckets, null);
+  assert.equal(none.metrics.length, 4);
+  assert.equal(none.models.length, 1);
+  assert.equal(none.mcp.state, 'ok');
+  none.harness?.deactivate?.();
+});
+
+test('A-23（0.2.1 / AC-21）脏值与边界：模型数组短缺位按 0 不消失；全部模型该桶非法 → valid=false；分列数组任一元素非法 → 该模型不参与求和（其余照常）；390 渲染无溢出由 T1b 用例覆盖', async () => {
+  const metricOf = async (backend) => {
+    const harness = await harnessWith(backend);
+    const { data } = await refresh(harness.service);
+    harness.service.deactivate();
+    return data.summary.blocks.detailModel;
+  };
+  // 模型数组完全为空 → 不参与；另一模型照常出图
+  const block = await metricOf({
+    detailModel: jsonResponse(usageDetailBody('MODEL', { data: { granularity: 'HOUR', modelUsage: {
+      periodTypes: ['OFF_PEAK', 'PEAK'],
+      modelDataList: [
+        { modelCode: 'a', totalTokensUsage: [] },
+        { modelCode: 'b', totalTokensUsage: [7, 9] },
+      ],
+    } } })),
+  });
+  assert.deepEqual(block.buckets.items.map((bucket) => bucket.tokens), [7, 9]);
+  assert.deepEqual(block.models.map((model) => model.name), ['b']); // 空数组的模型无合计 → 「按模型」不列出
+  // 分列数组元素非法 → 该模型不参与求和（其余照常出图）
+  const dirty = await metricOf({
+    detailModel: jsonResponse(usageDetailBody('MODEL', { data: { granularity: 'HOUR', modelUsage: {
+      periodTypes: ['OFF_PEAK', 'PEAK'],
+      modelDataList: [
+        { modelCode: 'a', totalTokensUsage: [1, -5] }, // 负值 → 非法
+        { modelCode: 'b', totalTokensUsage: [3, 4] },
+      ],
+    } } })),
+  });
+  assert.deepEqual(dirty.buckets.items.map((bucket) => bucket.tokens), [3, 4]);
+  // 全部模型序列非法（小数 / 非数值 / 负值）→ 无可用序列 → 回退顶层键（无）→ buckets=null；不产生 NaN / undefined
+  const invalid = await metricOf({
+    detailModel: jsonResponse(usageDetailBody('MODEL', { data: { granularity: 'HOUR', modelUsage: {
+      periodTypes: ['OFF_PEAK', 'PEAK'],
+      modelDataList: [
+        { modelCode: 'a', totalTokensUsage: [1.5, 2.5] },
+        { modelCode: 'b', totalTokensUsage: [0.5, 'x'] },
+      ],
+    } } })),
+  });
+  assert.equal(invalid.buckets, null);
+  assert.doesNotMatch(JSON.stringify(invalid), /NaN|undefined/);
+  // 部分模型序列非法、其余可用 → 可用模型照常出图；缺位桶 valid=false、tokens=0
+  const partial = await metricOf({
+    detailModel: jsonResponse(usageDetailBody('MODEL', { data: { granularity: 'HOUR', modelUsage: {
+      periodTypes: ['OFF_PEAK', 'PEAK', 'OFF_PEAK'],
+      modelDataList: [
+        { modelCode: 'a', totalTokensUsage: [1.5, 2.5, 3.5] },
+        { modelCode: 'b', totalTokensUsage: [3, 4] },
+      ],
+    } } })),
+  });
+  assert.deepEqual(partial.buckets.items.map((bucket) => [bucket.tokens, bucket.valid]), [[3, true], [4, true], [0, false]]);
+});
+
 test('T-75/T-77 granularity 非 HOUR/DAY → 不画分桶图（buckets null）；periodTypes/totalTokensUsage 缺失 → 图块不渲染', async () => {
   const weird = await harnessWith({
+    // 顶层键兼容形态 + granularity 非 HOUR/DAY
     detailModel: jsonResponse(usageDetailBody('MODEL', { data: { granularity: 'WEEK', modelUsage: { periodTypes: ['PEAK'], totalTokensUsage: [1], modelDataList: [] } } })),
   });
   const first = await refresh(weird.service);

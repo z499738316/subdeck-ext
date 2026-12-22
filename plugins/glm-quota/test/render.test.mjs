@@ -8,6 +8,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import vm from 'node:vm';
+import { normalizeUsageDetailResponse } from '../src/normalize.js';
+import { usageDetailBody } from './helpers.mjs';
 
 const pluginRoot = path.resolve(import.meta.dirname, '..');
 const html = fs.readFileSync(path.join(pluginRoot, 'ui/index.html'), 'utf8');
@@ -1405,4 +1407,35 @@ test('页面运行时（T1b）：指标井提示行「完整值 ·」与趋势�
     assert.equal(hint.children.length, 1);
   }
   assert.doesNotMatch(page.doc.getElementById('detail-tiles').innerText, /NaN|undefined|null|Infinity/);
+});
+
+test('页面运行时（0.2.1 / AC-21 / AC-22）：真实形状（modelUsage 无顶层 totalTokensUsage）经归一化后渲染分桶趋势图——柱数 = periodTypes 数、PEAK 纹理桶数 = periodTypes 中 PEAK 个数', async () => {
+  // 原始响应 = 真实形状夹具（helpers.usageDetailBody 默认：顶层无 totalTokensUsage，按桶合计仅在各模型条目）
+  const raw = usageDetailBody('MODEL');
+  assert.equal(Object.hasOwn(raw.data.modelUsage, 'totalTokensUsage'), false); // 真实形状前提
+  const block = normalizeUsageDetailResponse(raw, { usageType: 'MODEL', region: 'cn' });
+  assert.equal(block.buckets.items.length, 4);
+  assert.equal(block.buckets.items.filter((bucket) => bucket.peak).length, 1); // periodTypes = [OFF_PEAK, PEAK, OFF_PEAK, WEIRD]
+
+  const page = loadPage();
+  const body = okSummary();
+  body.summary.blocks.detailModel = {
+    state: 'ok', updatedAt: page.now(), granularity: block.granularity, metrics: block.metrics, models: block.models, buckets: block.buckets,
+  };
+  page.setResponder(async () => body);
+  await page.handshake();
+  clickTab(page, 'stats');
+  const trendRoot = page.doc.getElementById('detail-trend');
+  const svgs = trendRoot.queryAll((el) => el.tagName === 'SVG');
+  assert.equal(svgs.length, 1);
+  const cls = (el) => (el.getAttribute('class') || '').split(/\s+/);
+  assert.equal(svgs[0].queryAll((el) => el.tagName === 'RECT' && cls(el).includes('bar')).length, 4); // 每桶一柱
+  assert.equal(svgs[0].queryAll((el) => el.tagName === 'RECT' && cls(el).includes('bar-peak-pattern')).length, 1); // PEAK 纹理桶数 = PEAK 个数
+  assert.match(page.text('detail-trend'), /分桶趋势/);
+  assert.match(page.text('detail-trend'), /查看数据（4）/);
+  // 数据表「类型」列与 periodTypes 对齐：第 2 桶（下标 1）为「高峰」，其余「非高峰」（WEIRD 按非高峰）
+  const table = page.doc.getElementById('detail-trend-data-table');
+  assert.ok(table);
+  const typeCells = table.queryAll((el) => el.tagName === 'TD').filter((cell) => cell.textContent === '高峰' || cell.textContent === '非高峰');
+  assert.deepEqual(typeCells.map((cell) => cell.textContent), ['非高峰', '高峰', '非高峰', '非高峰']);
 });
