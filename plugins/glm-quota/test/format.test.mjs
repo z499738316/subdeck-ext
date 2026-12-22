@@ -1,16 +1,25 @@
-/* 页面展示纯函数单测（ui/format.js，零 DOM 依赖）：T-07 / T-08 / T-09（倒计时与归零判定）/ T-18 / T-25 / T-27 文案。 */
+/* 页面展示纯函数单测（ui/format.js，零 DOM 依赖）：T-07 / T-08 / T-09（倒计时与归零判定）/ T-18 / T-25 / T-27 文案
+ * + 0.2.0 新增（T-62/T-68）：formatCompact / formatTrend / formatDurationHours / formatStreak / formatShare / chartGeometry。
+ */
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  chartGeometry,
   collectFutureResets,
   formatAmount,
   formatAutoRefresh,
+  formatCompact,
   formatCount,
   formatCountdown,
+  formatDurationHours,
   formatExpiryLine,
   formatLocalTime,
+  formatPeakLabel,
   formatPercent,
   formatResetLine,
+  formatShare,
+  formatStreak,
+  formatTrend,
   formatUpdatedAt,
   formatWindow,
   quotaStateOf,
@@ -99,10 +108,75 @@ test('T-09 formatResetLine：「下次重置 2 小时 13 分钟后 · 16:45」�
   assert.equal(formatResetLine(null, NOW), null); // 无重置时间不占位
 });
 
-test('T-14 formatWindow：「MM-DD HH:mm – MM-DD HH:mm」本地时区', () => {
+test('T-14 formatWindow：「MM-DD HH:mm – MM-DD HH:mm」本地时区（活跃度 / 明细双窗口共用）', () => {
   assert.equal(formatWindow(NOW - DAY, NOW), '12-21 14:30 – 12-22 14:30');
   assert.equal(formatWindow(NOW, NOW), '12-22 14:30 – 12-22 14:30');
+  assert.equal(formatWindow(NOW - 29 * DAY, NOW), '11-23 14:30 – 12-22 14:30'); // 近 30 天窗口
   assert.equal(formatWindow(null, NOW), null);
+});
+
+test('T-62/T-68 formatCompact：null → 「—」；<10,000 千分位；45.2K / 848.0M / 2.41B（与 web 端同量级可对照）', () => {
+  assert.equal(formatCompact(null), '—');
+  assert.equal(formatCompact(NaN), '—');
+  assert.equal(formatCompact(0), '0');
+  assert.equal(formatCompact(45230190), '45.2M'); // ≥ 10,000 走紧凑写法（完整值在提示行 / 数据表）
+  assert.equal(formatCompact(9999), '9,999'); // < 10,000 千分位整数
+  assert.equal(formatCompact(10_000), '10.0K');
+  assert.equal(formatCompact(45_200_000), '45.2M');
+  assert.equal(formatCompact(848_000_000), '848.0M');
+  assert.equal(formatCompact(2_410_000_000), '2.41B');
+  assert.equal(formatCompact(-5), '—');
+});
+
+test('T-68 formatTrend：较上一周期 ↑12.3% / ↓4.5% / 持平（箭头与文字，不只靠颜色）；不可识别 → null', () => {
+  assert.equal(formatTrend({ direction: 'up', percent: 12.3 }), '较上一周期 ↑12.3%');
+  assert.equal(formatTrend({ direction: 'down', percent: 4.5 }), '较上一周期 ↓4.5%');
+  assert.equal(formatTrend({ direction: 'flat', percent: 0 }), '较上一周期持平');
+  assert.equal(formatTrend({ direction: 'flat', percent: null }), '较上一周期持平');
+  assert.equal(formatTrend(null), null);
+  assert.equal(formatTrend({ direction: 'sideways', percent: 1 }), null);
+  assert.equal(formatTrend({ direction: 'up', percent: NaN }), null);
+});
+
+test('R1 显示层不二次换算：formatShare / formatTrend 只格式化后端已归一的 0–100 数值（真实 0–1 → 后端 ×100 → 页面 %）', () => {
+  // 真实口径 '0.9768' / '0.8570' / '0.7747' / '-0.1062' / '0.0086' / '-0.0011' 经后端归一后的页面显示
+  assert.equal(formatShare(97.7), '97.7%');
+  assert.equal(formatShare(85.7), '85.7%');
+  assert.equal(formatShare(0.9), '0.9%');
+  assert.equal(formatShare(100), '100.0%');
+  assert.equal(formatShare(0), '0.0%');
+  assert.equal(formatTrend({ direction: 'up', percent: 77.5 }), '较上一周期 ↑77.5%');
+  assert.equal(formatTrend({ direction: 'down', percent: 10.6 }), '较上一周期 ↓10.6%');
+  assert.equal(formatTrend({ direction: 'up', percent: 0.9 }), '较上一周期 ↑0.9%');
+  assert.equal(formatTrend({ direction: 'down', percent: 0.1 }), '较上一周期 ↓0.1%');
+  // 显示层对 0–1 原值不做 ×100（换算只在后端 src/normalize.js 一处）：原值直入显示层会得到 1.0% / ↑0.8%，由后端归一保证不发生
+  assert.equal(formatShare(0.9768), '1.0%');
+  assert.equal(formatTrend({ direction: 'up', percent: 0.7747 }), '较上一周期 ↑0.8%');
+});
+
+test('T-62 formatDurationHours / formatStreak / formatShare：直取换算、缺失 → null（页面显示「—」）', () => {
+  assert.equal(formatDurationHours(98_765_432), '27.4 小时');
+  assert.equal(formatDurationHours(0), '0.0 小时');
+  assert.equal(formatDurationHours(null), null);
+  assert.equal(formatDurationHours(-1), null);
+  assert.equal(formatStreak(3, 7), '当前 3 天 / 最长 7 天');
+  assert.equal(formatStreak(null, 7), '当前 — 天 / 最长 7 天');
+  assert.equal(formatStreak(null, null), null);
+  assert.equal(formatShare(87.4), '87.4%');
+  assert.equal(formatShare(0), '0.0%');
+  assert.equal(formatShare(null), null);
+  assert.equal(formatShare(100.5), null);
+});
+
+test('T-62 chartGeometry / formatPeakLabel：槽宽下限几何与「最高 {compact}」', () => {
+  assert.deepEqual(chartGeometry(30, 8), { minWidth: 240 });
+  assert.deepEqual(chartGeometry(72, 12), { minWidth: 864 });
+  assert.deepEqual(chartGeometry(3, 24), { minWidth: 72 });
+  assert.equal(chartGeometry(0, 8), null);
+  assert.equal(chartGeometry(NaN, 8), null);
+  assert.equal(formatPeakLabel(848_000_000), '最高 848.0M');
+  assert.equal(formatPeakLabel(0), null);
+  assert.equal(formatPeakLabel(null), null);
 });
 
 test('T-18 formatExpiryLine：剩 N 天 / 今天到期 / 已到期；无到期 → null（页面用固定文案）', () => {

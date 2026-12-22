@@ -1,17 +1,25 @@
-/* GLM Coding Plan 用量插件页面：postMessage 握手 + 短期 token + 只读渲染。
- * 安全红线 T-07/T-08/T-09：只用安全 DOM 构造（createElement / createTextNode，不拼接 HTML 字符串）；token / nonce / sessionKey 只存内存；
- * 只请求 /plugin-api/glm-quota/<白名单路径>；无外链、无外部资源、无本地存储。
- * 页面只做格式化、状态档位与倒计时；窗口识别、口径换算、错误分类、字符串限长均在插件后端完成。
+/* GLM Coding Plan 用量插件页面：postMessage 握手 + 短期 token + 只读渲染 + 页内确认弹窗（唯一写操作）。
+ * 安全红线 T-07/T-08/T-09/T-24/T-25：只用安全 DOM 构造（createElement / createTextNode / createElementNS，不拼接 HTML 字符串）；
+ * token / nonce / sessionKey 只存内存；只请求 /plugin-api/glm-quota/<白名单路径>；无外链、无外部资源、无本地存储；
+ * 写请求走独立的 postOnce()（零重放、30 秒超时、任何失败都不重试）；SVG 几何属性只接受校验后的有限数值，
+ * 上游字符串只进 textContent / title，纹理 pattern id 为代码常量。
  */
 import {
+  chartGeometry,
   collectFutureResets,
   formatAmount,
   formatAutoRefresh,
+  formatCompact,
   formatCount,
+  formatDurationHours,
   formatExpiryLine,
   formatLocalTime,
+  formatPeakLabel,
   formatPercent,
   formatResetLine,
+  formatShare,
+  formatStreak,
+  formatTrend,
   formatUpdatedAt,
   formatWindow,
   quotaStateOf,
@@ -24,6 +32,7 @@ const HANDSHAKE_TIMEOUT_MS = 8000;
 const COUNTDOWN_TICK_MS = 60_000;
 const TABLE_PREVIEW_ROWS = 8;
 const LEVEL_LABEL_MAX = 16;
+const RESET_USE_PAGE_TIMEOUT_MS = 30_000; // 页面侧写调用超时（02 §7.4；任何失败都不重放）
 
 /* 页面级固定文案（02 §5.1）。 */
 const PAGE_ERRORS = Object.freeze({
@@ -44,22 +53,69 @@ const EXPIRY_MISSING_MESSAGE = '智谱用量接口未提供订阅到期时间，
 const THROTTLE_HINT = '刚更新过，请稍后再刷新';
 const NO_TOOL_MESSAGE = '近 24 小时暂无 MCP 调用';
 
+/* 写路由固定文案兜底（与后端 RESET_USE_MESSAGES 逐字一致；正常情况下使用后端返回的 message）。 */
+const RESET_USE_FALLBACK = Object.freeze({
+  card_unavailable: '指定的重置卡不可用，请刷新后重试',
+  in_progress: '已有重置操作进行中，请稍候',
+  pending_refresh: '结果未确认，请先刷新后再试',
+  business: '重置卡使用失败，请刷新后重试',
+  auth: 'API Key 无效或无权限，请到插件配置中检查',
+  rate_limit: '请求过于频繁，请稍后再试',
+  unsupported: '国际站暂不支持在插件内使用重置卡',
+  stale_config: '配置已变更，请重新确认',
+  unknown: '未能确认重置结果，请刷新后查看额度',
+});
+const USE_UNKNOWN_MESSAGE = RESET_USE_FALLBACK.unknown;
+const SUBMITTING_LABEL = '正在使用…';
+
+/* 重置卡组定义（与后端 RESET_GROUPS 对应：FIVE_HOUR ↔ 5 小时额度卡、WEEK ↔ 周额度卡）。 */
+const RESET_GROUP_DEFS = Object.freeze({
+  FIVE_HOUR: Object.freeze({ window: '5h', label: '5 小时重置卡', windowLabel: '5 小时', btnId: 'btn-use-5h', reasonId: 'reset-reason-5h' }),
+  WEEK: Object.freeze({ window: 'week', label: '周重置卡', windowLabel: '周', btnId: 'btn-use-week', reasonId: 'reset-reason-week' }),
+});
+const RESET_GROUP_ORDER = Object.freeze(['FIVE_HOUR', 'WEEK']);
+
 const CARD_TITLES = Object.freeze([
   ['5h', '5 小时额度'],
   ['week', '周额度'],
   ['mcp', 'MCP 月额度'],
 ]);
 
+/* 明细指标定义（键与后端 metrics[].key 对应）。 */
+const DETAIL_METRIC_LABELS = Object.freeze({
+  totalTokens: '合计 Tokens',
+  averageDailyTokens: '日均 Tokens',
+  cacheHitRate: '缓存命中率',
+  offPeakUsageRate: '低峰期占比',
+});
+const DETAIL_METRIC_ORDER = Object.freeze(['totalTokens', 'averageDailyTokens', 'cacheHitRate', 'offPeakUsageRate']);
+const RATIO_KEYS = new Set(['cacheHitRate', 'offPeakUsageRate']);
+
+/* 图表常量（02 §5）。 */
+const SVG_NS = 'http://www.w3.org/2000/svg';
+const CHART_HEIGHT = 144;
+const MINI_HEIGHT = 40;
+const DAILY_SLOT_WIDTH = 8; // 每日图槽宽下限（30 槽 = 240，不滚动）
+const TREND_SLOT_WIDTH = 12; // 分桶趋势槽宽下限（HOUR，72 桶 = 864）
+const TREND_DAY_SLOT_WIDTH = 24; // DAY 粒度
+const PATTERN_STRIPE_ID = 'glm-quota-pattern-stripe'; // 固定 id 的纹理（代码常量，上游字符串不进属性）
+
+const BLOCK_KEYS = Object.freeze(['quota', 'reset', 'activity', 'detailModel', 'detailMcp']);
+
 const state = {
   summary: null,
   refreshing: false,
+  submitting: false, // 使用重置卡提交中（弹窗按钮 / 两组按钮 / 页头刷新全部禁用）
+  dialog: null, // { resetType } | null（页内确认弹窗状态机：closed → confirm → submitting）
   pageError: null, // 'handshake' | 'token' | 'api' | { message }（后者只接收后端固定错误体）
   throttleUntil: 0,
   futureResets: new Set(), // 本次拿到数据时仍在未来的重置时间戳
   firedResets: new Set(), // 已为其触发过归零刷新的时间戳
-  mcpExpanded: false,
-  modelExpanded: false,
-  toolExpanded: false,
+  mcpExpanded: false, // MCP 月额度卡「本月工具明细」
+  modelExpanded: false, // 明细·按模型列表展开
+  mcpRowsExpanded: false, // 明细·MCP 分布展开
+  activityDataOpen: false, // 活跃度每日图「查看数据」
+  trendDataOpen: false, // 分桶趋势「查看数据」
   focusAfterRender: null,
 };
 
@@ -82,18 +138,44 @@ const els = {
   quotaStale: document.getElementById('quota-stale'),
   quotaStaleText: document.getElementById('quota-stale-text'),
   expiry: document.getElementById('expiry-notice'),
-  modelWindow: document.getElementById('model-window'),
-  modelBody: document.getElementById('model-body'),
-  modelError: document.getElementById('model-error'),
-  modelErrorText: document.getElementById('model-error-text'),
-  modelStale: document.getElementById('model-stale'),
-  modelStaleText: document.getElementById('model-stale-text'),
-  toolWindow: document.getElementById('tool-window'),
-  toolBody: document.getElementById('tool-body'),
-  toolError: document.getElementById('tool-error'),
-  toolErrorText: document.getElementById('tool-error-text'),
-  toolStale: document.getElementById('tool-stale'),
-  toolStaleText: document.getElementById('tool-stale-text'),
+  // 重置卡区
+  resetGrid: document.getElementById('reset-grid'),
+  resetError: document.getElementById('reset-error'),
+  resetErrorText: document.getElementById('reset-error-text'),
+  resetStale: document.getElementById('reset-stale'),
+  resetStaleText: document.getElementById('reset-stale-text'),
+  resetIntl: document.getElementById('reset-intl'),
+  resetStatus: document.getElementById('reset-status'),
+  // 活跃度
+  activityWindow: document.getElementById('activity-window'),
+  activityBody: document.getElementById('activity-body'),
+  activityError: document.getElementById('activity-error'),
+  activityErrorText: document.getElementById('activity-error-text'),
+  activityStale: document.getElementById('activity-stale'),
+  activityStaleText: document.getElementById('activity-stale-text'),
+  activityEmpty: document.getElementById('activity-empty'),
+  // 用量明细
+  detailWindow: document.getElementById('detail-window'),
+  detailBody: document.getElementById('detail-body'),
+  detailTiles: document.getElementById('detail-tiles'),
+  detailModelList: document.getElementById('detail-model-list'),
+  detailModelError: document.getElementById('detail-model-error'),
+  detailModelErrorText: document.getElementById('detail-model-error-text'),
+  detailModelStale: document.getElementById('detail-model-stale'),
+  detailModelStaleText: document.getElementById('detail-model-stale-text'),
+  detailMcpBody: document.getElementById('detail-mcp-body'),
+  detailMcpError: document.getElementById('detail-mcp-error'),
+  detailMcpErrorText: document.getElementById('detail-mcp-error-text'),
+  detailMcpStale: document.getElementById('detail-mcp-stale'),
+  detailMcpStaleText: document.getElementById('detail-mcp-stale-text'),
+  detailTrend: document.getElementById('detail-trend'),
+  // 确认弹窗
+  useDialog: document.getElementById('use-dialog'),
+  useDialogTitle: document.getElementById('use-dialog-title'),
+  useDialogDesc: document.getElementById('use-dialog-desc'),
+  useDialogStatus: document.getElementById('use-dialog-status'),
+  btnUseCancel: document.getElementById('btn-use-cancel'),
+  btnUseConfirm: document.getElementById('btn-use-confirm'),
 };
 
 // ---------- 宿主握手与 token（宿主 4.26.x 契约：nonce + 文档级 sessionKey + load 后 ready）----------
@@ -211,6 +293,7 @@ window.addEventListener('message', (event) => {
   }
 });
 
+/** 只读路由请求（GET /status、POST /refresh）：401 只重取 token 一次并重放（读操作幂等）。 */
 async function api(method, path, attempt = 0) {
   const current = await getToken();
   let response;
@@ -238,7 +321,38 @@ async function api(method, path, attempt = 0) {
   return data;
 }
 
-// ---------- 安全 DOM 构造（上游字符串一律文本节点；上游值不进 class / href / src）----------
+/**
+ * 写路由专用请求（唯一写操作「使用重置卡」；02 §7.4 / T-18）：
+ * - 不走 401 重放分支：任何 401 / 非 2xx / 网络失败 / 超时 / 响应不可解析一律按「结果未知」处理（宿主 401
+ *   与「已发出 POST 但响应丢失」在页面上无法区分，统一引导刷新查看额度）。
+ * - 自带 30 秒超时（AbortController）；零重放（插件永不自动重试 POST）。
+ * 返回 { ok, result, message, summary? }；业务结果由后端封装（一律 HTTP 200）。
+ */
+async function postOnce(path, body) {
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), RESET_USE_PAGE_TIMEOUT_MS) : null;
+  let response;
+  try {
+    const current = await getToken();
+    response = await fetch(`${API_BASE}${path}`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${current}`, 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+  } catch {
+    throw new Error(USE_UNKNOWN_MESSAGE);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+  const data = await response.json().catch(() => null);
+  if (!response.ok || !data || typeof data !== 'object' || typeof data.result !== 'string') {
+    throw new Error(USE_UNKNOWN_MESSAGE);
+  }
+  return data;
+}
+
+// ---------- 安全 DOM 构造（上游字符串一律文本节点；上游值不进 class / href / src / SVG 几何属性）----------
 
 const TONE_CLASS = Object.freeze({ success: 'ok', warn: 'warn', danger: 'danger' });
 
@@ -263,11 +377,30 @@ function h(tag, attrs = {}, ...children) {
   return node;
 }
 
+/** SVG 元素构造（T-25-1：createElementNS；文本经 textContent；几何属性只写校验后的有限数值）。 */
+function svgH(tag, attrs = {}, ...children) {
+  const node = document.createElementNS(SVG_NS, tag);
+  for (const [key, value] of Object.entries(attrs || {})) {
+    if (value === undefined || value === null || value === false) continue;
+    if (key === 'text') node.textContent = value;
+    else node.setAttribute(key, String(value));
+  }
+  for (const child of children.flat(Infinity)) {
+    if (child === undefined || child === null || child === false) continue;
+    node.append(child);
+  }
+  return node;
+}
+
 function clear(node) {
   while (node.firstChild) node.removeChild(node.firstChild);
 }
 
 function show(node, visible) {
+  if (Array.isArray(node)) {
+    for (const item of node) show(item, visible);
+    return;
+  }
   if (node) node.hidden = !visible;
 }
 
@@ -280,6 +413,21 @@ function announce(text) {
   els.status.textContent = text;
 }
 
+/** 使用结果的可见行内状态（role=status；02 §4.2：保留到下一次使用或手动刷新）。 */
+function setResetStatus(message, tone) {
+  if (!els.resetStatus) return;
+  els.resetStatus.textContent = message;
+  els.resetStatus.className = `status-line ${TONE_CLASS[tone] || ''}`.trim();
+  els.resetStatus.hidden = false;
+}
+
+function clearResetStatus() {
+  if (!els.resetStatus) return;
+  els.resetStatus.textContent = '';
+  els.resetStatus.className = 'status-line';
+  els.resetStatus.hidden = true;
+}
+
 // ---------- 刷新与节流 ----------
 
 function setRefreshing(busy) {
@@ -290,11 +438,11 @@ function setRefreshing(busy) {
   syncRefreshButton();
 }
 
-/** 刷新按钮态：刷新中 / 握手或页面级错误（用「重试」）/ 节流冷却 → 禁用；空态与正常态 → 可用。 */
+/** 刷新按钮态：刷新中 / 提交中使用 / 握手或页面级错误（用「重试」）/ 节流冷却 → 禁用；空态与正常态 → 可用。 */
 function syncRefreshButton() {
   const cooling = state.throttleUntil > Date.now();
   const noDataError = Boolean(state.pageError) || Boolean(state.summary && uniformTotalFailure(state.summary));
-  els.refresh.disabled = state.refreshing || noDataError || cooling;
+  els.refresh.disabled = state.refreshing || state.submitting || noDataError || cooling;
   if (cooling && !state.refreshing) els.refresh.setAttribute('title', THROTTLE_HINT);
   else els.refresh.removeAttribute('title');
 }
@@ -315,10 +463,13 @@ function applyThrottle(data) {
 
 async function doRefresh() {
   if (state.refreshing) return; // 刷新中按钮已禁用；这里兜底防重复提交
+  // T-24-2 / 02 §8-2：确认弹窗打开或提交中，手动 / 自动 / 归零刷新一律直接返回（防止缓存被中途替换）。
+  if (state.dialog || state.submitting) return;
   setRefreshing(true);
   try {
     const data = await api('POST', '/refresh');
     state.pageError = null;
+    clearResetStatus(); // 行内状态保留到下一次使用或手动刷新（02 §4.2）
     applySummary(data);
     const blockFailure = firstBlockError(data.summary);
     if (data.throttled) announce('刚更新过，稍后可刷新');
@@ -339,16 +490,16 @@ async function doRefresh() {
 
 function firstBlockError(summary) {
   const blocks = summary?.blocks || {};
-  for (const key of ['quota', 'model', 'tool']) {
+  for (const key of BLOCK_KEYS) {
     const message = blocks[key]?.error?.message;
     if (message) return BLOCK_ERROR_MESSAGES[blocks[key].error.code] || message;
   }
   return null;
 }
 
-/** 三区块同类别且都无旧数据的全失败 → 页面级显示一次（02 §5.1）；否则 false。 */
+/** 五区块同类别且都无旧数据的全失败 → 页面级显示一次（02 §6.2）；否则 false。 */
 function uniformTotalFailure(summary) {
-  const blocks = [summary?.blocks?.quota, summary?.blocks?.model, summary?.blocks?.tool];
+  const blocks = BLOCK_KEYS.map((key) => summary?.blocks?.[key]);
   if (!blocks.every((block) => block && block.state === 'error' && !block.stale)) return false;
   const codes = new Set(blocks.map((block) => block.error?.code));
   if (codes.size !== 1) return false;
@@ -398,8 +549,10 @@ function renderHead() {
 }
 
 function latestUpdatedAt(summary) {
-  const times = [summary.blocks?.quota, summary.blocks?.model, summary.blocks?.tool]
-    .map((block) => (block && block.state === 'ok' ? block.updatedAt : 0));
+  const times = BLOCK_KEYS.map((key) => {
+    const block = summary.blocks?.[key];
+    return block && block.state === 'ok' ? block.updatedAt : 0;
+  });
   return times.length ? Math.max(...times) : 0;
 }
 
@@ -410,7 +563,7 @@ function staleText(block, now) {
 
 /**
  * 区块通用（02 §5.2）：无旧数据的错误 → 替换区块内容；有旧数据（stale）→ 过期条 + 保留内容。
- * bodyEl 可省略（额度区的内容挂在固定的 grid / empty 两个节点上，由 renderBody 自行切换）。
+ * bodyEl 可为数组（明细区多个子块）；可省略（额度区的内容挂在固定的 grid / empty 两个节点上）。
  */
 function decorateBlock({ block, errorEl, errorTextEl, staleEl, staleTextEl, bodyEl, renderBody }) {
   const now = Date.now();
@@ -420,9 +573,10 @@ function decorateBlock({ block, errorEl, errorTextEl, staleEl, staleTextEl, body
   if (failed && !block.stale) errorTextEl.textContent = message;
   show(staleEl, failed && Boolean(block.stale));
   if (failed && block.stale) staleTextEl.textContent = staleText(block, now);
-  show(bodyEl, !failed || Boolean(block.stale));
+  const bodyEls = bodyEl === undefined ? [] : (Array.isArray(bodyEl) ? bodyEl : [bodyEl]);
+  show(bodyEls, !failed || Boolean(block.stale));
   if (failed && !block.stale) {
-    if (bodyEl) clear(bodyEl);
+    for (const node of bodyEls) if (node) clear(node);
     return;
   }
   renderBody();
@@ -519,90 +673,644 @@ function renderExpiry() {
   }
 }
 
-function summaryList(entries) {
-  return h('dl', { class: 'summary' }, entries.flatMap(([label, value]) => [
-    h('dt', {}, label), h('dd', { class: 'mono' }, value),
-  ]));
+/* ==================== 重置卡区（02 §4） ==================== */
+
+function currentResetGroup(resetType) {
+  const groups = state.summary?.blocks?.reset?.groups || [];
+  return groups.find((group) => group.resetType === resetType) || null;
 }
 
-function usageTable({ caption, headers, rows, expanded, onToggle, toggleId }) {
+function resetCardNode(group, supported) {
+  const def = RESET_GROUP_DEFS[group.resetType];
+  const submitting = state.submitting;
+  const enabled = Boolean(group.use?.enabled) && !submitting && supported;
+  const reason = submitting ? null : group.use?.reason || null;
+  const row3 = group.nextExpire
+    ? h('p', { class: 'reset-meta' },
+        '最近过期：',
+        h('span', {
+          class: group.nextExpire.expiringSoon ? 'mono warn-strong' : 'mono',
+          title: typeof group.nextExpire.raw === 'string' ? group.nextExpire.raw : null,
+        }, group.nextExpire.text))
+    : null;
+  const lastUsed = group.lastUsedText === null || group.lastUsedText === undefined
+    ? '尚未使用过'
+    : group.lastUsedText;
+  const button = h('button', {
+    class: 'btn',
+    type: 'button',
+    id: def.btnId,
+    'aria-label': `使用${def.label}`,
+    ...(reason ? { 'aria-describedby': def.reasonId } : {}),
+    disabled: !enabled,
+    on: { click: () => openUseDialog(group.resetType) },
+  }, submitting ? SUBMITTING_LABEL : '使用重置卡');
+  return h('article', { class: 'reset-card', 'aria-labelledby': `reset-${group.resetType}-h` },
+    h('div', { class: 'reset-head' },
+      h('h3', { id: `reset-${group.resetType}-h` }, def.label),
+      group.nextExpire?.expiringSoon ? badge('warn', '即将过期') : null),
+    h('p', { class: 'reset-count' },
+      h('span', { class: 'mono' }, formatCount(group.available)),
+      h('span', { class: 'reset-count-unit' }, ' 张可用')),
+    row3,
+    h('p', { class: 'reset-meta muted' }, `上次使用 ${lastUsed}`),
+    supported ? button : null,
+    reason ? h('p', { class: 'reset-reason', id: def.reasonId }, reason) : null,
+  );
+}
+
+function renderReset() {
+  const summary = state.summary;
+  const block = summary.blocks.reset;
+  // intl：区标题下显示一次只读说明；重置卡错误态下不存在「使用」按钮（decorateBlock 换错误块）。
+  show(els.resetIntl, block.supported === false);
+  decorateBlock({
+    block,
+    errorEl: els.resetError,
+    errorTextEl: els.resetErrorText,
+    staleEl: els.resetStale,
+    staleTextEl: els.resetStaleText,
+    bodyEl: els.resetGrid,
+    renderBody: () => {
+      clear(els.resetGrid);
+      const supported = block.supported !== false;
+      for (const resetType of RESET_GROUP_ORDER) {
+        const group = currentResetGroup(resetType);
+        if (!group) continue;
+        els.resetGrid.append(resetCardNode(group, supported));
+      }
+    },
+  });
+}
+
+/* ==================== 图表构造（零依赖 SVG；T-25） ==================== */
+
+/** 几何属性只写校验后的有限数值（T-25-2）；柱高 = 值 / 最大值 × (高 − 4)，最大值为 0 时柱高全 0（除零保护）。 */
+function barGeometry(value, max, height) {
+  if (!Number.isFinite(value) || value <= 0 || !Number.isFinite(max) || max <= 0) return { y: height - 1, h: 0 };
+  const barHeight = Math.min(height - 4, Math.max(0, (value / max) * (height - 4)));
+  return { y: height - 1 - barHeight, h: barHeight };
+}
+
+function patternDefs(id, kind) {
+  const rectClass = kind === 'dots' ? 'pattern-dots' : 'pattern-stripe';
+  return svgH('defs', {},
+    svgH('pattern', { id, patternUnits: 'userSpaceOnUse', width: 6, height: 6 },
+      kind === 'dots'
+        ? svgH('circle', { class: rectClass, cx: 3, cy: 3, r: 1.5 })
+        : svgH('rect', { class: rectClass, x: 0, y: 2, width: 6, height: 2 })));
+}
+
+/** x 轴标签（部分柱，避免重叠）：MM-DD / HH:mm 文本由调用方给定。 */
+function axisLabelNode(xPercent, text, height) {
+  return svgH('text', {
+    class: 'axis',
+    x: `${xPercent}%`,
+    y: height - 2,
+    'text-anchor': 'middle',
+  }, document.createTextNode(text));
+}
+
+/** 每日用量图（活跃度；30 槽 × 8px，不滚动；chart-1 实色；峰值日柱顶标 compact 值）。 */
+function dailyChart(series, windowStartMs) {
+  const geometry = chartGeometry(series.length, DAILY_SLOT_WIDTH);
+  if (!geometry) return null;
+  const max = series.reduce((peak, slot) => Math.max(peak, Number.isFinite(slot.tokens) ? slot.tokens : 0), 0);
+  const children = [patternDefs(PATTERN_STRIPE_ID, 'stripe')];
+  const slotCount = series.length;
+  const slotPercent = 100 / slotCount;
+  let peakMarked = false;
+  series.forEach((slot, index) => {
+    const { y, h: barHeight } = barGeometry(slot.tokens, max, CHART_HEIGHT);
+    const x = index * slotPercent + slotPercent * (1 - 0.6) / 2;
+    const titleText = `${slot.date} · 每日 Tokens ${formatCount(slot.tokens)} · MCP 调用 ${formatCount(slot.mcpCalls)}`;
+    const bar = svgH('rect', {
+      class: 'bar',
+      x: `${x}%`,
+      y: Math.round(y * 100) / 100,
+      width: `${slotPercent * 0.6}%`,
+      height: Math.round(barHeight * 100) / 100,
+    }, svgH('title', {}, document.createTextNode(titleText)));
+    children.push(bar);
+    // 峰值日柱顶标注（只标一根，出界时夹回容器内）。
+    if (!peakMarked && max > 0 && slot.tokens === max) {
+      peakMarked = true;
+      const labelY = y - 4 < 12 ? 12 : y - 4;
+      children.push(svgH('text', {
+        class: 'bar-label',
+        x: `${x + slotPercent * 0.3}%`,
+        y: Math.round(labelY * 100) / 100,
+        'text-anchor': 'middle',
+      }, document.createTextNode(formatCompact(slot.tokens))));
+    }
+    // 每 5 根一个 x 轴标签：MM-DD（接口 date 去年）。
+    if (index % 5 === 0) children.push(axisLabelNode(x + slotPercent * 0.3, slot.date.slice(5), CHART_HEIGHT));
+  });
+  const svg = svgH('svg', {
+    class: 'chart',
+    'aria-hidden': 'true',
+    focusable: 'false',
+  }, children);
+  svg.style.width = '100%';
+  svg.style.minWidth = `${geometry.minWidth}px`;
+  return svg;
+}
+
+/** MCP 调用迷你图（活跃度；高 40，chart-2 实色，与每日图共用 x 位置）。 */
+function mcpMiniChart(series) {
+  const geometry = chartGeometry(series.length, DAILY_SLOT_WIDTH);
+  if (!geometry) return null;
+  const max = series.reduce((peak, slot) => Math.max(peak, Number.isFinite(slot.mcpCalls) ? slot.mcpCalls : 0), 0);
+  const children = [];
+  const slotPercent = 100 / series.length;
+  series.forEach((slot, index) => {
+    const { y, h: barHeight } = barGeometry(slot.mcpCalls, max, MINI_HEIGHT);
+    const x = index * slotPercent + slotPercent * 0.2;
+    children.push(svgH('rect', {
+      class: 'bar-mcp',
+      x: `${x}%`,
+      y: Math.round(y * 100) / 100,
+      width: `${slotPercent * 0.6}%`,
+      height: Math.round(barHeight * 100) / 100,
+    }, svgH('title', {}, document.createTextNode(`${slot.date} · MCP 调用 ${formatCount(slot.mcpCalls)}`))));
+    if (index % 5 === 0) children.push(axisLabelNode(x + slotPercent * 0.3, slot.date.slice(5), MINI_HEIGHT));
+  });
+  const svg = svgH('svg', { class: 'chart svg-mini', 'aria-hidden': 'true', focusable: 'false' }, children);
+  svg.style.width = '100%';
+  svg.style.minWidth = `${geometry.minWidth}px`;
+  return svg;
+}
+
+/** 分桶趋势图（P1；HOUR 每 12 桶 HH:mm、本地 0 点 MM-DD；DAY 每桶 MM-DD；PEAK 桶叠加 stripe 纹理）。 */
+function trendChart(buckets, granularity) {
+  const slotWidth = granularity === 'DAY' ? TREND_DAY_SLOT_WIDTH : TREND_SLOT_WIDTH;
+  const geometry = chartGeometry(buckets.length, slotWidth);
+  if (!geometry) return null;
+  const max = buckets.reduce((peak, bucket) => Math.max(peak, Number.isFinite(bucket.tokens) ? bucket.tokens : 0), 0);
+  const children = [patternDefs(PATTERN_STRIPE_ID, 'stripe')];
+  const slotPercent = 100 / buckets.length;
+  const hour12 = granularity === 'HOUR' ? 12 : 1;
+  buckets.forEach((bucket, index) => {
+    const { y, h: barHeight } = barGeometry(bucket.tokens, max, CHART_HEIGHT);
+    const x = index * slotPercent + slotPercent * 0.2;
+    const at = bucket.at;
+    const titleText = `${axisTextOf(at, granularity, true)} · ${bucket.peak ? '高峰' : '非高峰'} · Tokens ${formatCount(bucket.tokens)}`;
+    children.push(svgH('rect', {
+      class: 'bar',
+      x: `${x}%`,
+      y: Math.round(y * 100) / 100,
+      width: `${slotPercent * 0.6}%`,
+      height: Math.round(barHeight * 100) / 100,
+    }, svgH('title', {}, document.createTextNode(titleText))));
+    if (bucket.peak) {
+      // PEAK 桶叠加固定 id 的 stripe 纹理（深浅色下均可辨，非颜色唯一区分：另有图例与数据表「类型」列）。
+      children.push(svgH('rect', {
+        class: 'bar',
+        x: `${x}%`,
+        y: Math.round(y * 100) / 100,
+        width: `${slotPercent * 0.6}%`,
+        height: Math.round(barHeight * 100) / 100,
+        fill: `url(#${PATTERN_STRIPE_ID})`,
+      }));
+    }
+    if (index % hour12 === 0) {
+      children.push(axisLabelNode(x + slotPercent * 0.3, axisTextOf(at, granularity, false), CHART_HEIGHT));
+    }
+  });
+  const svg = svgH('svg', { class: 'chart', 'aria-hidden': 'true', focusable: 'false' }, children);
+  svg.style.width = '100%';
+  svg.style.minWidth = `${geometry.minWidth}px`;
+  return svg;
+}
+
+/** 分桶横轴文本（A-21：横轴按窗口起点 + granularity × 桶序号；页面按浏览器本地时区显示）。 */
+function axisTextOf(at, granularity, withDate) {
+  if (!Number.isFinite(at)) return '';
+  const date = new Date(at);
+  if (Number.isNaN(date.getTime())) return '';
+  const pad = (value) => String(value).padStart(2, '0');
+  const md = `${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+  if (granularity === 'DAY') return md;
+  const hm = `${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  const isLocalMidnight = date.getHours() === 0 && date.getMinutes() === 0;
+  if (withDate || isLocalMidnight) return `${md} ${hm}`;
+  return hm;
+}
+
+/** 「查看数据（N）」披露 + 真实 <table>（读屏与键盘的文本等价物；02 §5）。 */
+function dataTable({ caption, headers, rows, expanded, onToggle, toggleId, tableId }) {
   if (rows.length === 0) return null;
-  const visible = expanded ? rows : rows.slice(0, TABLE_PREVIEW_ROWS);
-  const table = h('table', { class: 'usage-table' },
+  const scroll = h('div', {
+    class: 'data-table-scroll',
+    role: 'region',
+    'aria-label': caption,
+    tabindex: '0',
+    hidden: !expanded,
+  }, h('table', { class: 'data-table', id: tableId, hidden: !expanded },
     h('caption', { class: 'sr-only' }, caption),
     h('thead', {}, h('tr', {}, headers.map((header, index) => h('th', { scope: 'col', class: index ? 'num' : 'name' }, header)))),
-    h('tbody', {}, visible.map((row) => h('tr', {}, row.map((cell, index) => h('td', { class: index ? 'num mono' : 'name' }, cell))))));
-  const nodes = [h('div', { class: 'table-wrap' }, table)];
-  if (rows.length > TABLE_PREVIEW_ROWS) {
-    nodes.push(h('button', {
-      class: 'btn btn-text expand-row', type: 'button', id: toggleId, 'aria-expanded': expanded ? 'true' : 'false',
-      on: { click: onToggle },
-    }, expanded ? '收起' : `展开全部（${rows.length}）`));
-  }
-  return nodes;
+    h('tbody', {}, rows.map((row) => h('tr', {}, row.map((cell, index) => h('td', { class: index ? 'num mono' : 'name' }, cell)))))));
+  const button = h('button', {
+    class: 'btn btn-text', type: 'button', id: toggleId, 'aria-expanded': expanded ? 'true' : 'false',
+    'aria-controls': tableId,
+    on: { click: () => { onToggle(); state.focusAfterRender = toggleId; render(); } },
+  }, expanded ? '收起' : `查看数据（${rows.length}）`);
+  return [button, scroll];
 }
 
-function renderModel() {
-  const summary = state.summary;
-  decorateBlock({
-    block: summary.blocks.model,
-    errorEl: els.modelError,
-    errorTextEl: els.modelErrorText,
-    staleEl: els.modelStale,
-    staleTextEl: els.modelStaleText,
-    renderBody: () => {
-      const block = summary.blocks.model;
-      els.modelWindow.textContent = formatWindow(summary.window?.start, summary.window?.end) || '';
-      clear(els.modelBody);
-      els.modelBody.append(summaryList([
-        ['合计 tokens', formatCount(block.totalTokens)],
-        ['调用次数', formatCount(block.totalCalls)],
-      ]));
-      const rows = (block.models || []).map((model) => [model.name, formatCount(model.tokens), formatCount(model.calls)]);
-      const table = usageTable({
-        caption: '按模型用量明细',
-        headers: ['模型', 'tokens', '调用次数'],
-        rows,
-        expanded: state.modelExpanded,
-        toggleId: 'btn-model-expand',
-        onToggle: () => { state.modelExpanded = !state.modelExpanded; state.focusAfterRender = 'btn-model-expand'; render(); },
-      });
-      if (table) els.modelBody.append(...table); // 明细缺失或为空：只显示合计，不出空表（AC-03-2）
-    },
-  });
+function truncationNote(count) {
+  return h('p', { class: 'chart-note' }, `数据较多，仅显示前 ${formatCount(count)} 项`);
 }
 
-function renderTool() {
+/* ==================== 活跃度区（02 §6.1 / AC-12） ==================== */
+
+function statWell({ label, value, hint }) {
+  return h('div', { class: 'stat-well' },
+    h('p', { class: 'stat-label' }, label),
+    h('p', { class: 'stat-value' }, value),
+    hint ? h('p', { class: 'stat-hint' }, hint) : null);
+}
+
+function renderActivity() {
   const summary = state.summary;
+  const block = summary.blocks.activity;
+  const windowInfo = summary.windows?.activity;
+  els.activityWindow.textContent = formatWindow(windowInfo?.start, windowInfo?.end) || '';
   decorateBlock({
-    block: summary.blocks.tool,
-    errorEl: els.toolError,
-    errorTextEl: els.toolErrorText,
-    staleEl: els.toolStale,
-    staleTextEl: els.toolStaleText,
+    block,
+    errorEl: els.activityError,
+    errorTextEl: els.activityErrorText,
+    staleEl: els.activityStale,
+    staleTextEl: els.activityStaleText,
+    bodyEl: [els.activityBody, els.activityEmpty],
     renderBody: () => {
-      const block = summary.blocks.tool;
-      els.toolWindow.textContent = formatWindow(summary.window?.start, summary.window?.end) || '';
-      clear(els.toolBody);
-      const tools = block.tools || [];
-      if (tools.length === 0) {
-        els.toolBody.append(h('p', { class: 'state muted' }, NO_TOOL_MESSAGE));
+      clear(els.activityBody);
+      const data = block;
+      const hasSummary = data.summary !== null && typeof data.summary === 'object';
+      const hasSeries = Array.isArray(data.series) && data.series.length > 0;
+      // 两者皆无 → 「近 30 天暂无用量」（不留空图 / 空井）。
+      if (!hasSummary && !hasSeries) {
+        show(els.activityBody, false);
+        show(els.activityEmpty, true);
         return;
       }
-      const total = tools.reduce((sum, tool) => sum + (Number.isFinite(tool.calls) ? tool.calls : 0), 0);
-      els.toolBody.append(summaryList([['调用次数', formatCount(total)]]));
-      const table = usageTable({
-        caption: '按 MCP 工具用量明细',
-        headers: ['工具', '调用次数'],
-        rows: tools.map((tool) => [tool.name, formatCount(tool.calls)]),
-        expanded: state.toolExpanded,
-        toggleId: 'btn-tool-expand',
-        onToggle: () => { state.toolExpanded = !state.toolExpanded; state.focusAfterRender = 'btn-tool-expand'; render(); },
+      show(els.activityEmpty, false);
+      show(els.activityBody, true);
+      if (hasSummary) {
+        const s = data.summary;
+        els.activityBody.append(h('div', { class: 'stat-grid' },
+          statWell({ label: '累计 Tokens', value: formatCompact(s.totalTokens), hint: formatCount(s.totalTokens) }),
+          statWell({ label: '峰值 Tokens', value: formatCompact(s.peakDailyTokens), hint: s.peakDailyTokensDate || '—' }),
+          statWell({ label: '累计使用时长', value: formatDurationHours(s.totalUsageDurationMs) || '—', hint: null }),
+          statWell({ label: '连续使用', value: formatStreak(s.currentStreakDays, s.longestStreakDays) || '—', hint: null }),
+        ));
+      }
+      if (!hasSeries) {
+        // series 缺失 → 统计卡照常，图块位置「图表数据暂不可用」。
+        els.activityBody.append(h('p', { class: 'state muted' }, '图表数据暂不可用'));
+        return;
+      }
+      const series = data.series;
+      const maxTokens = series.reduce((peak, slot) => Math.max(peak, slot.tokens || 0), 0);
+      const daily = dailyChart(series);
+      const mini = mcpMiniChart(series);
+      const chartBlock = h('div', { class: 'chart-block' },
+        h('div', { class: 'chart-head' },
+          h('h3', {}, '每日 Tokens'),
+          formatPeakLabel(maxTokens) ? h('span', { class: 'chart-peak mono' }, formatPeakLabel(maxTokens)) : null),
+        h('div', { class: 'legend' },
+          h('span', {}, h('i', { class: 'swatch solid-1', 'aria-hidden': 'true' }), '每日 Tokens'),
+          h('span', {}, h('i', { class: 'swatch solid-2', 'aria-hidden': 'true' }), 'MCP 调用')),
+        h('div', {
+          class: 'chart-scroll',
+          role: 'region',
+          'aria-label': '近 30 天每日用量图',
+          tabindex: '0',
+        }, daily, mini));
+      els.activityBody.append(chartBlock);
+      if (data.truncated) els.activityBody.append(truncationNote(series.length));
+      const table = dataTable({
+        caption: '近 30 天每日用量数据',
+        headers: ['日期', '每日 Tokens', 'MCP 调用'],
+        rows: series.map((slot) => [slot.date, formatCount(slot.tokens), formatCount(slot.mcpCalls)]),
+        expanded: state.activityDataOpen,
+        toggleId: 'btn-activity-data',
+        tableId: 'activity-data-table',
+        onToggle: () => { state.activityDataOpen = !state.activityDataOpen; },
       });
-      if (table) els.toolBody.append(...table);
+      if (table) els.activityBody.append(...table);
     },
   });
 }
+
+/* ==================== 用量明细区（02 §6.1 / AC-13 / AC-14） ==================== */
+
+function trendNode(trend) {
+  const text = formatTrend(trend);
+  if (!text) return null;
+  const tone = trend.direction === 'up' ? 'trend-up' : trend.direction === 'down' ? 'trend-down' : '';
+  return h('span', { class: tone }, text);
+}
+
+function detailMetricWell(metric) {
+  const label = DETAIL_METRIC_LABELS[metric.key] || metric.key;
+  const isRatio = RATIO_KEYS.has(metric.key);
+  const value = metric.value;
+  const main = isRatio
+    ? formatShare(value) || '—'
+    : formatCompact(value);
+  const hintParts = [];
+  if (!isRatio && Number.isFinite(value)) hintParts.push(formatCount(value));
+  const trend = trendNode(metric.trend);
+  if (trend) hintParts.push(trend);
+  return statWell({ label, value: main, hint: hintParts.length ? hintParts : null });
+}
+
+function modelRowNode(model, basis) {
+  const segments = [
+    { key: 'cached', label: '缓存输入', segClass: 'seg-cached', value: model.cached },
+    { key: 'uncached', label: '未缓存输入', segClass: 'seg-uncached', value: model.uncached },
+    { key: 'output', label: '输出', segClass: 'seg-output', value: model.output },
+  ];
+  const stack = h('div', { class: 'bar-stack', 'aria-hidden': 'true' });
+  for (const segment of segments) {
+    if (!Number.isFinite(segment.value) || segment.value <= 0 || basis <= 0) continue;
+    const width = Math.min(100, (segment.value / basis) * 100);
+    const fill = h('span', { class: `bar-seg ${segment.segClass}` });
+    fill.style.width = `${width}%`; // 数值校验后经 style 设置（T-07-2）
+    stack.append(fill);
+  }
+  const segmentText = segments
+    .map((segment) => `${segment.label} ${formatCompact(segment.value)}`)
+    .join(' · ');
+  const sumOfThree = segments.reduce((total, segment) => total + (Number.isFinite(segment.value) ? segment.value : 0), 0);
+  // 三段之和 ≠ totalTokensUsage 求和时两者如实显示（01 §3.3：不强行对齐）。
+  const mismatch = Number.isFinite(model.total) && sumOfThree > 0 && Math.abs(sumOfThree - model.total) > 0.5
+    ? `（分段合计 ${formatCompact(sumOfThree)}）`
+    : null;
+  return h('div', { class: 'model-row' },
+    h('div', { class: 'model-row-head' },
+      h('span', { class: 'name', title: model.name }, model.name),
+      h('span', { class: 'num mono' }, formatCompact(model.total))),
+    stack,
+    h('p', { class: 'model-segments' }, segmentText, mismatch ? ` · ${mismatch.replace(/[（）]/g, '')}` : null));
+}
+
+function mcpRowNode(item) {
+  const shareText = Number.isFinite(item.share) ? ` · ${formatShare(item.share)}` : '';
+  const bar = Number.isFinite(item.share)
+    ? (() => {
+        const fill = h('span', { class: 'mcp-bar-fill' });
+        fill.style.width = `${Math.min(100, Math.max(0, item.share))}%`;
+        return h('div', { class: 'mcp-bar', 'aria-hidden': 'true' }, fill);
+      })()
+    : null;
+  return h('div', { class: 'mcp-row' },
+    h('div', { class: 'mcp-row-head' },
+      h('span', { class: 'name', title: item.name }, item.name),
+      h('span', { class: 'num mono' }, `${formatCount(item.calls)} 次${shareText}`)),
+    bar);
+}
+
+function renderDetail() {
+  const summary = state.summary;
+  const block = summary.blocks.detailModel;
+  const mcpBlock = summary.blocks.detailMcp;
+  const windowInfo = summary.windows?.detail;
+  els.detailWindow.textContent = formatWindow(windowInfo?.start, windowInfo?.end) || '';
+  // 模型半区（指标 + 按模型 + 分桶趋势）；失败无旧数据 → 跨两列错误块、MCP 半区照常（02 §6.1）。
+  decorateBlock({
+    block,
+    errorEl: els.detailModelError,
+    errorTextEl: els.detailModelErrorText,
+    staleEl: els.detailModelStale,
+    staleTextEl: els.detailModelStaleText,
+    bodyEl: [els.detailTiles, els.detailModelList, els.detailTrend],
+    renderBody: () => {
+      els.detailBody.classList.toggle('model-error', false);
+      clear(els.detailTiles);
+      clear(els.detailModelList);
+      clear(els.detailTrend);
+      const metrics = Array.isArray(block.metrics) ? block.metrics : [];
+      const byKey = new Map(metrics.map((metric) => [metric.key, metric]));
+      els.detailTiles.append(...DETAIL_METRIC_ORDER.map((key) => detailMetricWell(byKey.get(key) || { key, value: null, trend: null })));
+      // 按模型列表
+      const models = Array.isArray(block.models) ? block.models : [];
+      if (models.length === 0) {
+        els.detailModelList.append(h('p', { class: 'state muted' }, '近 3 天暂无模型用量'));
+      } else {
+        // 条长基准 = 各模型 max(合计, 三段之和) 的最大值（02 §5）。
+        const basis = models.reduce((peak, model) => {
+          const sumOfThree = [model.cached, model.uncached, model.output]
+            .reduce((total, value) => total + (Number.isFinite(value) ? value : 0), 0);
+          return Math.max(peak, Number.isFinite(model.total) ? model.total : 0, sumOfThree);
+        }, 0);
+        const listId = 'detail-model-rows';
+        const visible = state.modelExpanded ? models : models.slice(0, TABLE_PREVIEW_ROWS);
+        els.detailModelList.append(
+          h('div', { class: 'chart-head' },
+            h('h3', {}, '按模型'),
+            h('div', { class: 'legend' },
+              h('span', {}, h('i', { class: 'swatch solid-1', 'aria-hidden': 'true' }), '缓存输入'),
+              h('span', {}, h('i', { class: 'swatch stripe', 'aria-hidden': 'true' }), '未缓存输入'),
+              h('span', {}, h('i', { class: 'swatch dots', 'aria-hidden': 'true' }), '输出'))),
+          ...visible.map((model) => modelRowNode(model, basis)),
+        );
+        if (models.length > TABLE_PREVIEW_ROWS) {
+          els.detailModelList.append(h('button', {
+            class: 'btn btn-text expand-row', type: 'button', id: 'btn-detail-model-expand',
+            'aria-expanded': state.modelExpanded ? 'true' : 'false', 'aria-controls': listId,
+            on: { click: () => { state.modelExpanded = !state.modelExpanded; state.focusAfterRender = 'btn-detail-model-expand'; render(); } },
+          }, state.modelExpanded ? '收起' : `展开全部（${models.length}）`));
+        }
+        if (block.truncated) els.detailModelList.append(truncationNote(models.length));
+      }
+      // 分桶趋势（P1；granularity 未知 / 缺绘图字段 → 整个图块不渲染、不留占位）。
+      const buckets = block.buckets && Array.isArray(block.buckets.items) ? block.buckets.items : null;
+      if (buckets && buckets.length > 0 && block.granularity) {
+        const max = buckets.reduce((peak, bucket) => Math.max(peak, bucket.tokens || 0), 0);
+        const chart = trendChart(buckets, block.granularity);
+        els.detailTrend.append(
+          h('div', { class: 'chart-head' },
+            h('h3', {}, '分桶趋势'),
+            formatPeakLabel(max) ? h('span', { class: 'chart-peak mono' }, formatPeakLabel(max)) : null),
+          h('div', { class: 'legend' },
+            h('span', {}, h('i', { class: 'swatch solid-1', 'aria-hidden': 'true' }), '非高峰'),
+            h('span', {}, h('i', { class: 'swatch stripe', 'aria-hidden': 'true' }), '高峰')),
+          h('div', {
+            class: 'chart-scroll',
+            role: 'region',
+            'aria-label': '近 3 天分桶趋势图',
+            tabindex: '0',
+          }, chart),
+        );
+        if (block.buckets.truncated) els.detailTrend.append(truncationNote(buckets.length));
+        const table = dataTable({
+          caption: '近 3 天分桶趋势数据',
+          headers: ['时段', 'Tokens', '类型'],
+          rows: buckets.map((bucket) => [axisTextOf(bucket.at, block.granularity, true), formatCount(bucket.tokens), bucket.peak ? '高峰' : '非高峰']),
+          expanded: state.trendDataOpen,
+          toggleId: 'btn-detail-trend-data',
+          tableId: 'detail-trend-data-table',
+          onToggle: () => { state.trendDataOpen = !state.trendDataOpen; },
+        });
+        if (table) els.detailTrend.append(...table);
+      }
+    },
+  });
+  // 模型半区失败无旧数据 → 隐藏 tiles / model / trend（MCP 半区照常）。
+  const modelFailedNoData = block && block.state === 'error' && !block.stale;
+  els.detailBody.classList.toggle('model-error', Boolean(modelFailedNoData));
+  // MCP 半区（独立降级）。
+  decorateBlock({
+    block: mcpBlock,
+    errorEl: els.detailMcpError,
+    errorTextEl: els.detailMcpErrorText,
+    staleEl: els.detailMcpStale,
+    staleTextEl: els.detailMcpStaleText,
+    bodyEl: els.detailMcpBody,
+    renderBody: () => {
+      clear(els.detailMcpBody);
+      const items = Array.isArray(mcpBlock.items) ? mcpBlock.items : [];
+      if (items.length === 0) {
+        els.detailMcpBody.append(h('p', { class: 'state muted' }, '近 3 天暂无 MCP 调用'));
+        return;
+      }
+      const total = mcpBlock.totalCalls;
+      const listId = 'detail-mcp-rows';
+      const visible = state.mcpRowsExpanded ? items : items.slice(0, TABLE_PREVIEW_ROWS);
+      els.detailMcpBody.append(
+        h('div', { class: 'chart-head' },
+          h('h3', {}, 'MCP 调用分布'),
+          Number.isFinite(total) && total > 0 ? h('span', { class: 'chart-peak mono' }, `共 ${formatCount(total)} 次`) : null),
+        ...visible.map((item) => mcpRowNode(item)),
+      );
+      if (items.length > TABLE_PREVIEW_ROWS) {
+        els.detailMcpBody.append(h('button', {
+          class: 'btn btn-text expand-row', type: 'button', id: 'btn-detail-mcp-expand',
+          'aria-expanded': state.mcpRowsExpanded ? 'true' : 'false', 'aria-controls': listId,
+          on: { click: () => { state.mcpRowsExpanded = !state.mcpRowsExpanded; state.focusAfterRender = 'btn-detail-mcp-expand'; render(); } },
+        }, state.mcpRowsExpanded ? '收起' : `展开全部（${items.length}）`));
+      }
+      if (mcpBlock.truncated) els.detailMcpBody.append(truncationNote(items.length));
+    },
+  });
+}
+
+/* ==================== 确认弹窗（页内；T-17 / T-24；02 §4.3） ==================== */
+
+function openUseDialog(resetType) {
+  const def = RESET_GROUP_DEFS[resetType];
+  const group = currentResetGroup(resetType);
+  if (!def || !group || !group.use?.enabled || !group.card) return; // 只在按钮启用时打开；未确认零出站
+  state.dialog = { resetType };
+  state.submitting = false;
+  fillUseDialog(def, group);
+  els.useDialogStatus.textContent = '';
+  els.useDialog.setAttribute('aria-busy', 'false');
+  els.useDialog.showModal();
+  els.useDialog.focus(); // tabindex=-1：提交中先聚焦 dialog 本身，焦点不落到弹窗外
+  els.btnUseCancel.focus(); // 默认焦点在「取消」（AC-11-1）
+}
+
+function fillUseDialog(def, group) {
+  els.useDialogTitle.textContent = `使用${def.windowLabel}重置卡？`;
+  const expireText = group.card?.expireText || '—';
+  els.useDialogDesc.textContent = `将消耗 1 张${def.windowLabel}重置卡（有效期至 ${expireText}），把${def.windowLabel}额度回满。此操作不可撤销。`;
+  els.btnUseCancel.disabled = false;
+  els.btnUseConfirm.disabled = false;
+  els.btnUseConfirm.textContent = '确认使用';
+}
+
+function syncSubmittingUi() {
+  const submitting = state.submitting;
+  els.useDialog.setAttribute('aria-busy', submitting ? 'true' : 'false');
+  els.useDialogStatus.textContent = submitting ? SUBMITTING_LABEL : '';
+  els.btnUseCancel.disabled = submitting;
+  els.btnUseConfirm.disabled = submitting;
+  els.btnUseConfirm.textContent = submitting ? SUBMITTING_LABEL : '确认使用';
+  // 两组「使用重置卡」提交中全部禁用（T-24-2）；非提交态由 renderReset 按最新 use 判定恢复。
+  for (const resetType of RESET_GROUP_ORDER) {
+    const button = document.getElementById(RESET_GROUP_DEFS[resetType].btnId);
+    if (button) {
+      button.disabled = true;
+      button.textContent = submitting ? SUBMITTING_LABEL : '使用重置卡';
+    }
+  }
+  syncRefreshButton();
+}
+
+/** 关闭弹窗（关闭后焦点归位：触发按钮；已禁用 / 不存在 → #reset-status）。 */
+function closeUseDialog(resetType) {
+  if (els.useDialog.open) els.useDialog.close();
+  state.dialog = null;
+  state.focusAfterRender = resetType ? RESET_GROUP_DEFS[resetType].btnId : 'reset-status';
+}
+
+async function confirmUse() {
+  if (state.submitting || !state.dialog) return; // 连点不产生第 2 次 POST（AC-11-5）
+  const resetType = state.dialog.resetType;
+  state.submitting = true;
+  els.useDialog.focus(); // T-24：提交中先聚焦 dialog（tabindex=-1）再禁用按钮，焦点不落到弹窗外
+  syncSubmittingUi();
+  try {
+    const data = await postOnce('/reset-use', { resetType });
+    closeUseDialog(resetType);
+    state.submitting = false;
+    const tone = data.result === 'success'
+      ? (typeof data.message === 'string' && data.message.includes('额度尚未更新') ? 'warn' : 'success')
+      : 'danger';
+    const message = typeof data.message === 'string' && data.message
+      ? data.message
+      : RESET_USE_FALLBACK[data.result] || USE_UNKNOWN_MESSAGE;
+    setResetStatus(message, tone); // 先写状态行，再渲染（焦点归位判定需要状态行可见）
+    if (data.summary && typeof data.summary === 'object') applySummary(data); // 与 doRefresh 同一入口（data 含 summary / throttled）
+    else render(); // 失败 / 被拒：无新 summary，按当前状态恢复（旧数据保留）
+  } catch (error) {
+    closeUseDialog(resetType);
+    state.submitting = false;
+    // 超时 / 网络 / 非 2xx / 响应不可解析 → 统一「结果未知」，不自动刷新、不重试（T-20-4 / 02 §7.4）。
+    setResetStatus(error && typeof error.message === 'string' && error.message ? error.message : USE_UNKNOWN_MESSAGE, 'danger');
+    render();
+  } finally {
+    syncRefreshButton();
+  }
+}
+
+els.useDialog.addEventListener('cancel', (event) => {
+  // Esc：空闲 = 取消（零出站）；提交中不关闭（T-24-3）。
+  if (state.submitting) {
+    event.preventDefault();
+    return;
+  }
+  const resetType = state.dialog?.resetType || null;
+  closeUseDialog(resetType);
+  render();
+});
+
+// 显式 Tab 循环（弹窗内两点循环；原生 inert 兜底，02 §4.3）。
+els.useDialog.addEventListener('keydown', (event) => {
+  if (state.submitting || event.key !== 'Tab') return;
+  const active = document.activeElement;
+  if (active === els.btnUseConfirm && !event.shiftKey) {
+    event.preventDefault();
+    els.btnUseCancel.focus();
+  } else if (active === els.btnUseCancel && event.shiftKey) {
+    event.preventDefault();
+    els.btnUseConfirm.focus();
+  }
+});
+
+els.btnUseCancel.addEventListener('click', () => {
+  if (state.submitting) return; // 提交中按钮已禁用
+  const resetType = state.dialog?.resetType || null;
+  closeUseDialog(resetType);
+  render();
+});
+
+els.btnUseConfirm.addEventListener('click', () => void confirmUse());
+
+/* ==================== 总渲染入口 ==================== */
 
 function renderPageError(message) {
   els.pageErrorText.textContent = message;
@@ -644,14 +1352,17 @@ function render() {
   show(els.content, true);
   renderHead();
   renderQuota();
+  renderReset();
   renderExpiry();
-  renderModel();
-  renderTool();
+  renderActivity();
+  renderDetail();
   updateCountdowns();
   if (state.focusAfterRender) {
-    const target = document.getElementById(state.focusAfterRender);
+    const raw = state.focusAfterRender;
     state.focusAfterRender = null;
-    if (target) target.focus();
+    const target = raw === 'reset-status' ? els.resetStatus : document.getElementById(raw);
+    if (target && !target.disabled && !target.hidden && !state.dialog) target.focus();
+    else if (els.resetStatus && !els.resetStatus.hidden && !state.dialog) els.resetStatus.focus();
   }
 }
 
@@ -690,7 +1401,7 @@ function scheduleAutoRefresh() {
   if (!Number.isFinite(sec) || sec <= 0) return; // 关闭：只在进入页面、手动刷新、倒计时归零时查询
   autoTimer = setTimeout(() => {
     autoTimer = null;
-    if (!document.hidden) void doRefresh();
+    if (!document.hidden) void doRefresh(); // 弹窗打开 / 提交中：doRefresh 守卫直接返回（02 §8-2）
     scheduleAutoRefresh();
   }, sec * 1000);
 }
@@ -710,8 +1421,10 @@ els.emptyRefresh.addEventListener('click', () => void doRefresh());
 els.pageRetry.addEventListener('click', () => void doRefresh());
 for (const id of [
   'btn-quota-retry', 'btn-quota-error-retry',
-  'btn-model-retry', 'btn-model-error-retry',
-  'btn-tool-retry', 'btn-tool-error-retry',
+  'btn-reset-retry', 'btn-reset-error-retry',
+  'btn-activity-retry', 'btn-activity-error-retry',
+  'btn-detail-model-retry', 'btn-detail-model-error-retry',
+  'btn-detail-mcp-retry', 'btn-detail-mcp-error-retry',
 ]) {
   // 区块「重试」= 一次全量刷新，与页头「刷新」共享同一节流（02 审查意见 #4）。
   document.getElementById(id)?.addEventListener('click', () => void doRefresh());

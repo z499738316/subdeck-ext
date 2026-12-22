@@ -1,10 +1,12 @@
 {
   "name": "subdeck-plugin-glm-quota",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
-  "description": "Subdeck GLM Coding Plan 用量观测插件（host.v1，纯只读）",
-  "engines": { "node": ">=26" },
+  "description": "Subdeck GLM Coding Plan 用量观测插件（host.v1，只读查询 + 用户确认后使用重置卡）",
+  "engines": {
+    "node": ">=26"
+  },
   "scripts": {
     "test": "node --test test/*.test.mjs"
   }

@@ -18,15 +18,22 @@ const ALLOWED_META_KEYS = new Set([
   'reason',
   'generation',
   'version',
+  // T-27-1：写路径新增两个枚举键（使用日志只含窗口类型与结果类别）；卡记录标识 / 请求幂等键 / 账号标识键不在白名单，无法被写入。
+  'resetType',
+  'outcome',
 ]);
-const ALLOWED_ENDPOINTS = new Set(['quota_limit', 'model_usage', 'tool_usage']);
+const ALLOWED_ENDPOINTS = new Set(['quota_limit', 'reset_list', 'activity', 'detail_model', 'detail_mcp']);
 const ALLOWED_REASONS = new Set(['manual', 'auto', 'page_enter', 'reset_reached', 'block_retry']);
 const ALLOWED_CATEGORIES = new Set(['auth', 'rate_limit', 'upstream', 'network', 'format']);
+const ALLOWED_RESET_TYPES = new Set(['FIVE_HOUR', 'WEEK']);
+const ALLOWED_OUTCOMES = new Set(['success', 'card_unavailable', 'in_progress', 'pending_refresh', 'business', 'auth', 'rate_limit', 'unknown']); // R2：写路径无 upstream 类别
 const ENUM_FIELDS = {
   endpoint: ALLOWED_ENDPOINTS,
   region: new Set(['cn', 'intl']),
   reason: ALLOWED_REASONS,
   category: ALLOWED_CATEGORIES,
+  resetType: ALLOWED_RESET_TYPES,
+  outcome: ALLOWED_OUTCOMES,
 };
 
 /** 白名单过滤 meta：未知键丢弃；字符串只放行枚举（version 例外：去控制字符限长）。 */

@@ -4,17 +4,20 @@
  */
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { UNIT_WINDOWS } from '../src/constants.js';
 import {
   changePercentageDirection,
   extractExpiry,
   friendlyLevel,
   identifyLimitWindow,
+  normalizeActivityResponse,
   normalizeLimits,
-  normalizeModelUsageResponse,
   normalizeQuotaLimitResponse,
-  normalizeToolUsageResponse,
+  normalizeResetListResponse,
+  normalizeUsageDetailResponse,
   quotaStateOf,
   resolveMcpAmounts,
+  trendOf,
   windowOfTokenLimit,
 } from '../src/normalize.js';
 
@@ -23,8 +26,8 @@ const HOUR = 3_600_000;
 const DAY = 86_400_000;
 
 // 默认（参考实现佐证）形态：5 小时与周同为 TOKENS_LIMIT，靠 unit 区分。
-const FIVE = { type: 'TOKENS_LIMIT', unit: 1, percentage: 12.7, number: 1_200_000, nextResetTime: NOW + 2 * HOUR };
-const WEEK = { type: 'TOKENS_LIMIT', unit: 2, percentage: 40, number: 40_000_000, nextResetTime: NOW + 3 * DAY };
+const FIVE = { type: 'TOKENS_LIMIT', unit: 3, percentage: 12.7, number: 1_200_000, nextResetTime: NOW + 2 * HOUR };
+const WEEK = { type: 'TOKENS_LIMIT', unit: 6, percentage: 40, number: 40_000_000, nextResetTime: NOW + 3 * DAY };
 // 兼容形态：00-request 所述命名。
 const WEEK_NAMED = { type: 'Token usage(Weekly)', percentage: 40, number: 400, nextResetTime: NOW + 3 * DAY };
 const MCP = {
@@ -55,9 +58,22 @@ test('T-06 A-4 窗口识别第一步：type 精确命名 → mcp / week / token�
   assert.equal(identifyLimitWindow(null), null);
 });
 
-test('T-06 A-4 窗口识别第二步：TOKENS_LIMIT 按重置时间窗口长度细分（unit 表为空时的启发式）', () => {
-  assert.equal(windowOfTokenLimit(FIVE, NOW), '5h'); // 2 小时后重置
-  assert.equal(windowOfTokenLimit(WEEK, NOW), 'week'); // 3 天后重置
+test('T-79 UNIT_WINDOWS 落表（助理裁决 3 实测）：恰为 {3:5h, 6:week}；查表优先于时间启发式（对抗 fixture 防两卡对调）', () => {
+  // 表值恰为 {3:'5h', 6:'week'}（AC-15-1）
+  assert.deepEqual(UNIT_WINDOWS, { 3: '5h', 6: 'week' });
+  // 查表优先：unit=3 但重置时间像周窗口 → 仍判 5 小时；unit=6 但重置时间像 5 小时 → 仍判周
+  assert.equal(windowOfTokenLimit({ type: 'TOKENS_LIMIT', unit: 3, nextResetTime: NOW + 3 * DAY }, NOW), '5h');
+  assert.equal(windowOfTokenLimit({ type: 'TOKENS_LIMIT', unit: 6, nextResetTime: NOW + 2 * HOUR }, NOW), 'week');
+  assert.equal(windowOfTokenLimit(FIVE, NOW), '5h'); // unit=3
+  assert.equal(windowOfTokenLimit(WEEK, NOW), 'week'); // unit=6
+  // unit=5 不入表（MCP 月额度仍按 type=TIME_LIMIT 识别）
+  assert.equal(Object.hasOwn(UNIT_WINDOWS, 5), false);
+  assert.equal(identifyLimitWindow('TIME_LIMIT'), 'mcp');
+});
+
+test('T-80 unit 未命中（其他值 / 缺失 / 非数字）→ 时间启发式与跨条目校正照旧生效（0.1.0 fixture 沿用）', () => {
+  assert.equal(windowOfTokenLimit({ type: 'TOKENS_LIMIT', unit: 1, nextResetTime: NOW + 2 * HOUR }, NOW), '5h');
+  assert.equal(windowOfTokenLimit({ type: 'TOKENS_LIMIT', unit: 2, nextResetTime: NOW + 3 * DAY }, NOW), 'week');
   assert.equal(windowOfTokenLimit({ type: 'TOKENS_LIMIT', nextResetTime: NOW + 5 * HOUR }, NOW), '5h'); // 5 小时边界内
   assert.equal(windowOfTokenLimit({ type: 'TOKENS_LIMIT', nextResetTime: NOW + 6 * HOUR }, NOW), '5h'); // 余量边界
   assert.equal(windowOfTokenLimit({ type: 'TOKENS_LIMIT', nextResetTime: NOW + 6 * HOUR + 1 }, NOW), 'week');
@@ -66,6 +82,10 @@ test('T-06 A-4 窗口识别第二步：TOKENS_LIMIT 按重置时间窗口长度�
   assert.equal(windowOfTokenLimit({ type: 'TOKENS_LIMIT' }, NOW), '5h');
   assert.equal(windowOfTokenLimit({ type: 'TOKENS_LIMIT', nextResetTime: NOW + 30 * DAY }, NOW), '5h');
   assert.equal(windowOfTokenLimit({ type: 'TOKENS_LIMIT', nextResetTime: 'abc' }, NOW), '5h');
+  // 非数字 / 字符串数值 unit：查表未命中 → 启发式
+  assert.equal(windowOfTokenLimit({ type: 'TOKENS_LIMIT', unit: '3', nextResetTime: NOW + 3 * DAY }, NOW), '5h'); // unit 表键为数字，字符串 '3' 未命中 → 时间启发
+  assert.equal(windowOfTokenLimit({ type: 'TOKENS_LIMIT', unit: NaN, nextResetTime: NOW + 3 * DAY }, NOW), 'week');
+  assert.equal(windowOfTokenLimit({ type: 'TOKENS_LIMIT', unit: null, nextResetTime: NOW + 2 * HOUR }, NOW), '5h');
 });
 
 test('T-06 A-4 归属互不串：默认形态（两条 TOKENS_LIMIT）与兼容命名形态，顺序打乱后 5h / 周 / MCP 各归其主（输出同序）', () => {
@@ -92,7 +112,7 @@ test('T-06 A-4 归属互不串：默认形态（两条 TOKENS_LIMIT）与兼容�
 });
 
 test('T-06 周窗口临近重置（两条 TOKENS_LIMIT 都在 5 小时内重置）：跨条目校正——重置更远的一条判为周', () => {
-  const nearWeek = { type: 'TOKENS_LIMIT', unit: 2, percentage: 70, nextResetTime: NOW + 4 * HOUR };
+  const nearWeek = { type: 'TOKENS_LIMIT', unit: 9, percentage: 70, nextResetTime: NOW + 4 * HOUR };
   for (const order of [[FIVE, nearWeek], [nearWeek, FIVE]]) {
     const limits = normalizeLimits(order, NOW);
     assert.deepEqual(limits.map((limit) => limit.id), order.map((item) => (item === FIVE ? '5h' : 'week')));
@@ -250,58 +270,6 @@ test('T-06 限长：额度条目 ≤50、usageDetails ≤50；数组非数组 �
   const details = Array.from({ length: 80 }, (_, index) => ({ modelCode: `t${index}`, usage: index }));
   assert.equal(normalizeLimits([{ ...MCP, usageDetails: details }], NOW)[0].usageDetails.length, 50);
   assert.deepEqual(normalizeLimits([{ ...MCP, usageDetails: { a: 1 } }], NOW)[0].usageDetails, []); // 非数组视为无明细
-});
-
-test('model-usage：合计在 totalUsage 内（totalModelCallCount 也在其中）；无明细数组只给合计；顶层无 data 包裹也兼容', () => {
-  const totals = normalizeModelUsageResponse({ data: { totalUsage: { totalTokensUsage: 45_230_190, totalModelCallCount: 1286 } } });
-  assert.deepEqual(totals, { totalTokens: 45_230_190, totalCalls: 1286, models: [] });
-  const topLevel = normalizeModelUsageResponse({ totalUsage: { totalTokensUsage: '7', totalModelCallCount: '1' } }); // 无 data 包裹
-  assert.deepEqual(topLevel, { totalTokens: 7, totalCalls: 1, models: [] });
-  const callsAtTop = normalizeModelUsageResponse({ data: { totalUsage: { totalTokensUsage: 7 }, totalModelCallCount: 1 } }); // 兼容调用次数在顶层
-  assert.equal(callsAtTop.totalCalls, 1);
-  const full = normalizeModelUsageResponse({
-    data: {
-      totalUsage: { totalTokensUsage: 100, totalModelCallCount: 6 },
-      models: [
-        { model: 'b', totalTokensUsage: 60, callCount: 2 },
-        { model: 'a', totalTokensUsage: 60, callCount: 3 },
-        { model: 'c', totalTokensUsage: 150, callCount: 1 },
-        { model: '', totalTokensUsage: 1 },
-      ],
-    },
-  });
-  assert.deepEqual(full.models, [
-    { name: 'c', tokens: 150, calls: 1 },
-    { name: 'a', tokens: 60, calls: 3 },
-    { name: 'b', tokens: 60, calls: 2 },
-  ]);
-  const empty = normalizeModelUsageResponse({ data: {} });
-  assert.equal(empty.totalTokens, null);
-  assert.equal(empty.totalCalls, null);
-  for (const bad of [null, [], 'str', { data: null }, { data: 'x' }, { data: [] }, JSON.parse('{"__proto__":{"x":1},"data":{}}')]) {
-    assert.throws(() => normalizeModelUsageResponse(bad), /format/);
-  }
-  assert.deepEqual(normalizeModelUsageResponse({ code: 200, data: { models: 'x' } }).models, []); // 明细键非数组 → 视为无明细
-});
-
-test('tool-usage：固定计数器形态（参考实现佐证）→ 显示名来自常量表、按次数降序；数组形态兼容；全缺 → 空', () => {
-  const counters = normalizeToolUsageResponse({ data: { totalUsage: { totalNetworkSearchCount: 12, totalWebReadMcpCount: 7, totalZreadMcpCount: 3 } } });
-  assert.deepEqual(counters.tools, [
-    { name: 'Network Searches', calls: 12 },
-    { name: 'Web Reads', calls: 7 },
-    { name: 'ZRead Calls', calls: 3 },
-  ]);
-  const partial = normalizeToolUsageResponse({ data: { totalUsage: { totalWebReadMcpCount: '9', totalZreadMcpCount: null } } });
-  assert.deepEqual(partial.tools, [{ name: 'Web Reads', calls: 9 }]); // 缺失的计数器不列出
-  const topLevel = normalizeToolUsageResponse({ totalUsage: { totalZreadMcpCount: 1 } }); // 无 data 包裹
-  assert.deepEqual(topLevel.tools, [{ name: 'ZRead Calls', calls: 1 }]);
-  const arrayForm = normalizeToolUsageResponse({ data: { tools: [{ name: 'b', callCount: 1 }, { name: 'a', callCount: 9 }, { callCount: 3 }] } });
-  assert.deepEqual(arrayForm.tools, [{ name: 'a', calls: 9 }, { name: 'b', calls: 1 }]);
-  assert.deepEqual(normalizeToolUsageResponse({ data: { tools: [] } }).tools, []);
-  assert.deepEqual(normalizeToolUsageResponse({ data: {} }).tools, []);
-  for (const bad of [null, [], 'str', { data: null }, { data: 'x' }, JSON.parse('{"__proto__":{"x":1},"data":{}}')]) {
-    assert.throws(() => normalizeToolUsageResponse(bad), /format/);
-  }
 });
 
 test('T-18/T-19 到期字段提取：有可识别毫秒字段 → { date, expired }；无 → null', () => {

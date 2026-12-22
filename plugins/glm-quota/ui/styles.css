@@ -2,6 +2,7 @@
  * GLM Coding Plan 用量插件页样式：Subdeck design token 本地镜像。
  * 变量名对齐 docs/design-tokens.css、值零差异；hex / rgba 只允许出现在本文件头镜像段，组件只用 var()。
  * 主题两套（:root,[data-theme='dark'] 与 [data-theme='light']）；断点只用 390 / 720 / 900 / 1200。
+ * 确认弹窗用原生 <dialog>（showModal 顶层，零定位 CSS、无覆盖层定位）。
  */
 
 /* ---------- token 镜像段（唯一允许出现颜色字面量的位置） ---------- */
@@ -31,6 +32,12 @@
   --shadow-card:
     inset 0 1px 0 rgba(236, 245, 255, 0.05), 0 2px 6px rgba(0, 0, 0, 0.36),
     0 16px 40px rgba(0, 0, 0, 0.26);
+  --color-overlay: rgba(2, 6, 12, 0.82);
+  --shadow-modal: 0 32px 88px rgba(0, 0, 0, 0.7);
+  --color-chart-1: #35e4ff;
+  --color-chart-2: #6c8cff;
+  --color-chart-3: #63d29a;
+  --color-chart-axis: #8fa3bc;
 }
 
 [data-theme='light'] {
@@ -56,6 +63,12 @@
   --sd-border-card: #cfdfec;
   --sd-border-soft: #cfdfec;
   --shadow-card: 0 1px 2px rgba(20, 55, 85, 0.05), 0 8px 24px rgba(20, 55, 85, 0.08);
+  --color-overlay: rgba(16, 36, 52, 0.4);
+  --shadow-modal: 0 32px 88px rgba(15, 32, 52, 0.22), 0 10px 28px rgba(15, 32, 52, 0.12);
+  --color-chart-1: #1f5c96;
+  --color-chart-2: #0b6b70;
+  --color-chart-3: #176743;
+  --color-chart-axis: #435a6e;
 }
 
 /* 非颜色 token（两主题同值）。 */
@@ -81,6 +94,7 @@
   --radius-sm: 10px;
   --radius-md: 12px;
   --radius-lg: 18px;
+  --radius-xl: 20px;
   --radius-full: 999px;
   --duration-base: 160ms;
   --tap-min: 40px;
@@ -262,6 +276,17 @@ body {
   background: var(--color-accent-soft);
 }
 
+/* 危险按钮（确认弹窗「确认使用」）：红字红边 + soft 底，不用实底红（同 xui-connector 先例）。 */
+.btn.danger {
+  border-color: var(--color-danger);
+  color: var(--color-danger);
+  background: var(--color-danger-soft);
+}
+
+.btn.danger:hover:not(:disabled) {
+  background: var(--color-danger-soft);
+}
+
 @keyframes spin {
   to {
     transform: rotate(360deg);
@@ -427,6 +452,19 @@ body {
   font-weight: 600;
 }
 
+.section-heading {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.section-heading p {
+  margin: 0;
+  font-size: var(--text-meta);
+  line-height: var(--text-meta-line);
+  overflow-wrap: anywhere;
+}
+
 .state {
   margin: 0;
   padding: 16px;
@@ -454,6 +492,32 @@ body {
 .stale-bar span {
   min-width: 0;
   overflow-wrap: anywhere;
+}
+
+/* 使用结果行内状态（读屏可感知；02 §4.2：文字 + 色边条，不用图标 / toast）。 */
+.status-line {
+  margin: 0;
+  padding: 10px 14px;
+  border-left: 3px solid var(--color-muted);
+  border-radius: 0 var(--radius-xs) var(--radius-xs) 0;
+  font-size: var(--text-meta);
+  line-height: var(--text-meta-line);
+  overflow-wrap: anywhere;
+}
+
+.status-line.ok {
+  border-left-color: var(--color-success);
+  background: var(--color-success-soft);
+}
+
+.status-line.warn {
+  border-left-color: var(--color-warn);
+  background: var(--color-warn-soft);
+}
+
+.status-line.danger {
+  border-left-color: var(--color-danger);
+  background: var(--color-danger-soft);
 }
 
 /* ---------- 额度卡（三列挂 ≥900，1440 视口下内容框约 1078 宽） ---------- */
@@ -585,7 +649,7 @@ body {
   white-space: nowrap;
 }
 
-/* ---------- 到期条 ---------- */
+/* ---------- 到期条与提示 ---------- */
 
 .notice {
   display: flex;
@@ -604,14 +668,98 @@ body {
   border-color: var(--color-danger);
 }
 
-/* ---------- 统计面板（≥900 并排两列） ---------- */
+#peak-note {
+  margin: 0;
+  grid-column: 1 / -1;
+  color: var(--color-text-soft);
+  font-size: var(--text-meta);
+  line-height: var(--text-meta-line);
+}
 
-.stats-grid {
+/* ---------- 重置卡区（02 §4） ---------- */
+
+.reset-grid {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: 16px;
+  align-items: stretch;
   min-width: 0;
 }
+
+.reset-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  padding: 16px;
+  background: var(--color-surface-raised);
+  border: 1px solid var(--sd-border-card);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-card);
+}
+
+.reset-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 28px;
+}
+
+.reset-head h3 {
+  margin: 0;
+  min-width: 0;
+  font-size: var(--text-body);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.reset-count {
+  margin: 0;
+  font-size: var(--text-title);
+  line-height: var(--text-title-line);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.reset-count .reset-count-unit {
+  font-size: var(--text-meta);
+  font-weight: 400;
+  color: var(--color-text-soft);
+  margin-left: 4px;
+}
+
+.reset-meta {
+  margin: 0;
+  font-size: var(--text-meta);
+  line-height: var(--text-meta-line);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.reset-meta .warn-strong {
+  color: var(--color-warn);
+  font-weight: 600;
+}
+
+.reset-meta.muted {
+  color: var(--color-muted);
+}
+
+.reset-card .btn {
+  margin-top: auto;
+  justify-self: start;
+}
+
+.reset-reason {
+  margin: 0;
+  font-size: var(--text-meta);
+  line-height: var(--text-meta-line);
+  color: var(--color-muted);
+  overflow-wrap: anywhere;
+}
+
+/* ---------- 统计井与图表（02 §5 / §7.2） ---------- */
 
 .panel {
   display: grid;
@@ -638,40 +786,327 @@ body {
   overflow-wrap: anywhere;
 }
 
-#model-body,
-#tool-body {
+.stat-grid {
   display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px;
   min-width: 0;
 }
 
-.summary {
+.stat-well {
+  display: grid;
+  gap: 4px;
+  align-content: start;
+  min-width: 0;
+  padding: 12px 16px;
+  background: var(--color-surface-sunken);
+  border-radius: var(--radius-sm);
+}
+
+.stat-well .stat-label {
+  margin: 0;
+  font-size: var(--text-meta);
+  line-height: var(--text-meta-line);
+  color: var(--color-text-soft);
+}
+
+.stat-well .stat-value {
+  margin: 0;
+  font-size: var(--text-title);
+  line-height: var(--text-title-line);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.stat-well .stat-hint {
+  margin: 0;
+  font-size: var(--text-hint);
+  line-height: var(--text-meta-line);
+  font-family: var(--font-mono);
+  color: var(--color-muted);
+  overflow-wrap: anywhere;
+}
+
+.trend-up {
+  color: var(--color-success);
+}
+
+.trend-down {
+  color: var(--color-danger);
+}
+
+/* ---------- 图表通用（零依赖 SVG / CSS；T-25） ---------- */
+
+.chart-block {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
+.chart-head {
   display: flex;
   flex-wrap: wrap;
   align-items: baseline;
-  gap: 8px 24px;
-  margin: 0;
+  justify-content: space-between;
+  gap: 4px 12px;
+  min-width: 0;
 }
 
-.summary dt {
+.chart-head h3 {
+  margin: 0;
+  font-size: var(--text-body);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.chart-head .chart-peak {
   font-size: var(--text-meta);
   line-height: var(--text-meta-line);
   color: var(--color-muted);
+  white-space: nowrap;
 }
 
-.summary dd {
+.legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  font-size: var(--text-meta);
+  line-height: var(--text-meta-line);
+  color: var(--color-text-soft);
+  min-width: 0;
+}
+
+.swatch {
+  display: inline-block;
+  width: 12px;
+  height: 12px;
+  border-radius: 3px;
+  vertical-align: -1px;
+}
+
+.swatch.solid-1 {
+  background: var(--color-chart-1);
+}
+
+.swatch.solid-2 {
+  background: var(--color-chart-2);
+}
+
+.swatch.solid-3 {
+  background: var(--color-chart-3);
+}
+
+/* 纹理 = 在实色柱上用 --color-surface-raised 刮出条纹 / 圆点（深浅色下都与卡底高对比）。 */
+.swatch.stripe {
+  background:
+    repeating-linear-gradient(45deg, transparent 0 2px, var(--color-surface-raised) 2px 4px),
+    var(--color-chart-1);
+}
+
+.swatch.dots {
+  background:
+    radial-gradient(var(--color-surface-raised) 1.5px, transparent 2px),
+    var(--color-chart-2);
+}
+
+.chart-scroll {
+  overflow-x: auto;
+  min-width: 0;
+}
+
+.chart-scroll svg {
+  display: block;
+  height: 144px;
+}
+
+svg.svg-mini {
+  height: 40px;
+}
+
+.chart-scroll svg .bar {
+  fill: var(--color-chart-1);
+}
+
+.chart-scroll svg .bar-mcp {
+  fill: var(--color-chart-2);
+}
+
+.chart-scroll svg .bar-peak {
+  fill: var(--color-chart-1);
+}
+
+.chart-scroll svg .axis {
+  fill: var(--color-chart-axis);
+  font-size: 12px;
+  font-family: var(--font-mono);
+}
+
+.chart-scroll svg .bar-label {
+  fill: var(--color-text-soft);
+  font-size: 11px;
+  font-family: var(--font-mono);
+}
+
+/* 高峰纹理 pattern 内的刮色条 / 圆点（id 为代码常量，上游字符串不进任何属性）。 */
+.chart-scroll svg .pattern-stripe {
+  fill: var(--color-surface-raised);
+}
+
+.chart-scroll svg .pattern-dots {
+  fill: var(--color-surface-raised);
+}
+
+.chart-axis {
+  border-bottom: 1px solid var(--color-chart-axis);
+}
+
+.chart-note {
   margin: 0;
-  font-size: var(--text-body-lg);
-  line-height: var(--text-body-lg-line);
-  font-weight: 600;
+  font-size: var(--text-meta);
+  line-height: var(--text-meta-line);
+  color: var(--color-muted);
+  overflow-wrap: anywhere;
 }
 
+/* 按模型堆叠条（div + CSS，不滚动；02 §5）。 */
+.model-row {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--sd-border-soft);
+}
+
+.model-row-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.model-row-head .name {
+  min-width: 0;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  font-size: var(--text-meta);
+  line-height: var(--text-meta-line);
+}
+
+.model-row-head .num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  font-size: var(--text-meta);
+  white-space: nowrap;
+}
+
+.bar-stack {
+  display: flex;
+  width: 100%;
+  height: 12px;
+  border-radius: var(--radius-xs);
+  background: var(--color-surface-sunken);
+  overflow: hidden;
+}
+
+.bar-seg {
+  height: 100%;
+}
+
+.bar-seg.seg-cached {
+  background: var(--color-chart-1);
+}
+
+/* 未缓存输入：chart-2 实色 + raised 条纹；输出：chart-3 实色 + raised 圆点（02 §5 固定段序）。 */
+.bar-seg.seg-uncached {
+  background:
+    repeating-linear-gradient(45deg, transparent 0 2px, var(--color-surface-raised) 2px 4px),
+    var(--color-chart-2);
+}
+
+.bar-seg.seg-output {
+  background:
+    radial-gradient(var(--color-surface-raised) 1.5px, transparent 2px),
+    var(--color-chart-3);
+}
+
+.model-segments {
+  margin: 0;
+  font-size: var(--text-meta);
+  line-height: var(--text-meta-line);
+  color: var(--color-text-soft);
+  overflow-wrap: anywhere;
+}
+
+/* MCP 调用分布行（02 §5）。 */
+.mcp-row {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--sd-border-soft);
+}
+
+.mcp-row-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.mcp-row-head .name {
+  min-width: 0;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  font-size: var(--text-meta);
+  line-height: var(--text-meta-line);
+}
+
+.mcp-row-head .num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: var(--text-meta);
+  white-space: nowrap;
+}
+
+.mcp-bar {
+  width: 100%;
+  height: 8px;
+  border-radius: var(--radius-full);
+  background: var(--color-surface-sunken);
+  overflow: hidden;
+}
+
+.mcp-bar-fill {
+  height: 100%;
+  border-radius: inherit;
+  background: var(--color-chart-2);
+}
+
+/* 数据表（每图「查看数据」披露的真实 <table>；02 §5）。 */
 .table-wrap {
   min-width: 0;
   overflow-x: auto; /* 仅作兜底：列宽已按 390 核算，不应出现横向滚动 */
 }
 
-.usage-table {
+.data-table-scroll {
+  max-height: 240px;
+  overflow: auto;
+  min-width: 0;
+}
+
+.usage-table,
+.data-table {
   width: 100%;
   border-collapse: collapse;
   table-layout: fixed;
@@ -680,7 +1115,9 @@ body {
 }
 
 .usage-table th,
-.usage-table td {
+.usage-table td,
+.data-table th,
+.data-table td {
   height: 40px;
   padding: 0 8px;
   text-align: left;
@@ -689,18 +1126,21 @@ body {
   overflow-wrap: anywhere;
 }
 
-.usage-table th {
+.usage-table th,
+.data-table th {
   background: var(--color-surface-sunken);
   color: var(--color-text-soft);
   font-weight: 600;
 }
 
-.usage-table .name {
+.usage-table .name,
+.data-table .name {
   min-width: 0;
   overflow-wrap: anywhere;
 }
 
-.usage-table .num {
+.usage-table .num,
+.data-table .num {
   width: 32%;
   white-space: nowrap;
   text-align: right;
@@ -708,6 +1148,96 @@ body {
 
 .expand-row {
   justify-self: start;
+}
+
+/* ---------- 明细区栅格（02 §3.2：grid-template-areas） ---------- */
+
+#detail-body {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+  grid-template-areas:
+    'tiles'
+    'model'
+    'mcp'
+    'trend'
+    'note';
+}
+
+#detail-tiles {
+  grid-area: tiles;
+}
+
+#detail-model-list {
+  grid-area: model;
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
+#detail-mcp {
+  grid-area: mcp;
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
+#detail-trend {
+  grid-area: trend;
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
+#peak-note {
+  grid-area: note;
+}
+
+/* 模型半区无旧数据出错：错误块在 #detail-body 之前全宽显示，tiles / model / trend 隐藏，MCP 半区照常（02 §6.1）。 */
+#detail-body.model-error #detail-tiles,
+#detail-body.model-error #detail-model-list,
+#detail-body.model-error #detail-trend {
+  display: none;
+}
+
+/* ---------- 确认弹窗（原生 <dialog>；零定位 CSS，无 fixed / absolute 遮罩） ---------- */
+
+dialog.dialog {
+  width: min(480px, 100% - 32px);
+  max-height: calc(100% - 32px);
+  overflow-y: auto;
+  padding: 24px;
+  border: 1px solid var(--sd-border-card);
+  border-radius: var(--radius-xl);
+  background: var(--color-surface-raised);
+  color: var(--color-text);
+  box-shadow: var(--shadow-modal);
+}
+
+dialog.dialog::backdrop {
+  background: var(--color-overlay);
+}
+
+dialog.dialog h2 {
+  margin: 0 0 12px;
+  font-size: var(--text-title-sm);
+  line-height: var(--text-title-sm-line);
+  font-weight: 600;
+}
+
+dialog.dialog p {
+  margin: 0 0 12px;
+  font-size: var(--text-body);
+  line-height: var(--text-body-line);
+  color: var(--color-text-soft);
+  overflow-wrap: anywhere;
+}
+
+.dialog-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 8px;
 }
 
 /* ---------- 页脚说明 ---------- */
@@ -730,6 +1260,18 @@ body {
   .quota-card-wide {
     grid-column: 1 / -1;
   }
+
+  .reset-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .stat-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+
+  .dialog-foot {
+    gap: 8px;
+  }
 }
 
 @media (min-width: 900px) {
@@ -741,8 +1283,15 @@ body {
     grid-column: auto;
   }
 
-  .stats-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+  /* 明细区 ≥900 双列：左按模型、右 MCP；趋势与说明跨两列通栏（02 §3.2）。 */
+  #detail-body {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    grid-template-areas:
+      'tiles tiles'
+      'model mcp'
+      'trend trend'
+      'note note';
+    align-items: start;
   }
 }
 
@@ -759,6 +1308,11 @@ body {
   .btn {
     min-width: 80px;
     padding: 0 12px;
+  }
+
+  /* 弹窗占满内容框宽度时两钮等宽（02 §4.3；复用 390 断点、不新增断点）。 */
+  .dialog-foot .btn {
+    flex: 1;
   }
 }
 

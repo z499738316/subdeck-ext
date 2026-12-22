@@ -36,12 +36,14 @@ export function createThrottle({ now = () => Date.now(), minIntervalMs = MIN_REF
   /**
    * 节流 + 在途合并入口。
    * run: () => Promise<summary>（真实刷新，调用方保证每端点恰 1 次请求、不自动重试）。
+   * options.bypassCooldown：一次性冷却绕过（T-28-2：成功使用重置卡后的追加刷新是唯一允许绕过冷却的路径，
+   * 由调用方消费一次性标记后传入；页面无法设置——/refresh 不接受任何参数）。在途合并不受绕过影响。
    * 返回 { summary, updatedAt, throttled, retryAfterSec?, staleGeneration?, fromThrottle? }。
    */
-  async function run(run) {
+  async function run(run, { bypassCooldown = false } = {}) {
     const existing = inFlight;
     if (existing && existing.generation === generation) return existing.promise; // 在途合并
-    if (isThrottled()) return { ...throttledResponse(), fromThrottle: true };
+    if (!bypassCooldown && isThrottled()) return { ...throttledResponse(), fromThrottle: true };
     const currentGeneration = generation;
     // 在第一个 await 之前把 Promise 放入在途表（T-11-2）。
     const promise = (async () => {

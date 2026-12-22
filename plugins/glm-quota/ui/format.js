@@ -158,3 +158,73 @@ export function collectFutureResets(limits, nowMs = Date.now()) {
   }
   return out;
 }
+
+/* ==================== 0.2.0 统计区展示（零 DOM 依赖，node --test 可直接单测） ==================== */
+
+/**
+ * 大数紧凑写法（02 §5）：null/非有限 → 「—」；< 10,000 千分位整数；< 1e6 → 45.2K；< 1e9 → 848.0M；否则 2.41B。
+ * 与 web 端同量级可对照；完整值一律 formatCount（提示行与数据表）。
+ */
+export function formatCompact(value) {
+  if (value === null || value === undefined || !Number.isFinite(value) || value < 0) return '—';
+  if (value < 10_000) return formatCount(value);
+  if (value < 1e6) return `${(value / 1e3).toFixed(1)}K`;
+  if (value < 1e9) return `${(value / 1e6).toFixed(1)}M`;
+  return `${(value / 1e9).toFixed(2)}B`;
+}
+
+/** 趋势文字（02 §7.2）：「较上一周期 ↑12.3%」/「较上一周期 ↓4.5%」/「较上一周期持平」；不可识别 → null。 */
+export function formatTrend(trend) {
+  if (!trend || typeof trend !== 'object') return null;
+  const { direction, percent } = trend;
+  if (direction === 'flat') return '较上一周期持平';
+  if (direction === 'up' && Number.isFinite(percent)) return `较上一周期 ↑${formatTrendPercent(percent)}%`;
+  if (direction === 'down' && Number.isFinite(percent)) return `较上一周期 ↓${formatTrendPercent(percent)}%`;
+  return null;
+}
+
+/** 趋势百分比（1 位小数；非有限 → '—' 保持数值位不出现 NaN）。 */
+function formatTrendPercent(value) {
+  if (!Number.isFinite(value)) return '—';
+  return (Math.round(value * 10) / 10).toFixed(1);
+}
+
+/** 累计使用时长（AC-12：换算为小时、1 位小数）→「27.4 小时」；缺失/非法 → null。 */
+export function formatDurationHours(ms) {
+  if (ms === null || ms === undefined || !Number.isFinite(ms) || ms < 0) return null;
+  return `${(ms / 3_600_000).toFixed(1)} 小时`;
+}
+
+/** 连续使用（AC-12-1）：「当前 N 天 / 最长 M 天」；缺一天 → 「—」。 */
+export function formatStreak(current, longest) {
+  const hasCurrent = Number.isFinite(current) && current >= 0;
+  const hasLongest = Number.isFinite(longest) && longest >= 0;
+  if (!hasCurrent && !hasLongest) return null;
+  const currentText = hasCurrent ? formatCount(current) : '—';
+  const longestText = hasLongest ? formatCount(longest) : '—';
+  return `当前 ${currentText} 天 / 最长 ${longestText} 天`;
+}
+
+/**
+ * 比率显示（缓存命中率 / 低峰期占比）：0–100 数 → 「X.X%」；null/非有限 → null（井显示「—」）。
+ * 入参是后端已归一的 0–100 数（接口真实口径为 0–1，由 src/normalize.js 按整响应证据 ×100）；本函数只格式化，不做量纲换算。
+ */
+export function formatShare(value) {
+  if (value === null || value === undefined || !Number.isFinite(value) || value < 0 || value > 100) return null;
+  return `${(Math.round(value * 10) / 10).toFixed(1)}%`;
+}
+
+/** 每槽柱宽（02 §5：槽内占 60%）。 */
+export const CHART_SLOT_FILL = 0.6;
+
+/** 图表几何（02 §13：纯函数）——滚动容器最小宽度 = 槽数 × 槽宽下限；非有限输入 → null。 */
+export function chartGeometry(slotCount, minSlotWidth) {
+  if (!Number.isFinite(slotCount) || !Number.isFinite(minSlotWidth) || slotCount <= 0 || minSlotWidth <= 0) return null;
+  return { minWidth: Math.ceil(slotCount * minSlotWidth) };
+}
+
+/** 「最高 {compact}」（02 §11 #40）：最大值非法 → null。 */
+export function formatPeakLabel(max) {
+  if (!Number.isFinite(max) || max <= 0) return null;
+  return `最高 ${formatCompact(max)}`;
+}

@@ -14,7 +14,7 @@ Sub-Deck 目前是资源、聚合、AI 网关、监控与 MCP 的单实例自托
 1. **3x-ui 连接器**：管理一个或多个 3x-ui 面板，把 3x-ui 客户端（client）同步为 Subdeck 代理订阅，支持按客户端生成订阅、节点选择、流量与状态同步。
 2. **WorkBuddy 适配器**：封装第三方 WorkBuddy 账号转 API 能力，在 Subdeck 里提供账号/配置界面，并接入 AI 网关——按宿主方案 B（`docs/plugin-host.md`「AI 适配器接入（阶段 B）」）：插件经公共路由 `/plugin-http/<id>/v1` 对外提供 OpenAI Chat / Models 兼容面（`GET /v1/models`、`POST /v1/chat/completions`，流式/非流式），插件自管 API Key；不改 `/ai/<slug>` 网关、不新增 `plugin:<id>` 上游。v0.2.0 已实现（插件内 Node 实现，不依赖外部 workbuddy2api 进程）。
 
-除上述首批场景外，`plugins/glm-quota/` 提供智谱 / Z.ai GLM Coding Plan 用量的只读观测（`utility` 类型，需求细节见其 README；不另立 FR）。
+除上述首批场景外，`plugins/glm-quota/` 提供智谱 / Z.ai GLM Coding Plan 用量的只读查询，并支持用户确认后使用重置卡（`utility` 类型，0.2.0 起唯一写操作；需求细节见其 README；不另立 FR）。
 
 目标：
 

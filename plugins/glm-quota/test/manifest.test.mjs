@@ -17,12 +17,12 @@ const HOST_API_TOKENS = [
   'notifications.emit', 'log.write',
 ];
 
-test('T-28 标识与 3.1 一致（id 与目录同名、name / menu.label、type、version、icon、path、dataVersion、configReload）', () => {
+test('T-28/T-89 标识与 3.1 一致（id 与目录同名、name / menu.label、type、version、icon、path、dataVersion、configReload）', () => {
   assert.equal(manifest.apiVersion, 'host.v1');
   assert.equal(manifest.id, 'glm-quota');
   assert.equal(path.basename(pluginRoot), manifest.id);
   assert.equal(manifest.name, 'GLM Coding Plan 用量');
-  assert.equal(manifest.version, '0.1.0');
+  assert.equal(manifest.version, '0.2.0');
   assert.equal(manifest.type, 'utility');
   assert.equal(manifest.entry, 'src/index.js');
   assert.deepEqual(manifest.ui, { entry: 'ui/index.html' });
@@ -33,6 +33,12 @@ test('T-28 标识与 3.1 一致（id 与目录同名、name / menu.label、type�
   assert.ok(fs.existsSync(path.join(pluginRoot, manifest.entry)));
   assert.ok(fs.existsSync(path.join(pluginRoot, manifest.ui.entry)));
   assert.ok(manifest.description.length <= 200);
+  // 0.2.0 描述变更（裁决 4 的唯一 manifest 豁免项）：含「使用重置卡」、不再自称「只读」
+  assert.ok(manifest.description.includes('使用重置卡'), manifest.description);
+  assert.equal(manifest.description.includes('只读'), false, 'description 不再自称只读');
+  assert.equal(pkg.version, '0.2.0');
+  assert.equal(pkg.description.includes('使用重置卡'), true);
+  assert.equal(pkg.description.includes('纯只读'), false);
 });
 
 test('T-28 compatibility：下限高于 4.26.1（02 审查意见 #1：宿主 4.26.1 及更早不反射 ACAO: null，页面无响应）', () => {

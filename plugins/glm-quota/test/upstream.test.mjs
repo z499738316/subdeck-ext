@@ -1,9 +1,15 @@
-/* 出站适配单测（安全红线 T-01 出站边界、T-03 非 2xx 响应体不保留、T-05 入参零参与）。
- * 传输全部走注入桩，不访问外网。
+/* 出站适配单测（安全红线 T-01 / T-19 / T-21 出站边界、T-03 非 2xx 响应体不保留、T-05 入参零参与）。
+ * 传输全部走注入桩，不访问外网。时间参数按 Asia/Shanghai（+08:00）显式生成（裁决 2），黄金值钉死。
  */
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { ENDPOINT_PATHS, REQUEST_HEADERS, UPSTREAM_TIMEOUT_MS } from '../src/constants.js';
+import {
+  ENDPOINT_METHODS,
+  ENDPOINT_PATHS,
+  REQUEST_HEADERS,
+  RESET_USE_TIMEOUT_MS,
+  UPSTREAM_TIMEOUT_MS,
+} from '../src/constants.js';
 import {
   buildUpstreamHeaders,
   buildUpstreamUrl,
@@ -12,19 +18,26 @@ import {
   fetchUpstreamEndpoint,
   formatWindowParam,
   hostOfRegion,
+  shanghaiDayStart,
 } from '../src/upstream.js';
 import { FAKE_KEY, hostError } from './helpers.mjs';
 
 const NOW = Date.UTC(2026, 11, 22, 8, 0, 0);
-const PATHS = Object.values(ENDPOINT_PATHS);
+const GET_PATHS = [
+  ENDPOINT_PATHS.quotaLimit,
+  ENDPOINT_PATHS.resetList,
+  ENDPOINT_PATHS.activity,
+  ENDPOINT_PATHS.usageDetail,
+];
 
 function pad(value) {
   return String(value).padStart(2, '0');
 }
 
-function localTime(ms) {
-  const date = new Date(ms);
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+function shanghaiTime(ms) {
+  // 对照实现：UTC 分量 + 8h（与 formatWindowParam 的固定偏移一致）。
+  const shifted = new Date(ms + 8 * 3600_000);
+  return `${shifted.getUTCFullYear()}-${pad(shifted.getUTCMonth() + 1)}-${pad(shifted.getUTCDate())} ${pad(shifted.getUTCHours())}:${pad(shifted.getUTCMinutes())}:${pad(shifted.getUTCSeconds())}`;
 }
 
 /** 记录型传输桩：返回预设响应，或抛宿主错误。 */
@@ -46,24 +59,46 @@ test('T-01-1 主机只来自冻结映射：cn → open.bigmodel.cn、intl → ap
   }
 });
 
-test('T-01-2 URL = https + 常量主机 + 常量路径 + 时间参数（%20 编码）；region / endpoint 非法 → null', () => {
+test('T-01-2 路径恰为 4 条 GET + 1 条 POST 常量；方法来自冻结方法表；URL = https + 常量主机 + 常量路径 + 白名单 query', () => {
+  // 恰 4 条 GET 路径 + 1 条 POST 路径（T-21-1；model-usage / tool-usage 已随功能移除、不留休眠）
+  assert.deepEqual(Object.keys(ENDPOINT_PATHS).sort(), ['activity', 'quotaLimit', 'resetList', 'resetUse', 'usageDetail']);
+  assert.deepEqual(GET_PATHS, [
+    '/api/monitor/usage/quota/limit',
+    '/api/biz/customer-package-reset/list',
+    '/api/monitor/token-usage/activity',
+    '/api/monitor/token-usage/usage-detail',
+  ]);
+  assert.equal(ENDPOINT_PATHS.resetUse, '/api/biz/customer-package-reset/use');
+  assert.deepEqual({ ...ENDPOINT_METHODS }, {
+    quotaLimit: 'GET', resetList: 'GET', activity: 'GET', usageDetail: 'GET', resetUse: 'POST',
+  });
+  // /api/biz/ 下只允许 reset/list 与 reset/use 两条（T-21-1）
+  assert.equal(GET_PATHS.filter((path) => path.startsWith('/api/biz/')).length, 1);
   assert.equal(buildUpstreamUrl('cn', 'quotaLimit'), `https://open.bigmodel.cn${ENDPOINT_PATHS.quotaLimit}`);
-  const url = buildUpstreamUrl('intl', 'modelUsage', { startTime: '2026-12-21 08:00:00', endTime: '2026-12-22 08:00:00' });
-  assert.equal(url, `https://api.z.ai${ENDPOINT_PATHS.modelUsage}?startTime=2026-12-21%2008%3A00%3A00&endTime=2026-12-22%2008%3A00%3A00`);
-  const parsed = new URL(url);
-  assert.equal(parsed.protocol, 'https:');
-  assert.equal(parsed.searchParams.get('startTime'), '2026-12-21 08:00:00');
-  // 只有白名单时间键、且值必须是时间串格式才进入 query；任意输入不透传
-  assert.equal(buildUpstreamUrl('cn', 'toolUsage', { url: 'http://169.254.169.254/', apiKey: FAKE_KEY, startTime: 'not-a-time' }), `https://open.bigmodel.cn${ENDPOINT_PATHS.toolUsage}`);
+  const url = buildUpstreamUrl('cn', 'activity', { startTime: '2026-12-21 08:00:00', endTime: '2026-12-22 08:00:00', type: '1' });
+  assert.equal(url, `https://open.bigmodel.cn${ENDPOINT_PATHS.activity}?startTime=2026-12-21%2008%3A00%3A00&endTime=2026-12-22%2008%3A00%3A00&type=1`);
+  assert.equal(new URL(url).protocol, 'https:');
+  assert.equal(new URL(url).searchParams.get('type'), '1');
+  // 白名单外 / 非法值一律丢弃，不拼接（T-21-4）：usageType 非枚举、type 非常量、query 键任意注入
+  assert.equal(
+    buildUpstreamUrl('cn', 'usageDetail', { startTime: '2026-12-21 08:00:00', endTime: '2026-12-22 08:00:00', type: '1', usageType: 'DROP TABLE' }),
+    `https://open.bigmodel.cn${ENDPOINT_PATHS.usageDetail}?startTime=2026-12-21%2008%3A00%3A00&endTime=2026-12-22%2008%3A00%3A00&type=1`,
+  );
+  assert.equal(
+    buildUpstreamUrl('cn', 'usageDetail', { startTime: '2026-12-21 08:00:00', endTime: '2026-12-22 08:00:00', type: '9', usageType: 'MODEL', url: 'http://169.254.169.254/', apiKey: FAKE_KEY }),
+    `https://open.bigmodel.cn${ENDPOINT_PATHS.usageDetail}?startTime=2026-12-21%2008%3A00%3A00&endTime=2026-12-22%2008%3A00%3A00&usageType=MODEL`,
+  );
   assert.equal(buildUpstreamUrl('evil', 'quotaLimit'), null);
   assert.equal(buildUpstreamUrl('cn', 'nope'), null);
   assert.equal(buildUpstreamUrl('cn', '__proto__'), null);
-  // 恰 3 条常量路径
-  assert.deepEqual(PATHS, [
-    '/api/monitor/usage/quota/limit',
-    '/api/monitor/usage/model-usage',
-    '/api/monitor/usage/tool-usage',
-  ]);
+});
+
+test('T-19-2 / T-26-2 纵深防御：非 cn 主机拒绝构造 use 的 URL；use 无 query', () => {
+  assert.equal(buildUpstreamUrl('intl', 'resetUse'), null);
+  assert.equal(buildUpstreamUrl('evil.com', 'resetUse'), null);
+  const url = buildUpstreamUrl('cn', 'resetUse');
+  assert.equal(url, `https://open.bigmodel.cn${ENDPOINT_PATHS.resetUse}`);
+  assert.equal(new URL(url).search, '');
 });
 
 test('T-01-3 请求头恰为 authorization + 常量头；authorization = Key 原值，无 Bearer 前缀；无 cookie / referer / origin / x-forwarded-*', () => {
@@ -79,30 +114,58 @@ test('T-01-3 请求头恰为 authorization + 常量头；authorization = Key 原
   }
 });
 
-test('T-14 时间参数格式 YYYY-MM-DD HH:mm:ss（进程本地时区），24h 窗口 = 当前时刻往前 24 小时', () => {
-  assert.equal(formatWindowParam(NOW), localTime(NOW));
+test('T-14 时间参数按 Asia/Shanghai（+08:00）显式生成（不依赖进程本地时区）；黄金值：UTC 16:30 = 上海次日 00:30', () => {
+  // 跨日界黄金值（test-plan 3.4-1）：UTC 2026-12-22T16:30Z → 上海 2026-12-23 00:30:00
+  assert.equal(formatWindowParam(Date.UTC(2026, 11, 22, 16, 30, 0)), '2026-12-23 00:30:00');
+  // 未跨日（test-plan 3.4-2）：UTC 2026-01-01T15:59Z → 上海 2026-01-01 23:59:00
+  assert.equal(formatWindowParam(Date.UTC(2026, 0, 1, 15, 59, 0)), '2026-01-01 23:59:00');
+  // 跨年 + 跨日（test-plan 3.4-3）：UTC 2025-12-31T16:30Z → 上海 2026-01-01 00:30:00
+  assert.equal(formatWindowParam(Date.UTC(2025, 11, 31, 16, 30, 0)), '2026-01-01 00:30:00');
   assert.equal(formatWindowParam(NaN), null);
+  // 「今天」00:00 起点：上海日界（30 天窗口 = 今天往回 29 天；3 天 = 往回 2 天）
+  assert.equal(shanghaiDayStart(Date.UTC(2026, 11, 22, 16, 30, 0), 29), Date.UTC(2026, 10, 24, 0, 0, 0) - 8 * 3600_000);
+  assert.equal(formatWindowParam(shanghaiDayStart(Date.UTC(2026, 11, 22, 16, 30, 0), 29)), '2026-11-24 00:00:00');
+  assert.equal(formatWindowParam(shanghaiDayStart(Date.UTC(2026, 11, 22, 16, 30, 0), 2)), '2026-12-21 00:00:00');
+  // 跨年黄金值：上海 2026-01-01 00:30 → 30 天窗口起点 2025-12-03 00:00:00、3 天窗口起点 2025-12-30 00:00:00
+  assert.equal(formatWindowParam(shanghaiDayStart(Date.UTC(2025, 11, 31, 16, 30, 0), 29)), '2025-12-03 00:00:00');
+  assert.equal(formatWindowParam(shanghaiDayStart(Date.UTC(2025, 11, 31, 16, 30, 0), 2)), '2025-12-30 00:00:00');
+  assert.equal(shanghaiDayStart(NOW, -1), null);
+  assert.equal(shanghaiDayStart(NaN, 1), null);
+  assert.equal(shanghaiDayStart(NOW, 1.5), null);
+});
+
+test('T-14 出站 URL 的时间参数 = Asia/Shanghai 窗口；endTime 恒为当前时刻（不构造 23:59:59 结尾）', async () => {
   const seen = [];
   const httpRequest = async (req) => {
     seen.push(req);
-    return { status: 200, headers: {}, body: '{"data":{}}' };
+    return { status: 200, headers: {}, body: '{"code":200,"data":{}}' };
   };
   const recording = createUpstreamClient({ httpRequest, timeoutMs: 5000 });
-  return Promise.all([
-    recording.fetchModelUsage('cn', FAKE_KEY, NOW - 86_400_000, NOW),
-    recording.fetchToolUsage('cn', FAKE_KEY, NOW - 86_400_000, NOW),
+  const start30 = shanghaiDayStart(NOW, 29);
+  const start3 = shanghaiDayStart(NOW, 2);
+  await Promise.all([
     recording.fetchQuotaLimit('cn', FAKE_KEY),
-  ]).then(() => {
-    const model = new URL(seen[0].url);
-    const tool = new URL(seen[1].url);
-    assert.equal(model.pathname, ENDPOINT_PATHS.modelUsage);
-    assert.equal(model.searchParams.get('startTime'), localTime(NOW - 86_400_000));
-    assert.equal(model.searchParams.get('endTime'), localTime(NOW));
-    assert.deepEqual([...model.searchParams.keys()], ['startTime', 'endTime']);
-    assert.equal(tool.pathname, ENDPOINT_PATHS.toolUsage);
-    assert.equal(new URL(seen[2].url).search, ''); // quota/limit 无 query
-    assert.equal(seen[2].url.includes(FAKE_KEY), false); // Key 绝不进 URL
-  });
+    recording.fetchResetList('cn', FAKE_KEY),
+    recording.fetchActivity('cn', FAKE_KEY, start30, NOW),
+    recording.fetchUsageDetail('cn', FAKE_KEY, 'MODEL', start3, NOW),
+    recording.fetchUsageDetail('cn', FAKE_KEY, 'MCP', start3, NOW),
+  ]);
+  const byPath = (path) => seen.map((req) => new URL(req.url)).filter((url) => url.pathname === path);
+  assert.equal(byPath(ENDPOINT_PATHS.quotaLimit)[0].search, ''); // quota/limit 无 query
+  const resetList = byPath(ENDPOINT_PATHS.resetList)[0];
+  assert.deepEqual([...resetList.searchParams.keys()], ['targetType']);
+  assert.equal(resetList.searchParams.get('targetType'), 'PERSONAL');
+  const activity = byPath(ENDPOINT_PATHS.activity)[0];
+  assert.deepEqual([...activity.searchParams.keys()], ['startTime', 'endTime', 'type']);
+  assert.equal(activity.searchParams.get('startTime'), shanghaiTime(start30));
+  assert.equal(activity.searchParams.get('endTime'), shanghaiTime(NOW)); // 终点恒为当前时刻
+  assert.equal(activity.searchParams.get('type'), '1');
+  const detailModel = byPath(ENDPOINT_PATHS.usageDetail).at(0);
+  const detailMcp = byPath(ENDPOINT_PATHS.usageDetail).at(1);
+  assert.equal(detailModel.searchParams.get('usageType'), 'MODEL');
+  assert.equal(detailMcp.searchParams.get('usageType'), 'MCP');
+  assert.equal(detailModel.searchParams.get('startTime'), shanghaiTime(start3));
+  assert.equal(seen[0].url.includes(FAKE_KEY), false); // Key 绝不进 URL
 });
 
 test('T-01-4/5 Key 不合规或 region 非法 → 不出站（传输桩零调用）', async () => {
@@ -123,7 +186,7 @@ test('T-01-4/5 Key 不合规或 region 非法 → 不出站（传输桩零调用
   assert.equal(calls.length, 0);
 });
 
-test('T-01 出站请求形状：固定 GET、无 body、显式 timeoutMs（默认 15000，钳制 100–30000）', async () => {
+test('T-01/T-19 出站请求形状：GET 无 body；POST 仅 use 一条常量路径、body 由插件序列化、超时 30s（钳制 100–30000）', async () => {
   const { calls, httpRequest } = transport();
   await fetchUpstreamEndpoint({ region: 'cn', endpoint: 'quotaLimit', query: {}, apiKey: FAKE_KEY, httpRequest });
   assert.equal(calls.length, 1);
@@ -131,12 +194,23 @@ test('T-01 出站请求形状：固定 GET、无 body、显式 timeoutMs（默�
   assert.equal(Object.hasOwn(calls[0], 'body'), false);
   assert.equal(calls[0].timeoutMs, UPSTREAM_TIMEOUT_MS);
   assert.deepEqual(Object.keys(calls[0]).sort(), ['headers', 'method', 'timeoutMs', 'url']);
+  // POST（use）：方法/路径只来自常量表；timeoutMs 默认 30 秒（裁决 5）
   const t2 = transport();
-  await fetchUpstreamEndpoint({ region: 'cn', endpoint: 'quotaLimit', apiKey: FAKE_KEY, httpRequest: t2.httpRequest, timeoutMs: 999_999 });
-  assert.equal(t2.calls[0].timeoutMs, 30000);
+  await fetchUpstreamEndpoint({ region: 'cn', endpoint: 'resetUse', apiKey: FAKE_KEY, httpRequest: t2.httpRequest, body: '{"targetType":"PERSONAL"}' });
+  assert.equal(t2.calls[0].method, 'POST');
+  assert.equal(new URL(t2.calls[0].url).pathname, ENDPOINT_PATHS.resetUse);
+  assert.equal(t2.calls[0].timeoutMs, RESET_USE_TIMEOUT_MS);
+  assert.equal(t2.calls[0].body, '{"targetType":"PERSONAL"}');
   const t3 = transport();
-  await fetchUpstreamEndpoint({ region: 'cn', endpoint: 'quotaLimit', apiKey: FAKE_KEY, httpRequest: t3.httpRequest, timeoutMs: 1 });
-  assert.equal(t3.calls[0].timeoutMs, 100);
+  await fetchUpstreamEndpoint({ region: 'cn', endpoint: 'resetUse', apiKey: FAKE_KEY, httpRequest: t3.httpRequest, body: 'x', timeoutMs: 999_999 });
+  assert.equal(t3.calls[0].timeoutMs, 30000);
+  const t4 = transport();
+  await fetchUpstreamEndpoint({ region: 'cn', endpoint: 'quotaLimit', apiKey: FAKE_KEY, httpRequest: t4.httpRequest, timeoutMs: 1 });
+  assert.equal(t4.calls[0].timeoutMs, 100);
+  // GET 端点传入 body 也无 body 键（方法来自冻结方法表，T-19-1）
+  const t5 = transport();
+  await fetchUpstreamEndpoint({ region: 'cn', endpoint: 'quotaLimit', apiKey: FAKE_KEY, httpRequest: t5.httpRequest, body: '{"x":1}' });
+  assert.equal(Object.hasOwn(t5.calls[0], 'body'), false);
 });
 
 test('T-21/T-03 非 2xx：只按状态分类，响应体不进错误对象（401 体含探针 Key 与 HTML 片段）', async () => {
@@ -206,6 +280,7 @@ test('业务码提取：仅整数或 ^\\d{1,8}$；其余 null；不保留 payloa
 });
 
 test('T-05 零入参：endpoint / region 之外没有任何调用方可控字段进入出站请求', () => {
-  const url = buildUpstreamUrl('cn', 'quotaLimit', { startTime: "2026-12-22 08:00:00\r\nX-Injected: 1", endTime: '2026-12-22 08:00:00 OR 1=1' });
-  assert.equal(url, `https://open.bigmodel.cn${ENDPOINT_PATHS.quotaLimit}`); // 非法时间串被丢弃，不做任何拼接
+  const url = buildUpstreamUrl('cn', 'activity', { startTime: "2026-12-22 08:00:00\r\nX-Injected: 1", endTime: '2026-12-22 08:00:00 OR 1=1', type: '1 OR 1=1' });
+  // 非法时间串与非常量值全部丢弃（不拼接），URL 不含任何调用方可控内容。
+  assert.equal(url, `https://open.bigmodel.cn${ENDPOINT_PATHS.activity}`);
 });
