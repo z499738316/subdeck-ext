@@ -1,6 +1,6 @@
 {
   "name": "subdeck-plugin-xui-connector",
-  "version": "0.4.3",
+  "version": "0.4.4",
   "private": true,
   "type": "module",
   "description": "Subdeck 3x-ui 连接器插件（host.v1）",

@@ -192,6 +192,14 @@ p {
   cursor: not-allowed;
 }
 
+.input:disabled,
+.select:disabled,
+.textarea:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+  -webkit-text-fill-color: var(--muted);
+}
+
 .btn:focus-visible,
 input:focus-visible,
 select:focus-visible,

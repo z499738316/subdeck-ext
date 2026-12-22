@@ -1598,7 +1598,7 @@ async function openClientModal(mode, client = null) {
     maxlength: 100,
     placeholder: '如：alice@example.com 或 user1',
   });
-  if (editing) emailInput.readOnly = true;
+  if (editing) emailInput.disabled = true;
   const quotaInput = h('input', {
     class: 'input',
     type: 'number',

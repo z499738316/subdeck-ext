@@ -2,7 +2,7 @@
   "apiVersion": "host.v1",
   "id": "xui-connector",
   "name": "3x-ui 管理",
-  "version": "0.4.3",
+  "version": "0.4.4",
   "type": "connector",
   "description": "管理多个 3x-ui 面板、节点与客户端，并按客户端映射 Subdeck 代理订阅（含订阅内容同步）",
   "entry": "src/index.js",

@@ -692,9 +692,9 @@ test('MG-070/S-080 manifest 与版本常量（静态）', () => {
   const manifest = JSON.parse(fs.readFileSync(new URL('../plugin.json', import.meta.url), 'utf8'));
   const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
   const lock = JSON.parse(fs.readFileSync(new URL('../package-lock.json', import.meta.url), 'utf8'));
-  assert.equal(manifest.version, '0.4.3');
-  assert.equal(pkg.version, '0.4.3');
-  assert.equal(lock.version, '0.4.3');
+  assert.equal(manifest.version, '0.4.4');
+  assert.equal(pkg.version, '0.4.4');
+  assert.equal(lock.version, '0.4.4');
   assert.equal(manifest.dataVersion, 2);
   assert.equal(manifest.compatibility.subdeck, '>=4.26.0');
   assert.equal(manifest.permissions.hostApi.length, 7);
