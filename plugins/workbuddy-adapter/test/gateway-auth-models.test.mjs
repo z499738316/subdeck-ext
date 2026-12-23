@@ -141,7 +141,7 @@ test('GMODELS-01/02/03/04/05 可用模型聚合：只列可用账号；去重稳
   assert.equal(JSON.stringify(res.body).includes('global:'), false);
 });
 
-test('GVAL4xx-01/02/03 请求校验边界 → 400 invalid_request_error（固定文案；图片输入明确拒绝）', async (t) => {
+test('GVAL4xx-01/02/03 请求校验边界 → 400 invalid_request_error（固定文案；非文本内容段默认拒绝）', async (t) => {
   const ctx = await setupGateway(t);
   const cases = [
     ['非 JSON', '{bad'],
@@ -164,21 +164,26 @@ test('GVAL4xx-01/02/03 请求校验边界 → 400 invalid_request_error（固定
     assert.equal(res.body.error.code, 'invalid_request_error', label);
     assert.equal(res.body.error.type, 'invalid_request_error', label);
   }
-  // 图片输入（裁决 3）：流式/非流式均在输出前 400，文案含「暂不支持图片输入」，不静默丢弃
+  // 非文本内容段（图片以外的 input_audio / file 等）流式/非流式均在输出前 400，文案含「暂不支持该内容类型」
   for (const stream of [false, true]) {
-    const res = await ctx.call({
-      method: 'POST',
-      path: '/v1/chat/completions',
-      bodyText: JSON.stringify({
-        model: MODEL_A,
-        stream,
-        messages: [{ role: 'user', content: [{ type: 'text', text: '看图' }, { type: 'image_url', image_url: { url: 'data:image/png;base64,xxx' } }] }],
-      }),
-    });
-    assert.equal(res.status, 400);
-    assert.ok(res.body.error.message.includes('暂不支持图片输入'));
-    assert.equal(res.response.headersSent, true);
-    assert.equal(ctx.fake.state.streamCalls.length, 0, '校验失败不触发上游');
+    for (const part of [
+      { type: 'input_audio', input_audio: { data: 'AAA', format: 'mp3' } },
+      { type: 'file', file: { file_id: 'f-1' } },
+    ]) {
+      const res = await ctx.call({
+        method: 'POST',
+        path: '/v1/chat/completions',
+        bodyText: JSON.stringify({
+          model: MODEL_A,
+          stream,
+          messages: [{ role: 'user', content: [{ type: 'text', text: '看' }, part] }],
+        }),
+      });
+      assert.equal(res.status, 400);
+      assert.ok(res.body.error.message.includes('暂不支持该内容类型'));
+      assert.equal(res.response.headersSent, true);
+      assert.equal(ctx.fake.state.streamCalls.length, 0, '校验失败不触发上游');
+    }
   }
   // 纯文本段数组合法
   const okText = await ctx.call({

@@ -70,7 +70,8 @@ test('AC-11 网关状态卡语义：入口状态/可用账号/Base URL/提示/�
     '调度规则',
     'x-session-id',
     'prompt_cache_key',
-    '暂不支持图片输入',
+    '仅支持 /v1/models 与 /v1/chat/completions',
+    '支持文本与图片输入（图片需所选模型支持，见 /v1/models 能力标记）',
     '还没有账号，请求将返回 503；请先添加账号',
     '没有启用中的 API Key，请求将返回 401',
     '配置的 Base URL 不以 /v1 结尾，客户端可能请求到错误路径',
@@ -155,7 +156,7 @@ test('插件 manifest（v0.2.1、publicHttp）与网关规格符合 host.v1 约�
   assert.equal(manifest.apiVersion, 'host.v1');
   assert.equal(manifest.id, 'workbuddy-adapter');
   assert.equal(manifest.type, 'ai-adapter');
-  assert.equal(manifest.version, '0.2.9');
+  assert.equal(manifest.version, '0.3.0');
   assert.equal(manifest.compatibility.subdeck, '>=4.25.0');
   assert.match(manifest.id, /^[a-z][a-z0-9-]{0,38}[a-z0-9]$/);
   assert.equal(manifest.entry, 'src/index.js');
@@ -185,7 +186,7 @@ test('插件 manifest（v0.2.1、publicHttp）与网关规格符合 host.v1 约�
 
   const pkg = JSON.parse(read('package.json'));
   assert.equal(pkg.type, 'module');
-  assert.equal(pkg.version, '0.2.9');
+  assert.equal(pkg.version, '0.3.0');
   assert.ok(pkg.scripts.test);
   assert.ok(fs.existsSync(path.join(pluginRoot, 'package-lock.json')));
   assert.equal(Object.keys(pkg.dependencies || {}).length, 0, '零运行时依赖');

@@ -1,6 +1,6 @@
 /* WorkBuddy 适配器常量与平台能力占位。 */
 export const PLUGIN_ID = 'workbuddy-adapter';
-export const PLUGIN_VERSION = '0.2.9';
+export const PLUGIN_VERSION = '0.3.0';
 
 export const REALMS = Object.freeze(['cn', 'global']);
 export const REALM_LABELS = Object.freeze({ cn: '国内版', global: '国际版' });
@@ -95,6 +95,8 @@ export const GATEWAY_SPEC = Object.freeze({
 
 /** 网关数据面边界常量（P0-4：一切客户端可控数据必须有远小于宿主上限的插件级上界）。 */
 export const MAX_CHAT_BODY_BYTES = 4 * 1024 * 1024; // 请求体上限（流式累计计入），裁决 06-decision-02 第 1 条
+export const MAX_IMAGES_PER_REQUEST = 8; // v0.3.0 图片输入：单请求最多图片段数
+export const MAX_IMAGE_URL_LENGTH = 2 * 1024 * 1024; // 单张 data URL / https 图片地址字符串上限（2 MiB）
 export const MAX_SSE_FRAME_BYTES = 1024 * 1024; // 上游单帧缓冲上限
 export const MAX_AGGREGATE_BYTES = 4 * 1024 * 1024; // 非流式聚合（content+reasoning+工具参数合计）上限
 export const MAX_TOOL_CALLS = 64; // 单响应工具调用条数上限

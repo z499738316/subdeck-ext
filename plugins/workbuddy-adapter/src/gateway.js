@@ -9,6 +9,8 @@ import {
   GATEWAY_ERROR_TYPES,
   GATEWAY_SPEC,
   MAX_CHAT_BODY_BYTES,
+  MAX_IMAGES_PER_REQUEST,
+  MAX_IMAGE_URL_LENGTH,
   MAX_MESSAGES,
   MAX_SESSION_KEY_LENGTH,
   MAX_SSE_FRAME_BYTES,
@@ -19,7 +21,7 @@ import {
 } from './constants.js';
 import { sha256Hex, safeCompareHex } from './crypto.js';
 import { ApiError } from './errors.js';
-import { selectAccount } from './scheduler.js';
+import { accountModelImageSupport, selectAccount } from './scheduler.js';
 import {
   buildDownstreamChunk,
   createAggregateState,
@@ -31,7 +33,7 @@ import {
   messageMentionsMissingModel,
   upstreamErrorOf,
 } from './chat-transform.js';
-import { classifyChatSignal, envelopeCodeOf, envelopeMessageOf } from './chat-classify.js';
+import { classifyChatSignal, envelopeCodeOf, envelopeMessageOf, isImageRejectionSignal } from './chat-classify.js';
 
 const SESSION_KEY_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
@@ -50,6 +52,8 @@ export const GATEWAY_ERRORS = Object.freeze({
   model_not_found: { status: 404, code: 'model_not_found', type: GATEWAY_ERROR_TYPES.model_not_found, message: '模型不存在或账号池不支持该模型' },
   invalid_request: { status: 400, code: 'invalid_request_error', type: GATEWAY_ERROR_TYPES.invalid_request_error, message: '请求参数不合法' },
   request_too_large: { status: 400, code: 'invalid_request_error', type: GATEWAY_ERROR_TYPES.invalid_request_error, message: '请求体过大，超过网关上限' },
+  image_not_supported: { status: 400, code: 'invalid_request_error', type: GATEWAY_ERROR_TYPES.invalid_request_error, message: '当前模型不支持图片输入' },
+  image_rejected: { status: 400, code: 'invalid_request_error', type: GATEWAY_ERROR_TYPES.invalid_request_error, message: '图片输入被上游拒绝（模型不支持图片或图片数据无效）' },
   content_policy: { status: 400, code: 'content_policy_violation', type: GATEWAY_ERROR_TYPES.content_policy_violation, message: '上游拒绝了该请求的内容' },
   rate_limited: { status: 429, code: 'rate_limit_exceeded', type: GATEWAY_ERROR_TYPES.rate_limit_exceeded, message: '请求过于频繁，请稍后重试' },
   session_switch_limit: { status: 429, code: 'rate_limit_exceeded', type: GATEWAY_ERROR_TYPES.rate_limit_exceeded, message: '会话账号切换过于频繁，请稍后重试' },
@@ -124,6 +128,88 @@ class GatewayValidationError extends Error {
   }
 }
 
+const IMAGE_DATA_URL_PATTERN = /^data:image\/(?:png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/]+={0,2}$/i;
+const IMAGE_DETAIL_VALUES = new Set(['auto', 'low', 'high']);
+
+/** 图片 URL 主机是否指向本机/内网（字面 IP 与 localhost；域名解析层由上游负责）。 */
+function isBlockedImageHost(hostname) {
+  const host = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) return true;
+  if (host === 'localhost' || host.endsWith('.localhost')) return true;
+  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (v4) {
+    const octets = v4.slice(1).map(Number);
+    if (octets.some((value) => !Number.isInteger(value) || value < 0 || value > 255)) return true;
+    const [a, b] = octets;
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    return false;
+  }
+  if (host.includes(':')) {
+    if (host === '::' || host === '::1') return true;
+    if (/^f[cd]/.test(host) || /^fe[89ab]/.test(host)) return true;
+    const mapped = /^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/.exec(host);
+    if (mapped) return isBlockedImageHost(mapped[1]);
+    return false;
+  }
+  return false;
+}
+
+/**
+ * 校验并归一化 image_url 段（v0.3.0）：
+ * - 仅允许 user 消息；仅支持 data:image/(png|jpeg|jpg|webp|gif);base64,... 或 https:// 公网 URL；
+ * - OpenAI 字符串简写（image_url: "..."）归一化为对象形态（上游只认对象形态，字符串会 400 code=11101）；
+ * - 白名单重建 { url, detail? }，丢弃未知字段；detail 仅 auto/low/high。
+ */
+function normalizeImageUrlPart(part, { role }) {
+  if (role !== 'user') throw new GatewayValidationError('图片输入仅支持 user 消息');
+  let raw = part.image_url;
+  if (typeof raw === 'string') raw = { url: raw };
+  if (!isPlainObject(raw) || typeof raw.url !== 'string') {
+    throw new GatewayValidationError('image_url 格式无效');
+  }
+  const url = raw.url.trim();
+  if (!url || url.length > MAX_IMAGE_URL_LENGTH) {
+    throw new GatewayValidationError('图片地址为空或过长（单张上限 2 MiB）');
+  }
+  let normalizedUrl;
+  if (url.startsWith('data:')) {
+    if (!IMAGE_DATA_URL_PATTERN.test(url)) {
+      throw new GatewayValidationError('图片格式或数据无效（仅支持 png/jpeg/webp/gif base64 或 https URL）');
+    }
+    const payload = url.slice(url.indexOf(',') + 1);
+    if (!payload || payload.length % 4 === 1) {
+      throw new GatewayValidationError('图片格式或数据无效（仅支持 png/jpeg/webp/gif base64 或 https URL）');
+    }
+    normalizedUrl = url;
+  } else {
+    let parsed;
+    try {
+      parsed = new URL(url);
+    } catch {
+      throw new GatewayValidationError('图片地址无效（仅支持 https URL 或 data:image base64）');
+    }
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password) {
+      throw new GatewayValidationError('图片地址无效（仅支持 https URL 或 data:image base64）');
+    }
+    if (isBlockedImageHost(parsed.hostname)) {
+      throw new GatewayValidationError('图片地址不能指向本机或内网');
+    }
+    normalizedUrl = parsed.href;
+  }
+  const normalized = { url: normalizedUrl };
+  if (raw.detail !== undefined) {
+    if (!IMAGE_DETAIL_VALUES.has(raw.detail)) {
+      throw new GatewayValidationError('图片 detail 必须是 auto/low/high');
+    }
+    normalized.detail = raw.detail;
+  }
+  return { type: 'image_url', image_url: normalized };
+}
+
 /** 请求体校验（P0-4/P1-3）。错误文案固定，不回显请求内容。 */
 export function validateChatRequestBody(rawBody) {
   let body;
@@ -145,6 +231,8 @@ export function validateChatRequestBody(rawBody) {
     throw new GatewayValidationError('messages 必须是非空数组');
   }
   if (body.messages.length > MAX_MESSAGES) throw new GatewayValidationError('messages 数量过多');
+  let imageCount = 0;
+  const messages = [];
   for (const message of body.messages) {
     if (!isPlainObject(message)) throw new GatewayValidationError('messages 中存在非法条目');
     if (!['system', 'user', 'assistant', 'tool', 'developer'].includes(message.role)) {
@@ -153,13 +241,31 @@ export function validateChatRequestBody(rawBody) {
     if (message.role === 'tool' && !(typeof message.tool_call_id === 'string' && message.tool_call_id)) {
       throw new GatewayValidationError('tool 消息缺少 tool_call_id');
     }
-    if (typeof message.content === 'string') continue;
+    if (typeof message.content === 'string') {
+      messages.push(message);
+      continue;
+    }
     if (Array.isArray(message.content)) {
+      const parts = [];
       for (const part of message.content) {
-        if (!isPlainObject(part) || part.type !== 'text' || typeof part.text !== 'string') {
-          throw new GatewayValidationError('暂不支持图片输入');
+        if (!isPlainObject(part)) throw new GatewayValidationError('messages 中存在非法内容段');
+        if (part.type === 'text') {
+          if (typeof part.text !== 'string') throw new GatewayValidationError('文本段缺少 text');
+          parts.push({ type: 'text', text: part.text });
+          continue;
         }
+        if (part.type === 'image_url') {
+          const normalizedPart = normalizeImageUrlPart(part, { role: message.role });
+          imageCount += 1;
+          if (imageCount > MAX_IMAGES_PER_REQUEST) {
+            throw new GatewayValidationError(`图片数量过多（最多 ${MAX_IMAGES_PER_REQUEST} 张）`);
+          }
+          parts.push(normalizedPart);
+          continue;
+        }
+        throw new GatewayValidationError('暂不支持该内容类型');
       }
+      messages.push({ ...message, content: parts });
       continue;
     }
     // OpenAI 协议：assistant 带 tool_calls 时 content 为 null 合法（harness 工具调用轮次的标准形态）
@@ -174,6 +280,7 @@ export function validateChatRequestBody(rawBody) {
           throw new GatewayValidationError('tool_calls 条目必须包含 function.name');
         }
       }
+      messages.push(message);
       continue;
     }
     throw new GatewayValidationError('messages 中 content 必须是字符串或文本段数组');
@@ -190,7 +297,7 @@ export function validateChatRequestBody(rawBody) {
   if (typeof body.prompt_cache_key === 'string' && body.prompt_cache_key.length > MAX_SESSION_KEY_LENGTH) {
     throw new GatewayValidationError('prompt_cache_key 过长');
   }
-  return { model: body.model.trim(), messages: body.messages, stream: body.stream === true, body };
+  return { model: body.model.trim(), messages, stream: body.stream === true, body, hasImages: imageCount > 0, imageCount };
 }
 
 export function isAccountCurrentlyUsable(account, nowMs) {
@@ -214,18 +321,29 @@ export function availableModelIds(accounts, nowMs = Date.now()) {
   return ids;
 }
 
-/** 可用模型聚合（AC-02）：只列「当前有可用账号支持」的模型；去重 + 稳定排序。 */
+/** 可用模型聚合（AC-02）：只列「当前有可用账号支持」的模型；去重 + 稳定排序；已知支持图片的模型透出能力字段。 */
 export function buildModelsPayload(accounts, nowMs = Date.now()) {
   const models = new Map();
+  const visionIds = new Set();
   for (const account of accounts || []) {
     if (!isAccountCurrentlyUsable(account, nowMs)) continue;
     for (const item of Array.isArray(account.models) ? account.models : []) {
       const id = typeof item === 'string' ? item : item?.id;
-      if (typeof id !== 'string' || !id.trim() || models.has(id)) continue;
-      models.set(id, { id, object: 'model', created: 0, owned_by: 'workbuddy' });
+      if (typeof id !== 'string' || !id.trim()) continue;
+      if (!models.has(id)) {
+        models.set(id, { id, object: 'model', created: 0, owned_by: 'workbuddy' });
+      }
+      if (typeof item === 'object' && item?.supportsImages === true) visionIds.add(id);
     }
   }
-  return { object: 'list', data: [...models.values()].sort((a, b) => a.id.localeCompare(b.id)) };
+  const data = [...models.values()]
+    .map((entry) => (
+      visionIds.has(entry.id)
+        ? { ...entry, supports_images: true, modalities: { input: ['text', 'image'] } }
+        : entry
+    ))
+    .sort((a, b) => a.id.localeCompare(b.id));
+  return { object: 'list', data };
 }
 
 /** 会话键（裁决 01）：x-session-id 请求头 → prompt_cache_key 回退 → 都缺失不做亲和；限长限字符集。 */
@@ -284,10 +402,13 @@ function externalForOutcome(outcome) {
   return 'upstream_error';
 }
 
-/** 业务拒绝类（不换号、不重试）：moderation → content_policy；client_error → invalid_request / model_not_found。 */
-function terminalRejectionFor(outcome, message) {
+/** 业务拒绝类（不换号、不重试）：moderation → content_policy；client_error → invalid_request / model_not_found；带图图片错误 → image_rejected。 */
+function terminalRejectionFor(outcome, message, { hasImages = false, codeText = '' } = {}) {
   if (outcome === 'moderation') return 'content_policy';
-  if (outcome === 'client_error') return messageMentionsMissingModel(message) ? 'model_not_found' : 'invalid_request';
+  if (outcome === 'client_error') {
+    if (hasImages && (codeText === '11133' || isImageRejectionSignal(codeText, message))) return 'image_rejected';
+    return messageMentionsMissingModel(message) ? 'model_not_found' : 'invalid_request';
+  }
   return null;
 }
 
@@ -446,6 +567,7 @@ export function createGatewayHandler(deps) {
             options: {
               sessionAffinity: config.sessionAffinity !== false,
               defaultCooldownSeconds: config.defaultCooldownSeconds,
+              needsImages: validated.hasImages === true,
             },
           });
         } catch (error) {
@@ -468,6 +590,15 @@ export function createGatewayHandler(deps) {
           const supporters = accounts.filter(
             (account) => account.enabled !== false && account.authExpired !== true && accountSupportsModel(account, validated.model),
           );
+          // v0.3.0：带图请求且支持该模型的账号都明确声明不支持图片 → 400（不发上游、不冷却）
+          if (
+            validated.hasImages === true
+            && supporters.length > 0
+            && supporters.every((account) => accountModelImageSupport(account, validated.model) === false)
+          ) {
+            await endJson(response, openAiError('image_not_supported'));
+            return summarize(state, 'invalid_request', 400, startedAt, requestId);
+          }
           const allQuota = supporters.length > 0 && supporters.every((account) => {
             const remain = account.quota?.remain;
             return typeof remain === 'number' && Number.isFinite(remain) && remain <= 0;
@@ -553,11 +684,11 @@ export function createGatewayHandler(deps) {
             const message = envelopeMessageOf(envelope);
             const outcome = classifyChatSignal({ status, codeText, message });
             lastOutcome = outcome;
-            const terminal = terminalRejectionFor(outcome, message);
+            const terminal = terminalRejectionFor(outcome, message, { hasImages: validated.hasImages === true, codeText });
             if (terminal) {
               // 不换号、不冷却（AC-05.5）：moderation → 400 content_policy_violation；client_error → 400/404
               markOutcome(account.id, outcome, { message: `upstream ${status} code ${codeText || '-'}` });
-              await endJson(response, openAiError(terminal, '业务拒绝'));
+              await endJson(response, openAiError(terminal, terminal === 'image_rejected' ? '' : '业务拒绝'));
               const spec = GATEWAY_ERRORS[terminal] || GATEWAY_ERRORS.upstream_error;
               return summarize(state, spec.code, spec.status, startedAt, requestId);
             }
@@ -584,10 +715,10 @@ export function createGatewayHandler(deps) {
             const message = envelopeMessageOf(probed.envelope);
             const outcome = classifyChatSignal({ status: probed.envelopeStatus, codeText, message });
             lastOutcome = outcome;
-            const terminal = terminalRejectionFor(outcome, message);
+            const terminal = terminalRejectionFor(outcome, message, { hasImages: validated.hasImages === true, codeText });
             if (terminal) {
               markOutcome(account.id, outcome, { message: `upstream envelope code ${codeText}` });
-              await endJson(response, openAiError(terminal, '业务拒绝'));
+              await endJson(response, openAiError(terminal, terminal === 'image_rejected' ? '' : '业务拒绝'));
               const spec = GATEWAY_ERRORS[terminal] || GATEWAY_ERRORS.upstream_error;
               return summarize(state, spec.code, spec.status, startedAt, requestId);
             }
@@ -618,9 +749,12 @@ export function createGatewayHandler(deps) {
             // D-1（06-decision-03）：输出前收到流内错误帧，与 HTTP 层错误同路径处理（可换号，耗尽按末次类别映射）
             lastOutcome = result.retryOutcome;
             if (result.retryOutcome === 'transport') transportRetries += 1;
-            const terminal = terminalRejectionFor(result.retryOutcome, result.retryMessage);
+            const terminal = terminalRejectionFor(result.retryOutcome, result.retryMessage, {
+              hasImages: validated.hasImages === true,
+              codeText: result.retryCodeText || '',
+            });
             if (terminal) {
-              await endJson(response, openAiError(terminal, '业务拒绝'));
+              await endJson(response, openAiError(terminal, terminal === 'image_rejected' ? '' : '业务拒绝'));
               const spec = GATEWAY_ERRORS[terminal] || GATEWAY_ERRORS.upstream_error;
               return summarize(state, spec.code, spec.status, startedAt, requestId);
             }
@@ -852,7 +986,14 @@ async function consumeStream(ctx) {
     if (upstreamError.kind === 'error_frame') {
       // D-1（06-decision-03）：输出前（未写出任何数据帧）收到流内错误帧 → 把分类 outcome 回传执行循环，
       // 由执行循环按 isRetryableOutcome / autoSwitchOn429 决定换号或按 externalForOutcome 映射（不在此写响应）。
-      return { ok: false, retryOutcome: outcome, retryMessage: upstreamError.message, status: 502, category: 'upstream_error' };
+      return {
+        ok: false,
+        retryOutcome: outcome,
+        retryMessage: upstreamError.message,
+        retryCodeText: upstreamError.codeText,
+        status: 502,
+        category: 'upstream_error',
+      };
     }
     if (downstream.frames === 0 && validated.stream === false) {
       await endJson(response, openAiError('upstream_error'));

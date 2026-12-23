@@ -2,7 +2,7 @@
   "apiVersion": "host.v1",
   "id": "workbuddy-adapter",
   "name": "WorkBuddy 适配器",
-  "version": "0.2.9",
+  "version": "0.3.0",
   "type": "ai-adapter",
   "description": "WorkBuddy 账号池与 OpenAI 兼容网关：/v1/chat/completions 与 /v1/models，流式与非流式，账号池自动调度",
   "entry": "src/index.js",

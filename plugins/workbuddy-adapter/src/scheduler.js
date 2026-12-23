@@ -219,7 +219,17 @@ export function accountModelAllowed(account, model) {
   return true;
 }
 
-export function isAccountEligible(account, { model, realm, nowMs, triedIds } = {}) {
+/** 模型条目的图片能力：true 支持 / false 不支持 / null 未知（旧缓存或上游未声明）。 */
+export function accountModelImageSupport(account, model) {
+  const models = Array.isArray(account?.models) ? account.models : [];
+  const entry = models.find((item) => (typeof item === 'string' ? item : item?.id) === model);
+  if (!entry || typeof entry === 'string') return null;
+  if (entry.supportsImages === true) return true;
+  if (entry.supportsImages === false) return false;
+  return null;
+}
+
+export function isAccountEligible(account, { model, realm, nowMs, triedIds, needsImages = false } = {}) {
   if (!account) return false;
   if (account.enabled === false) return false;
   if (account.authExpired === true) return false;
@@ -229,7 +239,10 @@ export function isAccountEligible(account, { model, realm, nowMs, triedIds } = {
   if (coolUntil > nowMs) return false;
   const remain = account.quota?.remain;
   if (typeof remain === 'number' && Number.isFinite(remain) && remain <= 0) return false;
-  return accountModelAllowed(account, model);
+  if (!accountModelAllowed(account, model)) return false;
+  // 图片请求：模型目录明确声明不支持图片的账号跳过（未知能力的旧缓存仍尝试上游，由上游错误兜底）
+  if (needsImages === true && accountModelImageSupport(account, model) === false) return false;
+  return true;
 }
 
 export function bindingKeyOf(tenantScope, sessionKey, model) {
@@ -278,9 +291,10 @@ export function selectAccount({
   const antiCollisionMs = options.antiCollisionMs ?? ANTI_COLLISION_MS;
   const maxSessionSwitches = options.maxSessionSwitches ?? MAX_SESSION_SWITCHES;
   const activeWindowMs = options.activeWindowMs ?? ACTIVE_BINDING_WINDOW_MS;
+  const needsImages = options.needsImages === true;
   const state = pruneBindingState(bindingState, nowMs);
   const eligible = accounts.filter((account) =>
-    isAccountEligible(account, { model, realm, nowMs, triedIds }),
+    isAccountEligible(account, { model, realm, nowMs, triedIds, needsImages }),
   );
   const eligibleById = new Map(eligible.map((account) => [account.id, account]));
 

@@ -1623,7 +1623,7 @@ function renderKeysTab() {
       h('input', { class: 'input mono', readOnly: true, value: baseUrl, 'aria-label': '对外 Base URL' }),
       copyBtn,
     ),
-    h('div', { class: 'muted small', text: '仅支持 /v1/models 与 /v1/chat/completions；暂不支持图片输入。' }),
+    h('div', { class: 'muted small', text: '仅支持 /v1/models 与 /v1/chat/completions；支持文本与图片输入（图片需所选模型支持，见 /v1/models 能力标记）。' }),
     h('div', {
       class: 'muted small',
       text: fromOverride

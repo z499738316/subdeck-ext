@@ -46,13 +46,23 @@ const MODERATION_CODES = new Set(['11128']);
 const QUOTA_WINDOW_CODES = new Set(['6004']);
 const QUOTA_CODES = new Set(['14018', '402']);
 const RESTRICTED_CODES = new Set(['11140']);
-const CLIENT_ERROR_CODES = new Set(['11102', '11115', '11133']);
+const CLIENT_ERROR_CODES = new Set(['11101', '11102', '11115', '11133', '11135']);
 
 const QUOTA_WORDS = ['insufficient_quota', 'quota exceeded', 'credits exhausted', '余额不足', '额度耗尽', '额度已用尽', '额度已用完', '积分不足'];
 const RATE_WORDS = ['超出频率限制', 'rate limit', 'too many requests', '请求过于频繁'];
 const AUTH_WORDS = ['invalid token', 'invalid_token', 'login expired', 'session expired', 'session not found', 'offline user session', 'unauthorized', 'authentication', 'token expired', '登录过期', '未登录'];
 const RESTRICTED_WORDS = ['restricted', 'forbidden', 'access denied', '风控', '账号受限', '封禁'];
 const MODERATION_WORDS = ['content moderation', 'moderation', '内容审核', 'content_filter', '内容违规'];
+const CLIENT_ERROR_WORDS = ['invalid image_url content', 'invalid_image_data', 'replace the image', 'model_param_invalid', 'unsupported content type'];
+const IMAGE_REJECTION_WORDS = ['invalid image_url content', 'invalid_image_data', 'replace the image'];
+
+/** 图片请求被上游拒绝的信号（业务码 11135 / 图片格式或数据错误文案）；配合 hasImages 用于对外错误文案。 */
+export function isImageRejectionSignal(codeText = '', message = '') {
+  const code = String(codeText ?? '').trim();
+  const text = String(message ?? '').toLowerCase();
+  if (code === '11135') return true;
+  return IMAGE_REJECTION_WORDS.some((word) => text.includes(word));
+}
 
 /**
  * 上游信号 → 内部类别（与 scheduler OUTCOMES 同名）。
@@ -68,7 +78,7 @@ export function classifyChatSignal({ status = 0, codeText = '', message = '', tr
   if (status === 401 || AUTH_WORDS.some((word) => text.includes(word))) return 'auth';
   // 裸 429（无 6004）→ temporary（短冷却，retry-after 优先；与 scheduler 429 口径一致）；6004 → quota_window
   if (status === 429) return 'temporary';
-  if (CLIENT_ERROR_CODES.has(code)) return 'client_error';
+  if (CLIENT_ERROR_CODES.has(code) || CLIENT_ERROR_WORDS.some((word) => text.includes(word))) return 'client_error';
   if (status >= 500) return 'error';
   if (transport || status === 0) return 'transport';
   if (status >= 400) return 'client_error';

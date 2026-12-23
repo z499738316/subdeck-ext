@@ -133,7 +133,7 @@ test('RU-03 页面内自动刷新：按配置间隔链式调度、页面可见�
 
 test('RU-04 配置与文档：autoRefresh 可选配置（off/60/300/900，默认 300）、meta 暴露 autoRefreshSec、README 登记', () => {
   const manifest = json('plugin.json');
-  assert.equal(manifest.version, '0.2.9');
+  assert.equal(manifest.version, '0.3.0');
   const field = manifest.configSchema.find((item) => item.key === 'autoRefresh');
   assert.ok(field, 'configSchema 登记 autoRefresh');
   assert.equal(field.type, 'select');
@@ -142,7 +142,7 @@ test('RU-04 配置与文档：autoRefresh 可选配置（off/60/300/900，默认
   assert.equal(JSON.stringify(manifest.configSchema).includes('autoCheckinEnabled'), false);
 
   const constantsSrc = read('src/constants.js');
-  assert.ok(constantsSrc.includes("PLUGIN_VERSION = '0.2.9'"));
+  assert.ok(constantsSrc.includes("PLUGIN_VERSION = '0.3.0'"));
   assert.ok(constantsSrc.includes("autoRefresh: '300'"));
   assert.ok(constantsSrc.includes('export const AUTO_REFRESH_MS = Object.freeze({'));
   assert.ok(constantsSrc.includes('off: 0,'));

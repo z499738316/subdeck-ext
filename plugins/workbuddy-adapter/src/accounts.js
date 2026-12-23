@@ -260,6 +260,9 @@ export function normalizeModels(rawModels) {
       };
       if (item.credits !== undefined) model.credits = cleanText(item.credits, 120);
       if (item.creditMultiplier !== undefined) model.creditMultiplier = Number(item.creditMultiplier);
+      // v0.3.0：保留上游模型目录的图片能力声明（supportsImages），供图片请求筛选账号与 /v1/models 能力透出
+      if (typeof item.supportsImages === 'boolean') model.supportsImages = item.supportsImages;
+      else if (typeof item.supports_images === 'boolean') model.supportsImages = item.supports_images;
     } else continue;
     if (!model.id || model.id.length > 120 || CONTROL_PATTERN.test(model.id) || seen.has(model.id)) continue;
     seen.add(model.id);
