@@ -1,6 +1,6 @@
 {
   "name": "subdeck-plugin-glm-quota",
-  "version": "0.3.5",
+  "version": "0.3.6",
   "private": true,
   "type": "module",
   "description": "Subdeck GLM Coding Plan 用量观测插件（host.v1，只读查询 + 用户确认后使用重置卡）",

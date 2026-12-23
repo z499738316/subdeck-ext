@@ -590,7 +590,7 @@ test('页面运行时：空态（未配置）→ 不请求出站；成功态渲�
   assert.match(resetText[1], /周重置卡/);
   assert.match(resetText[1], /0 张可用/);
   assert.match(resetText[1], /尚未使用过/); // 缺失 → 固定文案
-  assert.doesNotMatch(resetText[1], /最近过期/); // 无可用卡不渲染行 3
+  assert.match(resetText[1], /最近过期： 无/); // 无可用卡 → 常驻行显示「无」
   const weekBtn = page.doc.getElementById('btn-use-week');
   assert.equal(weekBtn.disabled, true);
   assert.equal(weekBtn.getAttribute('aria-describedby'), 'reset-reason-week');

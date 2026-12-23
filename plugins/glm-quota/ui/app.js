@@ -848,17 +848,19 @@ function resetCardNode(group, supported) {
   const submitting = state.submitting;
   const enabled = Boolean(group.use?.enabled) && !submitting && supported;
   const reason = submitting ? null : group.use?.reason || null;
-  const row3 = group.nextExpire
-    ? h('p', { class: 'reset-meta' },
-        '最近过期：',
-        h('span', {
+  // 「最近过期」行常驻（0.3.6）：无可用卡时显示「无」，两组结构一致便于对比。
+  const row3 = h('p', { class: 'reset-meta' },
+    '最近过期：',
+    group.nextExpire
+      ? h('span', {
           class: group.nextExpire.expiringSoon ? 'mono warn-strong' : 'mono',
           title: typeof group.nextExpire.raw === 'string' ? group.nextExpire.raw : null,
-        }, group.nextExpire.text))
-    : null;
+        }, group.nextExpire.text)
+      : h('span', { class: 'mono muted' }, '无'));
   const lastUsed = group.lastUsedText === null || group.lastUsedText === undefined
     ? '尚未使用过'
     : group.lastUsedText;
+  // 禁用原因并入按钮文案（0.3.6）：「使用重置卡（原因）」；原因另放 sr-only 供 aria-describedby 关联。
   const button = h('button', {
     class: 'btn',
     type: 'button',
@@ -867,7 +869,7 @@ function resetCardNode(group, supported) {
     ...(reason ? { 'aria-describedby': def.reasonId } : {}),
     disabled: !enabled,
     on: { click: () => openUseDialog(group.resetType) },
-  }, submitting ? SUBMITTING_LABEL : '使用重置卡');
+  }, submitting ? SUBMITTING_LABEL : (reason ? `使用重置卡（${reason}）` : '使用重置卡'));
   // 单选列表仅在 cn 且 ≥2 张可用卡时渲染（intl 只读不渲染；1 张 / 0 张沿用 0.2.x 卡面）。
   const choices = supported ? resetChoicesNode(group) : null;
   return h('article', { class: 'reset-card', 'aria-labelledby': `reset-${group.resetType}-h` },
@@ -881,7 +883,7 @@ function resetCardNode(group, supported) {
     h('p', { class: 'reset-meta muted' }, `上次使用 ${lastUsed}`),
     choices,
     supported ? button : null,
-    reason ? h('p', { class: 'reset-reason', id: def.reasonId }, reason) : null,
+    reason ? h('span', { class: 'sr-only', id: def.reasonId }, reason) : null,
   );
 }
 
