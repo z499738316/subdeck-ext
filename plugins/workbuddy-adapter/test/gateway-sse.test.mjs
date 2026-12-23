@@ -216,6 +216,53 @@ test('GCHAT-02 上游请求体：强制 stream:true + include_usage；developer�
   assert.deepEqual(plainBody.messages.find((m) => m.role === 'user'), { role: 'user', content: 'q' }, '普通消息形状与旧版一致');
 });
 
+test('GCHAT-02b Claude Code 2.1.346 sdk-cli 多块 system 指纹整条剥离（billing header / Claude Agent SDK）', () => {
+  const sdkSystem = [
+    'x-anthropic-billing-header: cc_version=2.1.346.5fd; cc_entrypoint=sdk-cli;',
+    "You are a Claude agent, built on Anthropic's Claude Agent SDK.",
+    '\nYou are an agent working with the user toward their goals, using your own judgment along the way.',
+  ].join('\n\n');
+  const messages = [
+    { role: 'system', content: sdkSystem },
+    { role: 'user', content: 'hi' },
+  ];
+  const body = createUpstreamRequestBody({ model: MODEL, stream: true, messages, body: { model: MODEL, messages } });
+  assert.equal(body.messages.length, 2, '多块指纹 system 整条移除');
+  assert.equal(body.messages[0].role, 'system');
+  assert.equal(body.messages[0].content, '__WB_DEFAULT_SYSTEM__', '回退默认系统提示词占位符');
+  assert.equal(/claude|anthropic|billing/i.test(JSON.stringify(body.messages)), false, 'system 中不残留指纹字样');
+
+  // 仅 Claude Agent SDK 前缀（无 billing header）同样剥离
+  const sdkOnly = [
+    { role: 'system', content: "You are a Claude agent, built on Anthropic's Claude Agent SDK." },
+    { role: 'user', content: 'q' },
+  ];
+  const sdkOnlyBody = createUpstreamRequestBody({ model: MODEL, stream: true, messages: sdkOnly, body: { model: MODEL, messages: sdkOnly } });
+  assert.equal(sdkOnlyBody.messages[0].content, '__WB_DEFAULT_SYSTEM__');
+
+  // 指纹块位于后续分块时也整条剥离
+  const laterBlock = [
+    { role: 'system', content: ['自定义业务规则', "You are Claude Code, Anthropic's official CLI for Claude."].join('\n\n') },
+    { role: 'user', content: 'q' },
+  ];
+  const laterBody = createUpstreamRequestBody({ model: MODEL, stream: true, messages: laterBlock, body: { model: MODEL, messages: laterBlock } });
+  assert.equal(laterBody.messages[0].content, '__WB_DEFAULT_SYSTEM__');
+
+  // developer 多块指纹同样剥离；普通自定义 system 不受影响
+  const developerFingerprint = [
+    { role: 'developer', content: sdkSystem },
+    { role: 'user', content: 'q' },
+  ];
+  const devBody = createUpstreamRequestBody({ model: MODEL, stream: true, messages: developerFingerprint, body: { model: MODEL, messages: developerFingerprint } });
+  assert.equal(devBody.messages[0].content, '__WB_DEFAULT_SYSTEM__');
+  const customSystem = [
+    { role: 'system', content: '你是一名严谨的助手。' },
+    { role: 'user', content: 'q' },
+  ];
+  const customBody = createUpstreamRequestBody({ model: MODEL, stream: true, messages: customSystem, body: { model: MODEL, messages: customSystem } });
+  assert.equal(customBody.messages[0].content, '你是一名严谨的助手。');
+});
+
 test('GERR-14 错误包络三形态 + 数字/字符串 code → 同一归类', () => {
   for (const shape of ['top', 'error-nested', 'data']) {
     for (const asString of [false, true]) {

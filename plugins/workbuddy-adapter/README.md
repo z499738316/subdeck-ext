@@ -1,6 +1,6 @@
 # WorkBuddy 适配器（`workbuddy-adapter`）
 
-Subdeck L2 插件（`type: ai-adapter`，`apiVersion: host.v1`，当前 `0.2.6`）：把若干 WorkBuddy 账号池化成一个 **OpenAI 兼容网关**（`/plugin-http/workbuddy-adapter/v1`），包含账号池、登录态加密存储、OAuth/导入、Token 刷新、积分/模型同步、调度/冷却/会话绑定、对外 API Key、OpenAI Chat/Models 数据面（流式与非流式）、**每日自动签到（v0.2.4 起）**与 UI。
+Subdeck L2 插件（`type: ai-adapter`，`apiVersion: host.v1`，当前 `0.2.7`）：把若干 WorkBuddy 账号池化成一个 **OpenAI 兼容网关**（`/plugin-http/workbuddy-adapter/v1`），包含账号池、登录态加密存储、OAuth/导入、Token 刷新、积分/模型同步、调度/冷却/会话绑定、对外 API Key、OpenAI Chat/Models 数据面（流式与非流式）、**每日自动签到（v0.2.4 起）**与 UI。
 
 ## 对外使用（OpenAI 兼容网关）
 
@@ -154,7 +154,7 @@ Subdeck L2 插件（`type: ai-adapter`，`apiVersion: host.v1`，当前 `0.2.6`�
 
 ## 风险与用户须知（请知情后使用）
 
-- **账号风控与上游服务条款**：插件以桌面端/CLI 身份画像调用 WorkBuddy 非公开接口，账号池转 API 属上游服务条款灰色地带；封号/限流风险由账号持有者承担。默认对极小范围客户端系统提示词指纹做精确剥离（仅限已知会导致上游 400 的前缀，不重写其他消息内容），不新增伪装身份。
+- **账号风控与上游服务条款**：插件以桌面端/CLI 身份画像调用 WorkBuddy 非公开接口，账号池转 API 属上游服务条款灰色地带；封号/限流风险由账号持有者承担。默认对极小范围客户端系统提示词指纹做精确剥离（仅限已知会导致上游 400 的前缀，不重写其他消息内容）：system/developer 文本按 `\n\n` 分块，任一块以 `You are Claude Code`、`You are a Claude agent,`、`x-anthropic-billing-header:` 开头即整条移除并回退默认系统提示词（v0.2.7 起覆盖多块 system），不新增伪装身份。
 - **Key 保管与泄露面**：本期不做按 Key 的用量账本、配额或速率限制；Key 泄露即账号池额度可被他人消耗。请妥善保管 `wbk_` Key，泄露时立即在「对外 API Key」页轮换或删除。宿主限流（每插件 600/分钟、并发 8）兜底。**v0.2.1 起 Key 明文加密落盘可恢复**：数据目录单独泄露不能恢复 Key（需凭据加密密钥），但完整宿主备份（含 `subdeck.db`、`secret.key`、`plugins-data/`）与凭据加密密钥持有者可恢复 Key 明文——**凭据加密密钥的保管等同于 Key 与账号登录态的保管**，建议 ≥16 位随机值；更换凭据加密密钥后所有 Key 明文不可重看（需轮换）。复制 Key 后请妥善保管剪贴板。
 - **内容与日志**：请求内容（messages）不落盘、不入日志；对外错误与 SSE 错误帧只含固定文案与 code；Key 与账号登录态不进入日志、错误帧、页面。
 - **长请求建议用流式**：非流式请求需等上游完整返回，受宿主响应首包 60 秒与空闲 120 秒约束，长推理可能超时；建议客户端使用流式。
@@ -209,7 +209,8 @@ npm run check
 
 ## 版本与回滚
 
-- `version: 0.2.6`，兼容 `subdeck >=4.25.0`（宿主公共路由自 4.25.0 提供；4.25.0 起的公共路由加固在后续 4.26.x 未变更，故维持 4.25.0），`dataVersion: 1`（无数据迁移；新字段带默认值读取）。
+- `version: 0.2.7`，兼容 `subdeck >=4.25.0`（宿主公共路由自 4.25.0 提供；4.25.0 起的公共路由加固在后续 4.26.x 未变更，故维持 4.25.0），`dataVersion: 1`（无数据迁移；新字段带默认值读取）。
+- **升级提示（0.2.7）**：修复客户端系统提示词指纹剥离对多块 system 失效——Claude Code 2.1.346 sdk-cli 的 system 依次为 `x-anthropic-billing-header: ...; cc_entrypoint=sdk-cli;`、`You are a Claude agent, built on Anthropic's Claude Agent SDK.` 与行为指引三段，Anthropic→OpenAI 转换后拼接为一条字符串，首段不再是 `You are Claude Code`，旧规则未命中导致整条发往上游并触发业务码 `11128`（渠道校验，对外 400 `content_policy_violation`）。现改为按 `\n\n` 分块匹配已知指纹前缀，任一块命中即整条移除并回退默认系统提示词。仅影响 system/developer 消息处理，不碰 user 内容；权限集合、`hostApi`、网络白名单、`configSchema`、依赖与数据文件均不变。
 - **升级提示（0.2.6）**：UI 账号池表格排版收敛——7 列并为 5 列（区服/域并入首列「账号 / 今日签到」，状态与统计合并为「状态 / 统计」），表格最小宽度 1197→968px，宿主内容框典型宽度（约 1000–1200px）不再横向滚动、行内操作按钮始终可见；数据面、权限集合、`hostApi`、网络白名单、`configSchema`、依赖与数据文件均不变。
 - **升级提示（0.2.5）**：网关请求校验放宽——assistant 消息带 `tool_calls` 时 `content: null` 合法（OpenAI 标准形态），并向上游透传 `assistant.tool_calls` / `tool.tool_call_id`（白名单重建）；此前这类工具调用会话在网关层被判 400、聚合层按终态失败不再换号。权限集合、`hostApi`、网络白名单、`configSchema`、依赖与数据文件均不变。
 - **升级提示（0.2.4）**：权限集合、`hostApi`、网络白名单与 `configSchema` 均不变（无需重新逐项确认），无依赖新增、无数据迁移。**升级后自动签到默认开启，下一个北京时间 08:00–10:00 窗口即对启用的个人账号发起请求**；如需先观察，升级后立即在页面关闭自动签到。

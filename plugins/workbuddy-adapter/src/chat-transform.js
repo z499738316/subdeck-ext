@@ -22,6 +22,26 @@ export function mapFinishReason(value, hasToolCalls = false) {
   return text; // 未知字符串保持 string 契约（prep §4.5）
 }
 
+/**
+ * system/developer 文本是否命中已知会导致上游 400 的客户端指纹。
+ * Claude Code 2.1.346 sdk-cli 的 system 为多块（billing header / Claude Agent SDK 文案 / 行为指引），
+ * 经 Anthropic→OpenAI 转换后以 `\n\n` 拼成一条字符串；首块命中或任一 `\n\n` 分块命中即视为指纹整条剥离。
+ * 仅用于 system/developer，不碰 user 内容。
+ */
+export function isClientFingerprintSystem(content) {
+  if (typeof content !== 'string') return false;
+  const trimmed = content.trim();
+  if (!trimmed) return false;
+  const matches = (text) => CLIENT_FINGERPRINT_PREFIXES.some(
+    (prefix) => text === prefix || text.startsWith(prefix),
+  );
+  if (matches(trimmed)) return true;
+  return trimmed.split(/\n{2,}/).some((block) => {
+    const text = block.trim();
+    return text !== '' && matches(text);
+  });
+}
+
 /** 上游请求体构造（OpenAI 入参 → WorkBuddy /v2/chat/completions）。 */
 export function createUpstreamRequestBody(validated, { promptCacheKey = undefined } = {}) {
   const source = validated.body || {};
@@ -57,15 +77,8 @@ export function createUpstreamRequestBody(validated, { promptCacheKey = undefine
     let content = message.content;
     if (role === 'developer') role = 'system'; // developer 不在上游白名单（协议笔记 §2）
     if (role === 'system' && typeof content === 'string') {
-      // system 指纹剥离（P1-5）：仅对 system/developer 做精确前缀/整条匹配，不碰用户提示词
-      const trimmed = content.trim();
-      if (
-        CLIENT_FINGERPRINT_PREFIXES.some(
-          (prefix) => trimmed === prefix || trimmed.startsWith(prefix),
-        )
-      ) {
-        continue;
-      }
+      // system 指纹剥离（P1-5）：仅对 system/developer 做精确前缀/分块匹配，不碰用户提示词
+      if (isClientFingerprintSystem(content)) continue;
     }
     const item = { role, content: content === undefined ? null : content };
     // 工具调用轮次透传（OpenAI 标准形态）：assistant.tool_calls / tool.tool_call_id，

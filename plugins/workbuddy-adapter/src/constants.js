@@ -1,6 +1,6 @@
 /* WorkBuddy 适配器常量与平台能力占位。 */
 export const PLUGIN_ID = 'workbuddy-adapter';
-export const PLUGIN_VERSION = '0.2.6';
+export const PLUGIN_VERSION = '0.2.7';
 
 export const REALMS = Object.freeze(['cn', 'global']);
 export const REALM_LABELS = Object.freeze({ cn: '国内版', global: '国际版' });
@@ -101,6 +101,8 @@ export const DEFAULT_SYSTEM_PROMPT =
 export const CLIENT_FINGERPRINT_PREFIXES = Object.freeze([
   'You are Claude Code,',
   'You are Claude Code',
+  'You are a Claude agent,',
+  'x-anthropic-billing-header:',
 ]);
 export const GATEWAY_ERROR_TYPES = Object.freeze({
   invalid_api_key: 'authentication_error',
