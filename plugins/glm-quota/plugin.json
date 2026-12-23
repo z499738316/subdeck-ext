@@ -2,7 +2,7 @@
   "apiVersion": "host.v1",
   "id": "glm-quota",
   "name": "GLM Coding Plan 用量",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "type": "utility",
   "description": "查看智谱 / Z.ai GLM Coding Plan 的额度余量、重置时间与用量统计，确认后可使用重置卡",
   "entry": "src/index.js",

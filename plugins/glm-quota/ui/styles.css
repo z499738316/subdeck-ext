@@ -1072,11 +1072,11 @@ body {
 }
 
 .trend-up {
-  color: var(--color-success);
+  color: var(--color-danger);
 }
 
 .trend-down {
-  color: var(--color-danger);
+  color: var(--color-success);
 }
 
 /* ---------- 图表通用（零依赖 SVG / CSS；T-25） ---------- */
