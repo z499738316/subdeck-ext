@@ -551,14 +551,14 @@ function refreshAllAccounts({ reason = 'manual' } = {}) {
           completed += 1;
           const warnings = result.warnings || [];
           if (warnings.length) {
-            issues.push(`${account.label || account.id}：${warnings.map((item) => item.message).join('；')}`);
+            issues.push(`${accountDisplayName(account)}：${warnings.map((item) => item.message).join('；')}`);
           }
           if (result.account) {
             const index = state.accounts.findIndex((item) => item.id === account.id);
             if (index >= 0) state.accounts[index] = result.account;
           }
         } catch (err) {
-          issues.push(`${account.label || account.id}：${formatApiError(err).replace(/\s+/g, ' ')}`);
+          issues.push(`${accountDisplayName(account)}：${formatApiError(err).replace(/\s+/g, ' ')}`);
         } finally {
           state.busy.delete(busyKey);
           if (manual) renderContent();
@@ -931,7 +931,7 @@ function checkinSlotNode(account) {
     {
       class: 'btn sm checkin-btn',
       type: 'button',
-      'aria-label': `立即签到 ${account.label}`,
+      'aria-label': `立即签到 ${accountDisplayName(account)}`,
       title: spec.title || undefined,
       disabled: spec.disabled,
       onclick: () => runManualCheckin(account, button),
@@ -1067,7 +1067,14 @@ function updateCheckinToolbarNodes() {
   else nodes.button.removeAttribute('aria-busy');
 }
 
-/** 账号表首列内容：账号名 + 「立即签到」/ 昵称 · uid / 区服 · 域名 / 签到块 / 备注（02-ui §2.2）。 */
+/** 账号显示名（v0.3.3）：有备注时显示「名称（备注）」，无备注只显示名称（均去首尾空白）。 */
+function accountDisplayName(account) {
+  const label = String(account?.label || '').trim() || 'WorkBuddy 账号';
+  const note = String(account?.note || '').trim();
+  return note ? `${label}（${note}）` : label;
+}
+
+/** 账号表首列内容：账号名（含备注）+ 「立即签到」/ 昵称 · uid / 区服 · 域名 / 签到块（02-ui §2.2）。 */
 function realmLabel(account) {
   if (account.realm === 'global') return '国际版';
   if (account.realm === 'cn') return '国内版';
@@ -1077,8 +1084,9 @@ function realmLabel(account) {
 function accountCellChildren(account) {
   const { slot, button } = checkinSlotNode(account);
   const realmText = realmLabel(account);
+  const displayName = accountDisplayName(account);
   return [
-    h('div', { class: 'account-head' }, h('span', { class: 'cell-main', text: account.label }), button),
+    h('div', { class: 'account-head' }, h('span', { class: 'cell-main', title: displayName, text: displayName }), button),
     h('div', { class: 'cell-sub' }, account.nickname ? `${account.nickname} · ` : '', account.uidMasked || 'uid —'),
     h('div', {
       class: 'cell-sub ellipsis',
@@ -1086,7 +1094,6 @@ function accountCellChildren(account) {
       text: [realmText, account.accountType || '', account.domain || '域 —'].filter(Boolean).join(' · '),
     }),
     slot,
-    account.note ? h('div', { class: 'cell-note', text: account.note }) : null,
   ];
 }
 
@@ -1572,7 +1579,7 @@ function renderAccountRows() {
               onclick: () =>
                 openConfirm({
                   title: '删除账号',
-                  message: `确认删除账号「${account.label}」？删除后其登录态密文与会话绑定将被移除。`,
+                  message: `确认删除账号「${accountDisplayName(account)}」？删除后其登录态密文与会话绑定将被移除。`,
                   confirmLabel: '删除账号',
                   danger: true,
                   onConfirm: async () => {

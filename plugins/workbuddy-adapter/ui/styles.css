@@ -454,13 +454,6 @@ tbody tr:hover td {
   color: var(--danger);
 }
 
-.cell-note {
-  color: var(--text-soft);
-  font-size: 12px;
-  margin-top: 3px;
-  overflow-wrap: anywhere;
-}
-
 .row-inline {
   display: flex;
   align-items: center;

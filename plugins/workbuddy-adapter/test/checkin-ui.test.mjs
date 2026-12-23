@@ -67,7 +67,7 @@ test('CK04-02 「立即签到」按钮态：进行中 / 终态不可用 / 失败
   needAll(js, ['立即签到', '签到中…', '重置状态', '再试一次', '全部签到进行中'], 'CK04-02 按钮');
   need(js, 'CHECKIN_TERMINAL_STATUSES', 'CK04-02 终态集合');
   need(js, "'aria-busy': spec.ariaBusy ? 'true' : undefined", 'CK04-02 进行中 aria-busy');
-  need(js, "`立即签到 ${account.label}`", 'CK04-02 aria-label 带对象名');
+  need(js, "`立即签到 ${accountDisplayName(account)}`", 'CK04-02 aria-label 带对象名（含备注显示名）');
   need(js, '账号状态已重置，自动签到自下一个窗口恢复', 'CK04-02 重置 toast');
   need(js, '清除冷却与登录失效标记；自动签到自下一个窗口恢复', 'CK04-02 重置 title');
   need(js, '登录已失效，签到已停止', 'CK04-02 登录失效原因常驻明细');
@@ -170,16 +170,16 @@ test('CK04-07 过时文案清除：UI 与 README 不再出现「自动签到：�
   assert.doesNotMatch(read('ui/app.js'), /待接入/, 'CK04-07 既有禁用字样');
 });
 
-test('CK07-01 版本与 manifest：四处 0.3.2；dataVersion 1；权限逐键等于 0.2.3；锁文件不变；无依赖', () => {
+test('CK07-01 版本与 manifest：四处 0.3.3；dataVersion 1；权限逐键等于 0.2.3；锁文件不变；无依赖', () => {
   const manifest = json('plugin.json');
   const pkg = json('package.json');
   const constantsSrc = read('src/constants.js');
   const readme = read('README.md');
-  assert.equal(manifest.version, '0.3.2', 'CK07-01 plugin.json 版本');
-  assert.equal(pkg.version, '0.3.2', 'CK07-01 package.json 版本');
-  assert.match(constantsSrc, /PLUGIN_VERSION = '0\.3\.2';/, 'CK07-01 constants 版本');
-  need(readme, '当前 `0.3.2`', 'CK07-01 README 头部版本');
-  need(readme, '`version: 0.3.2`', 'CK07-01 README 版本与回滚');
+  assert.equal(manifest.version, '0.3.3', 'CK07-01 plugin.json 版本');
+  assert.equal(pkg.version, '0.3.3', 'CK07-01 package.json 版本');
+  assert.match(constantsSrc, /PLUGIN_VERSION = '0\.3\.3';/, 'CK07-01 constants 版本');
+  need(readme, '当前 `0.3.3`', 'CK07-01 README 头部版本');
+  need(readme, '`version: 0.3.3`', 'CK07-01 README 版本与回滚');
   assert.equal(manifest.dataVersion, 1, 'CK07-01 dataVersion 保持 1');
   assert.deepEqual(manifest.compatibility, { subdeck: '>=4.25.0' }, 'CK07-01 compatibility 不变');
   assert.deepEqual(manifest.permissions, PERMISSIONS_0_2_3, 'CK07-01 permissions 与 0.2.3 逐键相等');

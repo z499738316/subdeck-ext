@@ -98,7 +98,7 @@ test('EXP-03 UI 积分列列出到期日与剩余积分，悬停显示积分包�
   const js = fs.readFileSync(path.join(root, 'ui/app.js'), 'utf8');
   const readme = fs.readFileSync(path.join(root, 'README.md'), 'utf8');
   const manifest = JSON.parse(fs.readFileSync(path.join(root, 'plugin.json'), 'utf8'));
-  assert.equal(manifest.version, '0.3.2');
+  assert.equal(manifest.version, '0.3.3');
   assert.ok(js.includes('function quotaExpirySummary(quota)'), '到期摘要函数');
   assert.ok(js.includes("text = `到期 ${items.map(([day, remain]) => `${day}（${formatNumber(remain)}）`).join('、')}`;"), '列出各到期日与剩余积分');
   assert.ok(js.includes("const beijingDateTime = new Intl.DateTimeFormat('zh-CN', {"), '北京时间格式化');
