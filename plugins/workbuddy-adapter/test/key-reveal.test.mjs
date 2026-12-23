@@ -398,14 +398,14 @@ test('KREVEAL-17 回滚兼容：含 keyCipher 的新形态记录在 v0.2.0 读�
 test('KREVEAL-18 版本与元数据：0.2.1 三处一致；dataVersion 1；hostApi 三项；权限无新增', async (t) => {
   const ctx = await setupService(t);
   const meta = await apiCall(ctx.service, 'GET', '/meta');
-  assert.equal(meta.data.plugin.version, '0.2.8');
+  assert.equal(meta.data.plugin.version, '0.2.9');
   const pluginRoot = path.resolve(import.meta.dirname, '..');
   const manifest = JSON.parse(fs.readFileSync(path.join(pluginRoot, 'plugin.json'), 'utf8'));
   const pkg = JSON.parse(fs.readFileSync(path.join(pluginRoot, 'package.json'), 'utf8'));
   const constantsSrc = fs.readFileSync(path.join(pluginRoot, 'src/constants.js'), 'utf8');
-  assert.equal(manifest.version, '0.2.8');
-  assert.equal(pkg.version, '0.2.8');
-  assert.match(constantsSrc, /PLUGIN_VERSION = '0\.2\.8'/);
+  assert.equal(manifest.version, '0.2.9');
+  assert.equal(pkg.version, '0.2.9');
+  assert.match(constantsSrc, /PLUGIN_VERSION = '0\.2\.9'/);
   assert.equal(manifest.dataVersion, 1);
   assert.deepEqual(manifest.permissions.hostApi, ['config.read', 'http.request', 'log.write']);
   assert.equal(manifest.permissions.publicHttp, true);

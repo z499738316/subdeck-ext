@@ -1,6 +1,6 @@
 /* WorkBuddy 适配器常量与平台能力占位。 */
 export const PLUGIN_ID = 'workbuddy-adapter';
-export const PLUGIN_VERSION = '0.2.8';
+export const PLUGIN_VERSION = '0.2.9';
 
 export const REALMS = Object.freeze(['cn', 'global']);
 export const REALM_LABELS = Object.freeze({ cn: '国内版', global: '国际版' });
@@ -46,7 +46,16 @@ export const DEFAULT_CONFIG = Object.freeze({
   autoSwitchOn429: true,
   maxAccountsPerRequest: 3,
   defaultCooldownSeconds: 300,
+  autoRefresh: '300',
   publicBaseUrlOverride: '',
+});
+
+/** 自动刷新间隔（秒）→ 毫秒；off 不调度（v0.2.9，页面内自动刷新积分/模型）。 */
+export const AUTO_REFRESH_MS = Object.freeze({
+  off: 0,
+  60: 60_000,
+  300: 300_000,
+  900: 900_000,
 });
 
 export const MAX_AUTH_JSON_BYTES = 64 * 1024;

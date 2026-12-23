@@ -2,6 +2,8 @@
 import { computeModelDiff, parseResourceLines } from './model-diff.js';
 
 const PLUGIN_ID = 'workbuddy-adapter';
+/** 页头「刷新」并发上限：每账号刷新内部并行 2 个上游 GET，2 账号并发 = 最多 4 个出站（宿主每插件并发 8）。 */
+const REFRESH_ALL_CONCURRENCY = 2;
 
 const state = {
   meta: null,
@@ -12,6 +14,7 @@ const state = {
   filters: { realm: '', status: 'all', q: '' },
   loading: true,
   error: null,
+  refreshingAll: false,
   busy: new Set(),
   modal: null,
   oauthTimer: null,
@@ -51,6 +54,8 @@ const handshake = {
   sessionKey: '',
 };
 let sessionKeyWaiters = [];
+let refreshAllPromise = null;
+let autoRefreshTimer = null;
 
 function setTheme(theme) {
   document.documentElement.dataset.theme = theme === 'light' ? 'light' : 'dark';
@@ -386,6 +391,7 @@ async function loadAll({ silent = false } = {}) {
   } finally {
     state.loading = false;
     render();
+    if (!refreshAllPromise) scheduleAutoRefresh();
   }
 }
 
@@ -402,6 +408,167 @@ async function runAction(key, fn) {
     state.busy.delete(key);
     render();
   }
+}
+
+// ---------- 积分/模型刷新（v0.2.9）：页头刷新全部、添加账号后自动刷新、页面内定时自动刷新 ----------
+
+function autoRefreshIntervalMs() {
+  const sec = state.meta?.config?.autoRefreshSec;
+  return Number.isFinite(sec) && sec > 0 ? sec * 1000 : 0;
+}
+
+/** 自动刷新对象：启用的、未标记登录失效的账号（停用/需重新授权的账号不自动出站）。 */
+function autoRefreshCandidates() {
+  return state.accounts.filter((account) => account.enabled !== false && account.authExpired !== true);
+}
+
+/** 进入页面 / 回到页面时判断是否有账号的积分超过自动刷新间隔（或无积分数据）。 */
+function accountsNeedAutoRefresh() {
+  const intervalMs = autoRefreshIntervalMs();
+  if (!intervalMs || state.accounts.length === 0) return false;
+  const nowMs = Date.now();
+  return autoRefreshCandidates().some((account) => {
+    const updatedAt = account.quota?.updatedAt ? Date.parse(account.quota.updatedAt) : NaN;
+    return !Number.isFinite(updatedAt) || nowMs - updatedAt >= intervalMs;
+  });
+}
+
+function clearAutoRefreshTimer() {
+  if (autoRefreshTimer) {
+    clearTimeout(autoRefreshTimer);
+    autoRefreshTimer = null;
+  }
+}
+
+/** 链式调度：上次自动刷新结束后再排下一次；页面不可见或弹窗打开时跳过本轮。 */
+function scheduleAutoRefresh() {
+  clearAutoRefreshTimer();
+  const intervalMs = autoRefreshIntervalMs();
+  if (!intervalMs || document.hidden) return;
+  autoRefreshTimer = setTimeout(() => {
+    autoRefreshTimer = null;
+    if (!document.hidden && !state.modal && !refreshAllPromise) {
+      void refreshAllAccounts({ reason: 'auto' });
+    } else {
+      scheduleAutoRefresh();
+    }
+  }, intervalMs);
+}
+
+function renderRefreshButton() {
+  els.refresh.disabled = state.loading || state.refreshingAll;
+  els.refresh.textContent = state.refreshingAll ? '刷新中' : '刷新';
+}
+
+/** 添加账号（导入/OAuth）成功后自动刷新该账号；失败不阻断账号加入，由调用方以告警形式提示。 */
+async function autoRefreshAddedAccount(accountId) {
+  const busyKey = `acc-refresh:${accountId}`;
+  state.busy.add(busyKey);
+  try {
+    const result = await api('POST', `/accounts/${accountId}/refresh`, {});
+    const warnings = result.warnings || [];
+    if (warnings.length) {
+      return { ok: false, message: `刷新有告警：${warnings.map((item) => item.message).join('；')}` };
+    }
+    return { ok: true, message: '已自动刷新模型与积分' };
+  } catch (err) {
+    return { ok: false, message: `积分刷新失败：${formatApiError(err).replace(/\s+/g, ' ')}` };
+  } finally {
+    state.busy.delete(busyKey);
+  }
+}
+
+function refreshOneAccount(accountId) {
+  return runAction(`acc-refresh:${accountId}`, async () => {
+    const result = await api('POST', `/accounts/${accountId}/refresh`, {});
+    const warnings = result.warnings || [];
+    if (warnings.length) {
+      showToast(`已刷新，但有告警：${warnings.map((item) => item.message).join('；')}`, 'error');
+    } else {
+      showToast(`已刷新：${result.account?.models?.length || 0} 个模型，额度已更新`, 'success');
+    }
+  });
+}
+
+/**
+ * 刷新账号：manual = 页头「刷新」全量刷新（含停用账号，失败逐个汇总）；
+ * auto = 页面定时/进入页面静默刷新（仅启用且未登录失效账号，不弹 toast，完成后静默回读 /meta + /accounts）。
+ */
+function refreshAllAccounts({ reason = 'manual' } = {}) {
+  if (refreshAllPromise) return refreshAllPromise;
+  const manual = reason === 'manual';
+  const candidates = manual ? state.accounts.slice() : autoRefreshCandidates();
+  if (candidates.length === 0) {
+    if (manual) showToast(state.accounts.length ? '没有可刷新的账号' : '还没有账号可刷新', 'info');
+    scheduleAutoRefresh();
+    return Promise.resolve();
+  }
+  state.refreshingAll = true;
+  if (manual) render();
+  else renderRefreshButton();
+  refreshAllPromise = (async () => {
+    let cursor = 0;
+    let completed = 0;
+    const issues = [];
+    const worker = async () => {
+      while (cursor < candidates.length) {
+        const account = candidates[cursor];
+        cursor += 1;
+        const busyKey = `acc-refresh:${account.id}`;
+        if (state.busy.has(busyKey)) continue;
+        state.busy.add(busyKey);
+        if (manual) renderContent();
+        try {
+          const result = await api('POST', `/accounts/${account.id}/refresh`, {});
+          completed += 1;
+          const warnings = result.warnings || [];
+          if (warnings.length) {
+            issues.push(`${account.label || account.id}：${warnings.map((item) => item.message).join('；')}`);
+          }
+          if (result.account) {
+            const index = state.accounts.findIndex((item) => item.id === account.id);
+            if (index >= 0) state.accounts[index] = result.account;
+          }
+        } catch (err) {
+          issues.push(`${account.label || account.id}：${formatApiError(err).replace(/\s+/g, ' ')}`);
+        } finally {
+          state.busy.delete(busyKey);
+          if (manual) renderContent();
+        }
+      }
+    };
+    try {
+      await Promise.all(
+        Array.from({ length: Math.min(REFRESH_ALL_CONCURRENCY, candidates.length) }, () => worker()),
+      );
+      if (manual) {
+        if (completed > 0 && issues.length === 0) {
+          showToast(`已刷新 ${completed} 个账号的模型与积分`, 'success');
+        } else if (completed > 0) {
+          showToast(`已刷新 ${completed} 个账号，${issues.length} 个有告警或失败：${issues.join('；')}`, 'error');
+        } else {
+          showToast(`刷新失败：${issues.join('；')}`, 'error');
+        }
+        await loadAll({ silent: true });
+      } else {
+        try {
+          const [meta, accounts] = await Promise.all([api('GET', '/meta'), api('GET', '/accounts')]);
+          state.meta = meta;
+          state.accounts = accounts.items || [];
+        } catch {
+          /* 静默自动刷新：回读失败时保留现有数据 */
+        }
+        renderStats();
+        if (!state.modal) renderContent();
+      }
+    } finally {
+      state.refreshingAll = false;
+      refreshAllPromise = null;
+      renderRefreshButton();
+      scheduleAutoRefresh();
+    }
+  })();
+  return refreshAllPromise;
 }
 
 // ---------- 顶部/统计/标签 ----------
@@ -1329,16 +1496,7 @@ function renderAccountRows() {
               type: 'button',
               title: '刷新模型列表与积分额度',
               disabled: busyRefresh,
-              onclick: () =>
-                runAction(`acc-refresh:${account.id}`, async () => {
-                  const result = await api('POST', `/accounts/${account.id}/refresh`, {});
-                  const warnings = result.warnings || [];
-                  if (warnings.length) {
-                    showToast(`已刷新，但有告警：${warnings.map((item) => item.message).join('；')}`, 'error');
-                  } else {
-                    showToast(`已刷新：${result.account?.models?.length || 0} 个模型，额度已更新`, 'success');
-                  }
-                }),
+              onclick: () => refreshOneAccount(account.id),
             },
             busyRefresh ? '刷新中' : '刷新',
           ),
@@ -1939,7 +2097,7 @@ function render() {
   renderTabs();
   renderToolbar();
   renderContent();
-  els.refresh.disabled = state.loading;
+  renderRefreshButton();
   els.addAccount.disabled = state.loading && !state.meta;
 }
 
@@ -2316,7 +2474,10 @@ function openAddAccountModal() {
                 priority: Number(priorityInput.value) || 0,
               });
               activeLoginId = '';
-              showToast(result.updated ? '账号已更新并加入账号池' : '账号已加入账号池', 'success');
+              commitBtn.textContent = '刷新积分中…';
+              const refresh = await autoRefreshAddedAccount(result.account.id);
+              const baseLabel = result.updated ? '账号已更新并加入账号池' : '账号已加入账号池';
+              showToast(`${baseLabel}，${refresh.message}`, refresh.ok ? 'success' : 'error');
               closeModal();
               await loadAll({ silent: true });
             } catch (err) {
@@ -2427,7 +2588,10 @@ function openAddAccountModal() {
       setDisabled(submit, true, '导入中…');
       try {
         const result = await api('POST', '/accounts/import', payload);
-        showToast(result.updated ? '账号已更新' : '账号已导入', 'success');
+        submit.textContent = '刷新积分中…';
+        const refresh = await autoRefreshAddedAccount(result.account.id);
+        const baseLabel = result.updated ? '账号已更新' : '账号已导入';
+        showToast(`${baseLabel}，${refresh.message}`, refresh.ok ? 'success' : 'error');
         closeModal();
         await loadAll({ silent: true });
       } catch (err) {
@@ -2574,13 +2738,19 @@ els.tabs.forEach((tab) => {
   });
 });
 
-// 页面不可见时暂停轮询，重新可见后恢复（T-10.6）
+// 页面不可见时暂停轮询与自动刷新，重新可见后恢复（T-10.6）
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState !== 'visible') stopCheckinPolling();
-  else if (state.checkinRun.phase === 'running' && state.tab === 'accounts') scheduleCheckinPoll(CHECKIN_POLL_BASE_MS);
+  if (document.visibilityState !== 'visible') {
+    stopCheckinPolling();
+    clearAutoRefreshTimer();
+    return;
+  }
+  if (state.checkinRun.phase === 'running' && state.tab === 'accounts') scheduleCheckinPoll(CHECKIN_POLL_BASE_MS);
+  if (state.meta && accountsNeedAutoRefresh()) void refreshAllAccounts({ reason: 'auto' });
+  else scheduleAutoRefresh();
 });
 
-els.refresh.addEventListener('click', () => loadAll());
+els.refresh.addEventListener('click', () => void refreshAllAccounts({ reason: 'manual' }));
 els.addAccount.addEventListener('click', () => openAddAccountModal());
 
 document.addEventListener('keydown', (event) => {
@@ -2593,4 +2763,9 @@ render();
 // 4.26 握手：load 后发 ready（携带 URL nonce）；sessionKey 由 subdeck:init 交付后发 token-request。
 if (document.readyState === 'complete') sendReady();
 else window.addEventListener('load', sendReady);
-void loadAll();
+void (async () => {
+  await loadAll();
+  scheduleAutoRefresh();
+  // 进入页面：账号积分已超过自动刷新间隔（或无积分数据）时立即静默刷新
+  if (state.meta && accountsNeedAutoRefresh()) void refreshAllAccounts({ reason: 'auto' });
+})();

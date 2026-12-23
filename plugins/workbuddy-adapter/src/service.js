@@ -1,6 +1,7 @@
 /* WorkBuddy 适配器业务层：账号池、OAuth/导入、刷新额度与模型、对外 Key、绑定与 API。 */
 import {
   ACCOUNT_STATUS,
+  AUTO_REFRESH_MS,
   BINDING_TTL_MS,
   DEFAULT_BACKENDS,
   DEFAULT_CONFIG,
@@ -132,8 +133,16 @@ function normalizeConfig(raw) {
   config.autoSwitchOn429 = config.autoSwitchOn429 !== false;
   config.maxAccountsPerRequest = clampInt(config.maxAccountsPerRequest, 1, 10, 3);
   config.defaultCooldownSeconds = clampInt(config.defaultCooldownSeconds, 10, 86400, 300);
+  const autoRefreshKey = String(config.autoRefresh);
+  config.autoRefresh = Object.hasOwn(AUTO_REFRESH_MS, autoRefreshKey) ? autoRefreshKey : DEFAULT_CONFIG.autoRefresh;
   config.publicBaseUrlOverride = typeof config.publicBaseUrlOverride === 'string' ? config.publicBaseUrlOverride.trim() : '';
   return config;
+}
+
+/** 页面自动刷新间隔（秒）；off → null（页面不调度自动刷新）。 */
+function autoRefreshSecondsOf(config) {
+  const ms = AUTO_REFRESH_MS[config.autoRefresh];
+  return ms ? ms / 1000 : null;
 }
 
 function nowIso(nowMs) {
@@ -871,6 +880,8 @@ export function createService({
         autoSwitchOn429: config.autoSwitchOn429,
         maxAccountsPerRequest: config.maxAccountsPerRequest,
         defaultCooldownSeconds: config.defaultCooldownSeconds,
+        autoRefresh: config.autoRefresh,
+        autoRefreshSec: autoRefreshSecondsOf(config),
         publicBaseUrlOverride: config.publicBaseUrlOverride,
       },
       accounts: { ...counts, quotaRemainSum, quotaKnown },
