@@ -266,6 +266,22 @@ const beijingDate = new Intl.DateTimeFormat('zh-CN', {
   month: '2-digit',
   day: '2-digit',
 });
+const beijingDateTime = new Intl.DateTimeFormat('zh-CN', {
+  timeZone: 'Asia/Shanghai',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  hourCycle: 'h23',
+});
+
+function beijingDateTimeText(value) {
+  if (!value) return '';
+  const date = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(date.getTime())) return '';
+  return beijingDateTime.format(date);
+}
 
 function beijingDayKey(value) {
   if (!value) return null;
@@ -1402,6 +1418,30 @@ function gotoAutoCheckinSwitch() {
   }
 }
 
+/** 积分到期摘要（v0.3.2）：列出各到期日的剩余积分（同到期日合并）；title 展示各积分包名称/余量/到期时间。 */
+function quotaExpirySummary(quota) {
+  const packages = Array.isArray(quota?.packages) ? quota.packages : [];
+  const groups = new Map();
+  const detailLines = [];
+  for (const item of packages) {
+    if (!item || typeof item.remain !== 'number' || !Number.isFinite(item.remain) || item.remain <= 0) continue;
+    const day = item.expiresAt ? beijingDayKey(item.expiresAt) : '';
+    const expireText = item.expiresAt ? beijingDateTimeText(item.expiresAt) : '';
+    const line = `${item.name || '积分包'}：剩 ${formatNumber(item.remain)}${typeof item.total === 'number' ? ` / ${formatNumber(item.total)}` : ''}${expireText ? `，到期 ${expireText}` : ''}`;
+    detailLines.push(line);
+    if (day) groups.set(day, (groups.get(day) || 0) + item.remain);
+  }
+  let text = '';
+  if (groups.size > 0) {
+    const items = [...groups.entries()].sort((a, b) => a[0].localeCompare(b[0]));
+    text = `到期 ${items.map(([day, remain]) => `${day}（${formatNumber(remain)}）`).join('、')}`;
+  } else if (quota?.expiresAt) {
+    const day = beijingDayKey(quota.expiresAt);
+    if (day) text = `到期 ${day}`;
+  }
+  return { text, title: detailLines.join('\n') };
+}
+
 function renderAccountRows() {
   const keyword = (state.filters.q || '').trim().toLowerCase();
   const rowsData = state.accounts.filter((account) => {
@@ -1443,6 +1483,7 @@ function renderAccountRows() {
       typeof quotaRemain === 'number' && typeof quotaTotal === 'number' && quotaTotal > 0
         ? Math.max(0, Math.min(100, (quotaRemain / quotaTotal) * 100))
         : null;
+    const quotaExpiry = quotaExpirySummary(account.quota);
     const requests = account.stats.requests;
     const successes = account.stats.successes;
     const failures = account.stats.failures;
@@ -1458,6 +1499,9 @@ function renderAccountRows() {
         h('div', { class: 'cell-main', text: quotaText }),
         quotaPercent !== null
           ? h('div', { class: 'progress' }, h('span', { style: `width:${quotaPercent}%` }))
+          : null,
+        quotaExpiry.text
+          ? h('div', { class: 'cell-sub quota-expiry', title: quotaExpiry.title || undefined, text: quotaExpiry.text })
           : null,
         h('div', { class: 'cell-sub', text: `更新 ${formatShortTime(account.quota.updatedAt)}` }),
       ),

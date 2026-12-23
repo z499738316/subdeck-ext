@@ -965,7 +965,13 @@ export function createCheckinManager(deps) {
       await store.mutateAccounts((accounts) => {
         const current = accounts[account.id];
         if (!isPlainObject(current)) return { changed: false };
-        current.quota = { total: balance.total, remain: balance.remain, updatedAt };
+        current.quota = {
+          total: balance.total,
+          remain: balance.remain,
+          updatedAt,
+          expiresAt: balance.expiresAt || null,
+          packages: Array.isArray(balance.packages) ? balance.packages : [],
+        };
         return { changed: true, value: null };
       });
     } catch (error) {

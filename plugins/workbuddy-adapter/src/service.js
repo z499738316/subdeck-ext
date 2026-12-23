@@ -570,7 +570,13 @@ export function createService({
       if (results[1].status === 'fulfilled') {
         const balance = results[1].value;
         if (balance.known) {
-          updated.quota = { total: balance.total, remain: balance.remain, updatedAt: timestamp };
+          updated.quota = {
+            total: balance.total,
+            remain: balance.remain,
+            updatedAt: timestamp,
+            expiresAt: balance.expiresAt || null,
+            packages: Array.isArray(balance.packages) ? balance.packages : [],
+          };
           quotaUpdated = true;
         } else {
           errors.push({ field: 'quota', code: 'quota_unknown', message: '上游未返回可解析的积分额度' });

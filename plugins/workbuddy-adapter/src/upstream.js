@@ -14,6 +14,7 @@ import {
   DEVICE_OS_PLATFORM,
   LOGIN_DEVICE_NAME,
   LOGIN_PLATFORMS,
+  MAX_QUOTA_PACKAGES,
   OAUTH_ERROR_LABELS,
   OAUTH_PENDING_ACCOUNT_CODE,
   OAUTH_PENDING_TOKEN_CODE,
@@ -189,6 +190,39 @@ function extractCookies(headers) {
     if (first.includes('=') && first.length <= 4096) pairs.push(first);
   }
   return pairs.join('; ');
+}
+
+/** 积分包名称：去控制字符、限长 80；缺失为空串（UI 回退「积分包」）。 */
+function balancePackageName(item) {
+  return String(item?.PackageName || item?.SubProductName || item?.PackageCode || '')
+    .replace(/[\u0000-\u001f\u007f]/g, '')
+    .trim()
+    .slice(0, 80);
+}
+
+/**
+ * 积分包到期时间（v0.3.2）：
+ * - 优先 ExpiredTime（非空时），其次 CycleEndTime；上游字符串按北京时间 UTC+8 解析（如 "2026-12-31 23:59:59"）；
+ * - 缺失时回退 DeductionEndTime（epoch ms）；均无效 → null。
+ */
+function parseBalanceExpiry(item) {
+  for (const raw of [item?.ExpiredTime, item?.CycleEndTime]) {
+    if (typeof raw !== 'string' || !raw.trim()) continue;
+    const text = raw.trim();
+    if (/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}$/.test(text)) {
+      const date = new Date(`${text.replace(' ', 'T')}+08:00`);
+      if (!Number.isNaN(date.getTime())) return date.toISOString();
+    } else {
+      const ms = Date.parse(text);
+      if (Number.isFinite(ms)) return new Date(ms).toISOString();
+    }
+  }
+  const deductionEnd = Number(item?.DeductionEndTime);
+  if (Number.isFinite(deductionEnd) && deductionEnd > 0) {
+    const date = new Date(deductionEnd);
+    if (!Number.isNaN(date.getTime())) return date.toISOString();
+  }
+  return null;
 }
 
 async function sendJson(httpRequest, request) {
@@ -499,18 +533,41 @@ export function createUpstream({ httpRequest, httpStream = null, now = () => Dat
       const res = await call({ url, method: 'POST', headers, body: '{}' }, config);
       const { env } = throwForEnvelope(res, 'balance');
       const accounts = env?.data?.Response?.Data?.Accounts;
-      if (!Array.isArray(accounts)) return { total: null, remain: null, known: false };
+      if (!Array.isArray(accounts)) return { total: null, remain: null, known: false, expiresAt: null, packages: [] };
       let total = 0;
       let remain = 0;
       let seen = false;
+      let earliestExpiresAt = null;
+      const packages = [];
       for (const item of accounts) {
         if (!item || typeof item !== 'object') continue;
         if (item.CapacityUnit && item.CapacityUnit !== 'credits') continue;
         seen = true;
-        total += Number(item.CapacitySize) || 0;
-        remain += Number(item.CycleCapacityRemain) || 0;
+        const size = Number(item.CapacitySize) || 0;
+        const cycleRemain = Number(item.CycleCapacityRemain) || 0;
+        total += size;
+        remain += cycleRemain;
+        if (cycleRemain > 0) {
+          const expiresAt = parseBalanceExpiry(item);
+          packages.push({ name: balancePackageName(item), total: size, remain: cycleRemain, expiresAt });
+          if (expiresAt && (!earliestExpiresAt || expiresAt < earliestExpiresAt)) earliestExpiresAt = expiresAt;
+        }
       }
-      return seen ? { total, remain, known: true } : { total: null, remain: null, known: false };
+      packages.sort((a, b) => {
+        if (a.expiresAt && b.expiresAt && a.expiresAt !== b.expiresAt) return a.expiresAt < b.expiresAt ? -1 : 1;
+        if (a.expiresAt && !b.expiresAt) return -1;
+        if (!a.expiresAt && b.expiresAt) return 1;
+        return b.remain - a.remain;
+      });
+      return seen
+        ? {
+            total,
+            remain,
+            known: true,
+            expiresAt: earliestExpiresAt,
+            packages: packages.slice(0, MAX_QUOTA_PACKAGES),
+          }
+        : { total: null, remain: null, known: false, expiresAt: null, packages: [] };
     },
 
     /**

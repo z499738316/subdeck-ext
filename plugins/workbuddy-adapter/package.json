@@ -1,6 +1,6 @@
 {
   "name": "subdeck-plugin-workbuddy-adapter",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "private": true,
   "type": "module",
   "description": "Subdeck WorkBuddy 适配器插件（host.v1，OpenAI 兼容网关数据面）",

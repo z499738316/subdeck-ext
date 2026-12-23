@@ -280,13 +280,21 @@ test('模型列表与积分额度：请求头、两种模型结构、credits 汇
   assert.deepEqual(fallbackModels.map((item) => item.id), ['m-a', 'm-b', 'm-c']);
 
   const balance = await upstream.fetchBalance({ account, auth, config });
-  assert.deepEqual(balance, { total: 1000, remain: 750, known: true });
+  assert.deepEqual(balance, {
+    total: 1000,
+    remain: 750,
+    known: true,
+    expiresAt: null,
+    packages: [{ name: '', total: 1000, remain: 750, expiresAt: null }],
+  });
   const balanceCall = backend.calls.find((item) => item.url.endsWith('/v2/billing/meter/get-user-resource'));
   assert.equal(headerOfRequest(balanceCall, 'accept-language'), 'zh');
 
   backend.setBalanceAccounts([{ CapacityUnit: 'tokens', CapacitySize: 5 }]);
   const unknown = await upstream.fetchBalance({ account, auth, config });
   assert.equal(unknown.known, false);
+  assert.equal(unknown.expiresAt, null);
+  assert.deepEqual(unknown.packages, []);
 
   backend.failModels(true);
   await assert.rejects(
@@ -305,4 +313,68 @@ test('模型列表与积分额度：请求头、两种模型结构、credits 汇
     () => upstream.fetchModels({ account, auth: { ...auth, accessToken: 'wrong' }, config }),
     (error) => error instanceof ApiError && error.code === 'auth_failed' && error.status === 401,
   );
+});
+
+test('积分到期明细（v0.3.2）：ExpiredTime / CycleEndTime(+08:00) / DeductionEndTime 回退、过滤零余额与非 credits、按到期排序', async () => {
+  const { backend, upstream, config } = setup();
+  const account = {
+    realm: 'cn',
+    uid: 'wb-uid-1001',
+    enterpriseId: 'ent-2001',
+    accountType: 'enterprise',
+    departmentFullName: '研发部',
+    domain: 'www.workbuddy.cn',
+  };
+  const auth = backend.auth;
+  backend.setBalanceAccounts([
+    {
+      CapacityUnit: 'credits',
+      CapacitySize: 500,
+      CycleCapacityRemain: 272,
+      PackageName: 'Buddy AI个人体验版',
+      CycleEndTime: '2026-12-31 23:59:59',
+    },
+    {
+      CapacityUnit: 'credits',
+      CapacitySize: 100,
+      CycleCapacityRemain: 0,
+      PackageName: '零余额包',
+      CycleEndTime: '2026-12-01 00:00:00',
+    },
+    {
+      CapacityUnit: 'credits',
+      CapacitySize: 200,
+      CycleCapacityRemain: 100,
+      PackageName: 'Buddy AI个人国内运营裂变包',
+      CycleEndTime: '2027-01-22 08:13:49',
+    },
+    {
+      CapacityUnit: 'credits',
+      CapacitySize: 300,
+      CycleCapacityRemain: 50,
+      PackageName: '优先 ExpiredTime 包',
+      ExpiredTime: '2027-01-02 08:00:00',
+      CycleEndTime: '2027-02-01 00:00:00',
+    },
+    {
+      CapacityUnit: 'credits',
+      CapacitySize: 40,
+      CycleCapacityRemain: 25,
+      PackageName: '仅 DeductionEndTime 包',
+      DeductionEndTime: 1800576829000,
+    },
+    { CapacityUnit: 'tokens', CapacitySize: 999, CycleCapacityRemain: 888 },
+  ]);
+  const balance = await upstream.fetchBalance({ account, auth, config });
+  assert.equal(balance.known, true);
+  assert.equal(balance.total, 1140);
+  assert.equal(balance.remain, 447);
+  // 最早到期：2026-12-31 23:59:59 +08:00 = 2026-12-31T15:59:59.000Z
+  assert.equal(balance.expiresAt, '2026-12-31T15:59:59.000Z');
+  assert.deepEqual(balance.packages, [
+    { name: 'Buddy AI个人体验版', total: 500, remain: 272, expiresAt: '2026-12-31T15:59:59.000Z' },
+    { name: '优先 ExpiredTime 包', total: 300, remain: 50, expiresAt: '2027-01-02T00:00:00.000Z' },
+    { name: 'Buddy AI个人国内运营裂变包', total: 200, remain: 100, expiresAt: '2027-01-22T00:13:49.000Z' },
+    { name: '仅 DeductionEndTime 包', total: 40, remain: 25, expiresAt: new Date(1800576829000).toISOString() },
+  ]);
 });

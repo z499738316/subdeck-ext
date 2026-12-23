@@ -5,6 +5,7 @@ import {
   MAX_ACCOUNTS,
   MAX_AUTH_JSON_BYTES,
   MAX_MODELS_PER_ACCOUNT,
+  MAX_QUOTA_PACKAGES,
   REALMS,
 } from './constants.js';
 import { ApiError, validationError } from './errors.js';
@@ -319,6 +320,18 @@ export function publicAccount(account, nowMs = Date.now()) {
       total: account.quota?.total ?? null,
       remain: account.quota?.remain ?? null,
       updatedAt: account.quota?.updatedAt || null,
+      expiresAt: account.quota?.expiresAt || null,
+      packages: Array.isArray(account.quota?.packages)
+        ? account.quota.packages
+            .filter((item) => isPlainObject(item) && typeof item.remain === 'number' && Number.isFinite(item.remain))
+            .slice(0, MAX_QUOTA_PACKAGES)
+            .map((item) => ({
+              name: cleanText(item.name, 80),
+              total: typeof item.total === 'number' && Number.isFinite(item.total) ? item.total : null,
+              remain: item.remain,
+              expiresAt: typeof item.expiresAt === 'string' && item.expiresAt ? item.expiresAt : null,
+            }))
+        : [],
     },
     status: state.status,
     cooldown: {
