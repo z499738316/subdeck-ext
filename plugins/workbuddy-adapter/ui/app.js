@@ -593,10 +593,10 @@ function refreshAllAccounts({ reason = 'manual' } = {}) {
 
 // ---------- 顶部/统计/标签 ----------
 
-function statCard(label, value, hint = '') {
+function statCard(label, value, hint = '', title = '') {
   return h(
     'div',
-    { class: 'stat' },
+    { class: 'stat', title: title || undefined },
     h('div', { class: 'stat-label', text: label }),
     h('div', { class: 'stat-value', text: value }),
     hint ? h('div', { class: 'stat-hint', text: hint }) : null,
@@ -606,15 +606,17 @@ function statCard(label, value, hint = '') {
 function renderStats() {
   const meta = state.meta;
   if (!meta) {
-    els.stats.replaceChildren(...[0, 1, 2, 3].map(() => h('div', { class: 'stat' }, h('div', { class: 'skeleton-row' }))));
+    els.stats.replaceChildren(...[0, 1, 2, 3, 4].map(() => h('div', { class: 'stat' }, h('div', { class: 'skeleton-row' }))));
     return;
   }
+  const poolExpiry = poolExpirySummary(state.accounts);
   els.stats.replaceChildren(
     statCard('账号', `${meta.accounts.active} / ${meta.accounts.total}`),
     statCard(
       '剩余积分',
       meta.accounts.quotaKnown > 0 ? formatNumber(meta.accounts.quotaRemainSum) : '—',
     ),
+    statCard('最近到期积分', poolExpiry.value, poolExpiry.hint, poolExpiry.title),
     statCard('对外 API Key', String(meta.keys.total)),
     statCard('会话绑定', String(meta.bindings.total)),
   );
@@ -1425,8 +1427,8 @@ function gotoAutoCheckinSwitch() {
   }
 }
 
-/** 积分到期摘要（v0.3.2）：列出各到期日的剩余积分（同到期日合并）；title 展示各积分包名称/余量/到期时间。 */
-function quotaExpirySummary(quota) {
+/** 按到期日（北京时间）汇总剩余积分（同到期日合并）；detailLines 为各积分包明细（用于悬停提示）。 */
+function quotaExpiryGroups(quota) {
   const packages = Array.isArray(quota?.packages) ? quota.packages : [];
   const groups = new Map();
   const detailLines = [];
@@ -1438,15 +1440,50 @@ function quotaExpirySummary(quota) {
     detailLines.push(line);
     if (day) groups.set(day, (groups.get(day) || 0) + item.remain);
   }
-  let text = '';
-  if (groups.size > 0) {
-    const items = [...groups.entries()].sort((a, b) => a[0].localeCompare(b[0]));
-    text = `到期 ${items.map(([day, remain]) => `${day}（${formatNumber(remain)}）`).join('、')}`;
-  } else if (quota?.expiresAt) {
-    const day = beijingDayKey(quota.expiresAt);
-    if (day) text = `到期 ${day}`;
+  return {
+    groups: [...groups.entries()].sort((a, b) => a[0].localeCompare(b[0])),
+    detailLines,
+  };
+}
+
+/** 账号行到期摘要（v0.3.4）：只显示最近到期日与该日到期积分；悬停 title 展示全部积分包明细。 */
+function quotaExpirySummary(quota) {
+  const { groups, detailLines } = quotaExpiryGroups(quota);
+  const title = detailLines.join('\n');
+  if (groups.length > 0) {
+    const [day, remain] = groups[0];
+    return { text: `最近到期 ${day} · ${formatNumber(remain)} 积分`, title };
   }
-  return { text, title: detailLines.join('\n') };
+  if (quota?.expiresAt) {
+    const day = beijingDayKey(quota.expiresAt);
+    if (day) return { text: `最近到期 ${day}`, title };
+  }
+  return { text: '', title };
+}
+
+/** 顶部「最近到期积分」卡片（v0.3.4）：全池最早到期日的剩余积分合计；悬停显示各到期日汇总与账号明细。 */
+function poolExpirySummary(accounts) {
+  const dayTotals = new Map();
+  const detailLines = [];
+  for (const account of accounts || []) {
+    const { groups, detailLines: lines } = quotaExpiryGroups(account.quota);
+    for (const [day, remain] of groups) dayTotals.set(day, (dayTotals.get(day) || 0) + remain);
+    if (lines.length) {
+      const name = accountDisplayName(account);
+      for (const line of lines) detailLines.push(`${name}：${line}`);
+    }
+  }
+  const sorted = [...dayTotals.entries()].sort((a, b) => a[0].localeCompare(b[0]));
+  if (sorted.length === 0) {
+    return { value: '—', hint: '', title: '' };
+  }
+  const [day, remain] = sorted[0];
+  const summaryLines = sorted.map(([d, sum]) => `${d}：${formatNumber(sum)} 积分`);
+  return {
+    value: formatNumber(remain),
+    hint: `${day} 到期`,
+    title: [...summaryLines, '', ...detailLines].join('\n').trim(),
+  };
 }
 
 function renderAccountRows() {

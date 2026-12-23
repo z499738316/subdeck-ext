@@ -1,6 +1,6 @@
 # WorkBuddy 适配器（`workbuddy-adapter`）
 
-Subdeck L2 插件（`type: ai-adapter`，`apiVersion: host.v1`，当前 `0.3.3`）：把若干 WorkBuddy 账号池化成一个 **OpenAI 兼容网关**（`/plugin-http/workbuddy-adapter/v1`），包含账号池、登录态加密存储、OAuth/导入、Token 刷新、积分/模型同步（后台自动刷新与积分到期明细）、调度/冷却/会话绑定、对外 API Key、OpenAI Chat/Models 数据面（流式与非流式，**v0.3.0 起支持图片输入**）、**每日自动签到（v0.2.4 起）**与 UI。
+Subdeck L2 插件（`type: ai-adapter`，`apiVersion: host.v1`，当前 `0.3.4`）：把若干 WorkBuddy 账号池化成一个 **OpenAI 兼容网关**（`/plugin-http/workbuddy-adapter/v1`），包含账号池、登录态加密存储、OAuth/导入、Token 刷新、积分/模型同步（后台自动刷新与积分到期明细）、调度/冷却/会话绑定、对外 API Key、OpenAI Chat/Models 数据面（流式与非流式，**v0.3.0 起支持图片输入**）、**每日自动签到（v0.2.4 起）**与 UI。
 
 ## 对外使用（OpenAI 兼容网关）
 
@@ -46,7 +46,7 @@ Subdeck L2 插件（`type: ai-adapter`，`apiVersion: host.v1`，当前 `0.3.3`�
   - OAuth 链接授权（对齐 WorkBuddy 桌面端/panel）：国内版 `POST https://www.workbuddy.cn/v2/plugin/auth/state?platform=workbuddy`；国际版 `POST https://www.workbuddy.ai/v2/plugin/auth/state?platform=workbuddy-ai`；真实 `state` 只存在服务端内存；授权链接追加 `version`/`traceparent`/`loginSessionId` 等观测参数；轮询 `GET <域>/v2/plugin/auth/token?state=...`（pending 码 `11217`），成功后取账号（国内 `GET <域>/v2/plugin/account`；国际 `GET <域>/v2/plugin/login/account?state=...`，pending 码 `12151`）；授权错误码 `12005`/`11212`/`11216`/`11140`/`12153` 给出可读提示；登录态按桌面端 `.info` 形状加密入库。
   - 登录态导入：粘贴或选择桌面端 `.info` JSON；按 `domain` 识别国内/国际区服，支持覆盖同 UID 账号。
 - **Token 刷新**：调用 `/v2/plugin/auth/token/refresh`（`X-Refresh-Token`、`X-Auth-Refresh-Source: plugin`）；同账号并发请求 single-flight 合并；刷新失败标记 `auth_expired`，需要重新授权/导入。对话接口返回 HTTP 401 或流内 auth 类错误时，账号置 `authExpired:true` 并冷却（可在账号池点「重置状态」`reset-state` 解除）；**不会因 401 自动刷新 Token 重试**（见已知限制）。
-- **模型与额度**：刷新 `/v2/enterprises/{personal|enterpriseId}/models`（兼容 `models[]` 与 `agents[].models`）与 `/v2/billing/meter/get-user-resource`（credits 包 `CapacitySize` / `CycleCapacityRemain` 汇总）；单字段失败返回告警，不丢另一项成功结果。模型目录同时保留上游 `supportsImages` 布尔值到账号模型条目（`supportsImages`），供图片请求筛选账号与 `/v1/models` 能力透出。**积分到期（v0.3.2）**：余额查询同时保留各积分包到期明细——账号视图/落盘 `quota` 新增 `expiresAt`（剩余积分中最早到期时间）与 `packages`（`{name,total,remain,expiresAt}`，仅保留 `remain>0`，按到期升序、最多 20 个；到期时间优先 `ExpiredTime`、其次 `CycleEndTime`（按北京时间 UTC+8 解析）、最后回退 `DeductionEndTime`）；不保存 AccountId/Uin 等账号标识。UI 积分列列出各到期日及对应剩余积分（同到期日合并），悬停显示各积分包名称/余量/到期时间。**刷新入口（v0.2.9，v0.3.1 起后台定时）**：页头「刷新」逐个刷新全部账号的模型与积分（并发上限 2，单账号失败不阻塞其他账号并逐个汇总）；添加账号（OAuth 授权 / 导入登录态）成功后自动刷新该账号（失败不影响账号加入，仅提示告警）；**插件进程内按「自动刷新间隔」后台定时刷新启用且未登录失效账号的模型与积分（页面关闭/从未打开也持续运行；账号并发上限 2，单账号失败只记告警不阻断其他账号；`off` 关闭；停用插件后停止）**；页面打开或回到前台时若数据已过期会追加一次静默刷新，页面可见期间按间隔同步后台刷新后的最新状态；账号行内「刷新」保持单账号同步刷新。
+- **模型与额度**：刷新 `/v2/enterprises/{personal|enterpriseId}/models`（兼容 `models[]` 与 `agents[].models`）与 `/v2/billing/meter/get-user-resource`（credits 包 `CapacitySize` / `CycleCapacityRemain` 汇总）；单字段失败返回告警，不丢另一项成功结果。模型目录同时保留上游 `supportsImages` 布尔值到账号模型条目（`supportsImages`），供图片请求筛选账号与 `/v1/models` 能力透出。**积分到期（v0.3.2）**：余额查询同时保留各积分包到期明细——账号视图/落盘 `quota` 新增 `expiresAt`（剩余积分中最早到期时间）与 `packages`（`{name,total,remain,expiresAt}`，仅保留 `remain>0`，按到期升序、最多 20 个；到期时间优先 `ExpiredTime`、其次 `CycleEndTime`（按北京时间 UTC+8 解析）、最后回退 `DeductionEndTime`）；不保存 AccountId/Uin 等账号标识。UI 账号积分列只显示「最近到期 YYYY-MM-DD · X 积分」（最近到期日同到期积分合并），悬停显示全部积分包名称/余量/到期时间；顶部统计新增「最近到期积分」卡片（全池最早到期日的剩余积分合计 + 到期日期，悬停显示各到期日汇总与各账号积分包明细）。**刷新入口（v0.2.9，v0.3.1 起后台定时）**：页头「刷新」逐个刷新全部账号的模型与积分（并发上限 2，单账号失败不阻塞其他账号并逐个汇总）；添加账号（OAuth 授权 / 导入登录态）成功后自动刷新该账号（失败不影响账号加入，仅提示告警）；**插件进程内按「自动刷新间隔」后台定时刷新启用且未登录失效账号的模型与积分（页面关闭/从未打开也持续运行；账号并发上限 2，单账号失败只记告警不阻断其他账号；`off` 关闭；停用插件后停止）**；页面打开或回到前台时若数据已过期会追加一次静默刷新，页面可见期间按间隔同步后台刷新后的最新状态；账号行内「刷新」保持单账号同步刷新。
 - **上游请求头**：对齐桌面端/CLI 身份画像（`User-Agent`、`X-Product: SaaS`、`X-Client-Version/Platform/Product`、`X-Request-ID`、`X-Requested-With`、`X-User-Id`/`X-Enterprise-Id`/`X-Tenant-Id`/`X-Department-Info`/`X-Domain` 等）；不发送 `X-Machine-ID`/`X-Session-ID`；对话接口另带桌面端 IDE/agent 头与环境追踪头（均由插件派生，不读取任何客户端入站头）。
 - **账号池调度**：
   - 健康过滤：启用、未冷却、未 `auth_expired`、余额 >0、区服/模型白名单/已同步模型匹配、排除已尝试；
@@ -63,7 +63,7 @@ Subdeck L2 插件（`type: ai-adapter`，`apiVersion: host.v1`，当前 `0.3.3`�
   - 每请求一条脱敏取证日志（`requestId`、方法、路径、结果类别、状态、尝试数、上游调用数、耗时；不含 Key/账号标识/消息内容；经 `log.write` 走插件日志轮转；按「插件 + 结果类别」5 秒节流聚合，窗口内以 `suppressed` 计数）。
 - **资源同步辅助**（v0.2.1）：`GET /models-sync` 只读返回 `{known, available}`（known=所有未删除账号含停用/登录过期/冷却中的已同步模型并集；available=当前可用账号支持模型；均去重按 ID 排序）；状态卡「同步到 Subdeck 资源」折叠区展示两组清单、粘贴 Subdeck 资源当前模型行计算差异（缺失/多余/一致，只在本页比较不保存）、一键复制建议写入清单（每行一个模型 ID）；插件不读写 Subdeck 资源，权限集合不变。
 - **每日自动签到（v0.2.4）**：北京时间 08:00–10:00 窗口内每个启用的个人账号在一个随机时刻自动签到；账号间串行、相邻间隔 2–5 秒；每账号每天自动至多 2 次、不跨日；页面「立即签到」「全部签到」与自动签到开关；详见下文「每日签到」。
-- **UI**：账号池（筛选/搜索/页头刷新全部账号/行内刷新/编辑/重置状态/删除/添加账号 OAuth 与导入（成功后自动刷新模型与积分）；**账号名内联备注：有备注显示「名称（备注）」，无备注不显示括号、不再单独占行**；页面可见时按配置间隔同步后台刷新后的积分与模型；积分列显示剩余积分、各积分包到期日与剩余（悬停查看积分包明细）；账号行签到状态与「立即签到」；工具栏「全部签到」）、对外 API Key（「OpenAI 兼容入口」状态卡：入口状态/可用账号数/可复制 Base URL/提示；生成/轮换/删除/查看/复制）、调度与会话（配置摘要与自动签到开关、调度规则说明、绑定列表与清空）；深浅色、390px 响应式、四态、无第二套壳层、无外部存储/token 落盘；iframe 握手按宿主契约（`load` 后带 `nonce` 的 `ready` → `init` 下发 `sessionKey` → 带 `nonce+sessionKey` 的 `token-request`）。
+- **UI**：账号池（筛选/搜索/页头刷新全部账号/行内刷新/编辑/重置状态/删除/添加账号 OAuth 与导入（成功后自动刷新模型与积分）；**账号名内联备注：有备注显示「名称（备注）」，无备注不显示括号、不再单独占行**；页面可见时按配置间隔同步后台刷新后的积分与模型；积分列显示剩余积分与「最近到期」积分（悬停查看全部积分包明细）；顶部统计含「最近到期积分」卡片（悬停查看汇总与账号明细）；账号行签到状态与「立即签到」；工具栏「全部签到」）、对外 API Key（「OpenAI 兼容入口」状态卡：入口状态/可用账号数/可复制 Base URL/提示；生成/轮换/删除/查看/复制）、调度与会话（配置摘要与自动签到开关、调度规则说明、绑定列表与清空）；深浅色、390px 响应式、四态、无第二套壳层、无外部存储/token 落盘；iframe 握手按宿主契约（`load` 后带 `nonce` 的 `ready` → `init` 下发 `sessionKey` → 带 `nonce+sessionKey` 的 `token-request`）。
 
 ## 图片输入（v0.3.0）
 
@@ -228,7 +228,8 @@ npm run check
 
 ## 版本与回滚
 
-- `version: 0.3.3`，兼容 `subdeck >=4.25.0`（宿主公共路由自 4.25.0 提供；4.25.0 起的公共路由加固在后续 4.26.x 未变更，故维持 4.25.0），`dataVersion: 1`（无数据迁移；新字段带默认值读取）。
+- `version: 0.3.4`，兼容 `subdeck >=4.25.0`（宿主公共路由自 4.25.0 提供；4.25.0 起的公共路由加固在后续 4.26.x 未变更，故维持 4.25.0），`dataVersion: 1`（无数据迁移；新字段带默认值读取）。
+- **升级提示（0.3.4）**：积分到期展示收敛——顶部统计新增第 5 张卡片「最近到期积分」（显示全池最早到期日的剩余积分合计与到期日期，悬停显示各到期日汇总 + 各账号积分包明细）；账号行积分列不再平铺所有到期日，只显示「最近到期 YYYY-MM-DD · X 积分」，悬停提示保留全部积分包名称/余量/到期时间。仅 UI 展示变化，API/落盘结构、权限集合、`hostApi`、网络白名单、配置项、依赖、数据文件与 `dataVersion` 均不变。
 - **升级提示（0.3.3）**：账号列表显示名内联备注——有备注时显示「名称（备注）」（如 `忙碌的咸鱼（陶洪）`），无备注只显示名称、不显示括号，原备注独立行移除；搜索仍可按备注匹配；签到按钮 `aria-label`、删除确认、页头批量刷新失败列表同步使用该显示名。仅 UI 展示变化，权限集合、`hostApi`、网络白名单、配置项、依赖、数据文件与 `dataVersion` 均不变。
 - **升级提示（0.3.2）**：账号积分新增到期明细——余额查询解析各 credits 积分包的剩余量与到期时间（优先 `ExpiredTime`，其次 `CycleEndTime` 按北京时间，回退 `DeductionEndTime`），落盘/账号视图 `quota` 新增 `expiresAt` 与 `packages`；UI 积分列新增「到期 YYYY-MM-DD（剩余）」一行（同到期日合并，按到期日升序），悬停显示各积分包名称/余量/到期时间；签到后余额同步同样保留到期明细。**存量账号升级后需刷新一次模型与积分（或等后台自动刷新，默认 5 分钟）才有到期数据**；权限集合、`hostApi`、网络白名单、配置项、依赖与 `dataVersion` 均不变。
 - **升级提示（0.3.1）**：`autoRefresh` 自动刷新改为**插件进程内后台定时执行**（页面关闭、从未打开页面也持续按间隔刷新；启用且未登录失效的账号，账号并发上限 2，单账号失败只记告警不阻断其他账号；`off` 不调度；插件停用/卸载后停止）。页面侧不再主动重复触发上游刷新，改为：进入页面/回到前台且数据过期时追加一次静默刷新，页面可见期间按间隔静默回读 `/meta` + `/accounts` 同步显示；页头「刷新」、行内刷新与添加账号后自动刷新不变。同账号并发刷新（后台 + 手动）合并为 single-flight。权限集合、`hostApi`、网络白名单、配置项、依赖、数据文件与 `dataVersion` 均不变；升级后即生效，无需重新配置。

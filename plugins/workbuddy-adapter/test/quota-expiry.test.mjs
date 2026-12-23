@@ -93,20 +93,28 @@ test('EXP-02 签到余额同步同样更新到期明细（不只 remain/total）
   assert.deepEqual(raw.quota.packages.map((item) => item.name), ['Buddy AI个人体验版', 'Buddy AI个人国内运营裂变包']);
 });
 
-test('EXP-03 UI 积分列列出到期日与剩余积分，悬停显示积分包明细（北京时间）', () => {
+test('EXP-03 UI：顶部最近到期积分卡片 + 账号行仅显示最近到期积分（悬停完整明细，北京时间）', () => {
   const root = path.resolve(import.meta.dirname, '..');
   const js = fs.readFileSync(path.join(root, 'ui/app.js'), 'utf8');
+  const css = fs.readFileSync(path.join(root, 'ui/styles.css'), 'utf8');
   const readme = fs.readFileSync(path.join(root, 'README.md'), 'utf8');
   const manifest = JSON.parse(fs.readFileSync(path.join(root, 'plugin.json'), 'utf8'));
-  assert.equal(manifest.version, '0.3.3');
-  assert.ok(js.includes('function quotaExpirySummary(quota)'), '到期摘要函数');
-  assert.ok(js.includes("text = `到期 ${items.map(([day, remain]) => `${day}（${formatNumber(remain)}）`).join('、')}`;"), '列出各到期日与剩余积分');
+  assert.equal(manifest.version, '0.3.4');
+  assert.ok(js.includes('function quotaExpiryGroups(quota)'), '按到期日归组函数');
+  assert.ok(js.includes('function quotaExpirySummary(quota)'), '账号行到期摘要函数');
+  assert.ok(js.includes('function poolExpirySummary(accounts)'), '全池到期汇总函数');
+  assert.ok(js.includes('return { text: `最近到期 ${day} · ${formatNumber(remain)} 积分`, title };'), '账号行只显示最近到期日与积分');
+  assert.ok(js.includes("statCard('最近到期积分', poolExpiry.value, poolExpiry.hint, poolExpiry.title)"), '顶部统计新增最近到期积分卡片');
+  assert.ok(js.includes('hint: `${day} 到期`'), '卡片提示到期日');
+  assert.ok(js.includes("els.stats.replaceChildren(...[0, 1, 2, 3, 4].map("), '骨架 5 张卡片');
+  assert.ok(css.includes('grid-template-columns: repeat(5, minmax(0, 1fr));'), '桌面统计网格 5 列');
   assert.ok(js.includes("const beijingDateTime = new Intl.DateTimeFormat('zh-CN', {"), '北京时间格式化');
   assert.ok(js.includes("timeZone: 'Asia/Shanghai'"));
   assert.ok(js.includes("item.name || '积分包'"), '积分包名称回退');
   assert.ok(js.includes('const quotaExpiry = quotaExpirySummary(account.quota);'), '账号行计算到期摘要');
   assert.ok(js.includes("class: 'cell-sub quota-expiry', title: quotaExpiry.title || undefined, text: quotaExpiry.text"), '渲染到期行与悬停明细');
-  assert.ok(js.includes('if (quota?.expiresAt) {'), '兼容仅 expiresAt 的旧/简化视图');
+  assert.ok(js.includes('最近到期'), '最近到期文案');
+  assert.ok(readme.includes('升级提示（0.3.4）'));
   assert.ok(readme.includes('升级提示（0.3.2）'));
   assert.ok(readme.includes('积分到期（v0.3.2）'));
 });
