@@ -82,12 +82,12 @@ export const REQUEST_HEADERS = Object.freeze({
 });
 
 export const PLUGIN_ID = 'glm-quota';
-export const PLUGIN_VERSION = '0.3.1';
+export const PLUGIN_VERSION = '0.3.2';
 
-/** 默认配置（region 查表未命中回落 cn；autoRefresh 未命中回落 '300'）。 */
+/** 默认配置（region 查表未命中回落 cn；autoRefresh 未命中回落 '900'——0.3.2 预取后每轮数据更耐用）。 */
 export const DEFAULT_CONFIG = Object.freeze({
   region: 'cn',
-  autoRefresh: '300',
+  autoRefresh: '900',
 });
 
 /** 自动刷新间隔（秒）→ 毫秒；off 不调度。 */

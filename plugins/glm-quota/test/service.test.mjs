@@ -61,7 +61,7 @@ test('T-01 Key 含控制字符 / 空白 / 非 ASCII：按未配置处理，零�
   }
 });
 
-test('T-83 一轮刷新 = 恰 5 次 GET 并行、各恰 1 次（quota/limit + reset/list + activity + usage-detail MODEL/MCP）；失败不自动重试', async () => {
+test('T-83 一轮刷新 = 恰 11 次 GET 并行、各恰 1 次（0.3.2 预取：quota/limit + reset/list + activity×3 档 + usage-detail MODEL/MCP×3 档）；失败不自动重试', async () => {
   const { harness, ready } = wired();
   await ready;
   const { status, data } = await refresh(harness.service);
@@ -72,8 +72,8 @@ test('T-83 一轮刷新 = 恰 5 次 GET 并行、各恰 1 次（quota/limit + re
   assert.equal(summary.regionLabel, '智谱国内');
   assert.equal(summary.autoRefreshSec, 300);
   assert.equal(summary.level, 'Pro');
-  assert.equal(outboundCount(harness), 5);
-  assert.equal(harness.hostState.httpCalls.length, 5); // 确实经宿主出站
+  assert.equal(outboundCount(harness), 11);
+  assert.equal(harness.hostState.httpCalls.length, 11); // 确实经宿主出站
   for (const call of harness.backend.calls) {
     const url = new URL(call.url);
     assert.equal(url.protocol, 'https:');
@@ -88,12 +88,12 @@ test('T-83 一轮刷新 = 恰 5 次 GET 并行、各恰 1 次（quota/limit + re
     assert.ok(call.headers['accept-language']);
     assert.equal(call.url.includes(FAKE_KEY), false);
   }
-  // 每端点恰 1 次；usage-detail 同路径两次（MODEL / MCP）
+  // 每端点按预取档计数；usage-detail 同路径 6 次（MODEL / MCP × 3 档）
   assert.equal(harness.backend.count('quota'), 1);
   assert.equal(harness.backend.count('resetList'), 1);
-  assert.equal(harness.backend.count('activity'), 1);
-  assert.equal(harness.backend.count('detailModel'), 1);
-  assert.equal(harness.backend.count('detailMcp'), 1);
+  assert.equal(harness.backend.count('activity'), 3);
+  assert.equal(harness.backend.count('detailModel'), 3);
+  assert.equal(harness.backend.count('detailMcp'), 3);
   // query 键白名单逐项等于常量（T-21）
   const byEndpoint = (key) => harness.backend.calls.map((call) => new URL(call.url)).filter((url) => {
     const path = url.pathname;
@@ -106,21 +106,24 @@ test('T-83 一轮刷新 = 恰 5 次 GET 并行、各恰 1 次（quota/limit + re
   assert.equal(byEndpoint('resetList')[0].searchParams.get('targetType'), 'PERSONAL');
   assert.deepEqual([...byEndpoint('activity')[0].searchParams.keys()], ['startTime', 'endTime', 'type']);
   assert.equal(byEndpoint('activity')[0].searchParams.get('type'), '1');
-  // usage-detail 两次调用并行（顺序不定）：按 usageType 区分（不依赖出站顺序）
+  // usage-detail 6 次调用并行（顺序不定）：按 usageType 区分（不依赖出站顺序）；每档窗口不同
   const detailUrls = byEndpoint('detailMcp');
-  assert.equal(detailUrls.length, 2);
-  const detailModelUrl = detailUrls.find((url) => url.searchParams.get('usageType') === 'MODEL');
-  const detailMcpUrl = detailUrls.find((url) => url.searchParams.get('usageType') === 'MCP');
-  assert.ok(detailModelUrl && detailMcpUrl);
-  assert.deepEqual([...detailModelUrl.searchParams.keys()], ['startTime', 'endTime', 'type', 'usageType']);
+  assert.equal(detailUrls.length, 6);
+  const detailModelUrls = detailUrls.filter((url) => url.searchParams.get('usageType') === 'MODEL');
+  const detailMcpUrls = detailUrls.filter((url) => url.searchParams.get('usageType') === 'MCP');
+  assert.equal(detailModelUrls.length, 3);
+  assert.equal(detailMcpUrls.length, 3);
+  assert.deepEqual([...detailModelUrls[0].searchParams.keys()], ['startTime', 'endTime', 'type', 'usageType']);
   // 时间参数按 Asia/Shanghai（裁决 2 / A-25）：UTC 2026-12-22T08:00Z = 上海 16:00；
-  // 0.3.0 默认窗口：活跃度近 7 天（今天 −6 天 00:00 起）、明细近 3 天（今天 −2 天 00:00 起）
+  // 预取三档窗口：last3（默认档）今天 −2 天起、day 今天 00:00 起、last7 今天 −6 天起；endTime 恒为当前时刻
+  const startTimeSet = new Set(detailModelUrls.map((url) => url.searchParams.get('startTime')));
+  assert.deepEqual([...startTimeSet].sort(), ['2026-12-16 00:00:00', '2026-12-20 00:00:00', '2026-12-22 00:00:00']);
+  for (const url of detailModelUrls) assert.equal(url.searchParams.get('endTime'), '2026-12-22 16:00:00');
   assert.equal(byEndpoint('activity')[0].searchParams.get('endTime'), '2026-12-22 16:00:00');
-  assert.equal(byEndpoint('activity')[0].searchParams.get('startTime'), '2026-12-16 00:00:00');
-  assert.equal(detailModelUrl.searchParams.get('startTime'), '2026-12-20 00:00:00');
-  assert.equal(detailModelUrl.searchParams.get('endTime'), '2026-12-22 16:00:00');
+  const activityStarts = new Set(byEndpoint('activity').map((url) => url.searchParams.get('startTime')));
+  assert.deepEqual([...activityStarts].sort(), ['2026-11-23 00:00:00', '2026-12-16 00:00:00', '2026-12-22 00:00:00']); // last30 / last7 / day
   // summary 顶层键集合固定（T-06-6）；windows 双窗口；ranges 生效档回显（0.3.0）
-  assert.deepEqual(Object.keys(summary).sort(), ['autoRefreshSec', 'blocks', 'configured', 'expiry', 'level', 'ranges', 'region', 'regionLabel', 'updatedAt', 'windows']);
+  assert.deepEqual(Object.keys(summary).sort(), ['autoRefreshSec', 'blocks', 'byRange', 'configured', 'expiry', 'level', 'ranges', 'region', 'regionLabel', 'updatedAt', 'windows']);
   assert.deepEqual(Object.keys(summary.windows).sort(), ['activity', 'detail']);
   assert.equal(summary.windows.activity.start, summary.windows.activity.end - 6 * 86_400_000 - (16 * 3600_000));
   assert.deepEqual(Object.keys(summary.ranges).sort(), ['activity', 'detail']);
@@ -214,9 +217,9 @@ test('T-03 区服改为 Z.ai 国际站：configReload=live 不重启即生效，
   const { data } = await refresh(harness.service);
   assert.equal(data.throttled, false);
   assert.equal(data.summary.regionLabel, 'Z.ai 国际站');
-  assert.equal(outboundCount(harness), 10);
-  const latest = harness.backend.calls.slice(5);
-  assert.equal(latest.length, 5);
+  assert.equal(outboundCount(harness), 22);
+  const latest = harness.backend.calls.slice(11);
+  assert.equal(latest.length, 11);
   for (const call of latest) {
     const url = new URL(call.url);
     assert.equal(url.hostname, REGION_HOSTS.intl);
@@ -246,7 +249,7 @@ test('T-04 Key 无效 / 与区服不匹配（401、403、2xx 鉴权业务码形�
     // 可重试：冷却后再次刷新重新出站
     harness.clock.advance(INTERVAL);
     await refresh(harness.service);
-    assert.equal(outboundCount(harness), 10);
+    assert.equal(outboundCount(harness), 22);
     harness.service.deactivate();
   }
 });
@@ -262,19 +265,19 @@ test('T-05 鉴权通过但额度列表为空：额度区块 ok + limits []（页
   assert.equal(data.summary.blocks.detailMcp.state, 'ok');
 });
 
-test('T-10 配置再校验：非法 region 回落 cn、非法 autoRefresh 回落 300、off → 不自动刷新；均不出站到非白名单主机', async () => {
+test('T-10 配置再校验：非法 region 回落 cn、非法 autoRefresh 回落 900（0.3.2 默认）、off → 不自动刷新；均不出站到非白名单主机', async () => {
   const bad = normalizeConfig({ apiKey: FAKE_KEY, region: 'evil.com', autoRefresh: 0 });
   assert.equal(bad.region, 'cn');
-  assert.equal(bad.autoRefresh, '300');
+  assert.equal(bad.autoRefresh, '900');
   assert.equal(bad.apiKeyValid, true);
   const off = normalizeConfig({ apiKey: FAKE_KEY, region: 'intl', autoRefresh: 'off' });
   assert.equal(off.region, 'intl');
   assert.equal(off.autoRefresh, 'off');
   assert.equal(normalizeConfig(null).apiKeyValid, false);
   assert.equal(normalizeConfig('str').region, 'cn');
-  // autoRefresh 为 0 / 负数 / '1'（低于下限）时一律回落 300：不产生低于 60 秒的刷新间隔
+  // autoRefresh 为 0 / 负数 / '1'（低于下限）时一律回落默认档（0.3.2 起为 '900'）：不产生低于 60 秒的刷新间隔
   for (const value of [0, -5, '1', '30', '59', true, {}]) {
-    assert.equal(normalizeConfig({ apiKey: FAKE_KEY, autoRefresh: value }).autoRefresh, '300', `autoRefresh=${String(value)}`);
+    assert.equal(normalizeConfig({ apiKey: FAKE_KEY, autoRefresh: value }).autoRefresh, '900', `autoRefresh=${String(value)}`);
   }
   for (const value of [60, '60', 300, '300', 900, '900']) {
     assert.equal(normalizeConfig({ apiKey: FAKE_KEY, autoRefresh: value }).autoRefresh, String(value));
@@ -283,10 +286,10 @@ test('T-10 配置再校验：非法 region 回落 cn、非法 autoRefresh 回落
   await ready;
   const { data } = await refresh(harness.service);
   assert.equal(data.summary.region, 'cn');
-  assert.equal(data.summary.autoRefreshSec, 300);
+  assert.equal(data.summary.autoRefreshSec, 900);
   assert.ok(harness.backend.calls.every((call) => [REGION_HOSTS.cn, REGION_HOSTS.intl].includes(new URL(call.url).hostname)));
   harness.clock.advance(3600_000); // 推进 1 小时：进程内无后台定时出站
-  assert.equal(outboundCount(harness), 5);
+  assert.equal(outboundCount(harness), 11);
 });
 
 test('T-23 autoRefresh=off → autoRefreshSec null（页面不调度自动刷新）；进程内不设后台定时器，无人请求即零出站', async () => {
@@ -295,7 +298,7 @@ test('T-23 autoRefresh=off → autoRefreshSec null（页面不调度自动刷新
   const { data } = await refresh(harness.service);
   assert.equal(data.summary.autoRefreshSec, null);
   harness.clock.advance(24 * 3600_000);
-  assert.equal(outboundCount(harness), 5);
+  assert.equal(outboundCount(harness), 11);
   for (const [value, sec] of [['60', 60], ['900', 900]]) {
     const other = wired({ config: { apiKey: FAKE_KEY, region: 'cn', autoRefresh: value } });
     await other.ready;
@@ -311,7 +314,7 @@ test('T-84 区块级降级：任一端点失败只影响其供给区块；reset/
   assert.deepEqual(errorCodes(first), { quota: 'ok', reset: 'upstream', activity: 'ok', detailModel: 'ok', detailMcp: 'ok' });
   assert.equal(first.blocks.reset.error.message, '智谱服务暂时不可用，请稍后重试');
   assert.equal(first.blocks.reset.supported, true);
-  assert.equal(outboundCount(resetDown.harness), 5);
+  assert.equal(outboundCount(resetDown.harness), 11);
   resetDown.harness.service.deactivate();
 
   // activity 失败不影响明细区；usage-detail 一方失败不影响另一方
@@ -392,25 +395,25 @@ test('T-22/T-85 节流：冷却期内再次刷新返回上次结果（throttled=
   assert.equal(second.updatedAt, first.updatedAt);
   assert.equal(second.summary.updatedAt, NOW);
   assert.deepEqual(second.summary, first.summary);
-  assert.equal(outboundCount(harness), 5);
+  assert.equal(outboundCount(harness), 11);
   // 连点 20 次
   for (let i = 0; i < 20; i += 1) {
     harness.clock.advance(100);
     assert.equal((await refresh(harness.service)).data.throttled, true);
   }
-  assert.equal(outboundCount(harness), 5);
+  assert.equal(outboundCount(harness), 11);
   harness.clock.advance(INTERVAL - 1000 - 2000 + 1);
   const third = (await refresh(harness.service)).data;
   assert.equal(third.throttled, false);
   assert.equal(third.updatedAt, harness.clock.value);
-  assert.equal(outboundCount(harness), 10);
+  assert.equal(outboundCount(harness), 22);
 });
 
 test('T-11 在途合并（经 service）：5 个并发刷新请求共享一轮出站，结果一致', async () => {
   const { harness, ready } = wired();
   await ready;
   const results = await Promise.all([refresh(harness.service), refresh(harness.service), refresh(harness.service)]);
-  assert.equal(outboundCount(harness), 5);
+  assert.equal(outboundCount(harness), 11);
   assert.equal(results.every((result) => result.data.throttled === false), true);
   assert.deepEqual(results[0].data.summary, results[1].data.summary);
   assert.deepEqual(results[1].data.summary, results[2].data.summary);
@@ -481,12 +484,12 @@ test('T-05 路由白名单：未知路径 404、已知路径方法不匹配 405�
     return { url: url.origin + url.pathname, queryKeys: [...url.searchParams.keys()], method: call.method, headers: call.headers, timeoutMs: call.timeoutMs };
   };
   const plain = harness.backend.calls.map(shape);
-  assert.equal(plain.length, 5);
+  assert.equal(plain.length, 11);
   harness.clock.advance(INTERVAL); // 窗口时间参数随假时钟变化，其余字段必须逐一致
   await callApi(harness.service, 'POST', '/refresh');
-  assert.deepEqual(harness.backend.calls.slice(5).map(shape), plain); // 与无参请求的出站形状一致（query/body/headers 未透传）
+  assert.deepEqual(harness.backend.calls.slice(11).map(shape), plain); // 与无参请求的出站形状一致（query/body/headers 未透传）
   assert.equal((await callApi(harness.service, 'GET', '/status')).data.throttled, true); // 冷却期内读缓存：标记节流、不出站
-  assert.equal(outboundCount(harness), 10);
+  assert.equal(outboundCount(harness), 22);
   assert.equal((await callApi(harness.service, 'GET', '/bad\\path')).status, 400);
 });
 
@@ -499,7 +502,7 @@ test('T-05 未就绪：入口未 activate 时 handleApi 固定 503；service 未
   const { status, data } = await callApi(harness.service, 'POST', '/refresh');
   assert.equal(status, 200);
   assert.equal(data.summary.configured, true);
-  assert.equal(outboundCount(harness), 5);
+  assert.equal(outboundCount(harness), 11);
 });
 
 test('T-04-2 配置变更时在途的旧请求晚到：结果丢弃、不污染新配置的数据', async () => {
@@ -545,7 +548,7 @@ test('T-39 生命周期：停止后重新启动配置保留；全程不访问 st
   assert.equal(restarted.summary.configured, true);
   assert.equal(restarted.summary.regionLabel, '智谱国内');
   assert.equal(restarted.summary.autoRefreshSec, 300);
-  assert.equal(outboundCount(harness), 10);
+  assert.equal(outboundCount(harness), 22);
   assert.equal(harness.hostState.storageCalls, 0);
   assert.equal(typeof entry.migrate, 'undefined');
   assert.equal(typeof entry.handleHttp, 'undefined');
@@ -557,13 +560,13 @@ test('T-87 出站计数公式（部分）：一轮 = 5 GET；取消 / 复核不�
   const { harness, ready } = wired();
   await ready;
   await refresh(harness.service);
-  assert.equal(outboundCount(harness), 5);
+  assert.equal(outboundCount(harness), 11);
   // 默认 fixture 无卡：使用请求被复核拒绝（card_unavailable），零出站
   const { data } = await useResetCard(harness.service, { resetType: 'WEEK' });
   assert.equal(data.ok, false);
   assert.equal(data.result, 'card_unavailable');
   assert.equal(data.message, '指定的重置卡不可用，请刷新后重试');
-  assert.equal(outboundCount(harness), 5);
+  assert.equal(outboundCount(harness), 11);
   // intl：写路由在后端拒绝（T-26-1），零出站
   const intl = wired({ config: { apiKey: FAKE_KEY, region: 'intl', autoRefresh: '300' } });
   await intl.ready;

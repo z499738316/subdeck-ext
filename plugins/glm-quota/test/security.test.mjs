@@ -190,7 +190,7 @@ test('T-06-6/T-93 响应投影：账号标识、上游未知字段一律不出�
   assert.deepEqual(card, { recordId: group.cards[0].recordId, grantType: group.cards[0].grantType, expireText: group.cards[0].expireText });
   assert.equal(text.includes('expireTime'), false, '原始 expireTime 串不进返回体（只派生 expireText / nextExpire.raw）');
   // summary 顶层键集合固定（0.3.0 新增 ranges）
-  assert.deepEqual(Object.keys(body.summary).sort(), ['autoRefreshSec', 'blocks', 'configured', 'expiry', 'level', 'ranges', 'region', 'regionLabel', 'updatedAt', 'windows']);
+  assert.deepEqual(Object.keys(body.summary).sort(), ['autoRefreshSec', 'blocks', 'byRange', 'configured', 'expiry', 'level', 'ranges', 'region', 'regionLabel', 'updatedAt', 'windows']);
   assert.deepEqual(Object.keys(body.summary.ranges.activity).sort(), ['defaultFrom', 'defaultTo', 'from', 'maxDate', 'minDate', 'preset', 'to']);
   assert.deepEqual(Object.keys(body.summary.ranges.detail).sort(), ['defaultFrom', 'defaultTo', 'from', 'maxDate', 'minDate', 'preset', 'to']);
   for (const forbidden of ['apiKey', FAKE_KEY]) assert.equal(text.includes(forbidden), false, `返回体泄漏：${forbidden}`);

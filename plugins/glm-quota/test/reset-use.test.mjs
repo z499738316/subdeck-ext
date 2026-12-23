@@ -232,7 +232,7 @@ test('T-57 并发互斥：在途 use 未返回时第 2 次确认 → 零出站 +
   harness.service.deactivate();
 });
 
-test('T-58/T-86/T-88 使用成功 → 弹窗关闭后返回最终文案与最新 summary；成功后一次性绕过冷却的追加刷新（恰 1 轮 5 GET、约 2 秒）', async () => {
+test('T-58/T-86/T-88 使用成功 → 弹窗关闭后返回最终文案与最新 summary；成功后一次性绕过冷却的追加刷新（恰 1 轮 11 GET、约 2 秒）', async () => {
   let harness;
   harness = await cardHarness({
     backend: {
@@ -255,8 +255,8 @@ test('T-58/T-86/T-88 使用成功 → 弹窗关闭后返回最终文案与最新
   assert.equal(result.data.summary.blocks.quota.limits.find((limit) => limit.id === 'week').used, 0);
   assert.equal(result.data.summary.blocks.reset.groups[1].use.enabled, false); // 已用 0 → 按钮禁用
   assert.equal(result.data.summary.blocks.reset.groups[1].use.reason, '当前周额度未使用，无需重置');
-  // 出站计数：使用前 5 GET + 1 POST + 追加 5 GET = 11
-  assert.equal(outboundCount(harness), 11);
+  // 出站计数：使用前 11 GET（预取）+ 1 POST + 追加 11 GET = 23
+  assert.equal(outboundCount(harness), 23);
   assert.equal(harness.backend.count('use'), 1);
   assert.equal(harness.backend.count('resetList'), 2); // 初轮 + 追加
   assert.equal(harness.backend.count('quota'), 2);
@@ -264,7 +264,7 @@ test('T-58/T-86/T-88 使用成功 → 弹窗关闭后返回最终文案与最新
   harness.clock.advance(1000);
   const manual = await refresh(service);
   assert.equal(manual.data.throttled, true); // 追加后恢复正常冷却：手动刷新命中节流
-  assert.equal(outboundCount(harness), 11); // 不放大
+  assert.equal(outboundCount(harness), 23); // 不放大
   // 门禁已解除（追加刷新 reset + quota 均 ok）
   const again = await useResetCard(service, { resetType: 'WEEK' });
   assert.equal(again.data.result, 'card_unavailable'); // 已用 0 → 复核拒绝（非门禁文案）
@@ -276,7 +276,7 @@ test('T-58 成功但追加刷新后该窗口已用仍 > 0 → 成功文案追加
   const result = await useResetCard(harness.service, { resetType: 'WEEK' });
   assert.equal(result.data.ok, true);
   assert.equal(result.data.message, '已使用 1 张周重置卡，额度已回满，稍后自动刷新；额度尚未更新，可稍后刷新查看');
-  assert.equal(outboundCount(harness), 11); // 追加只此一轮，不再自动刷新
+  assert.equal(outboundCount(harness), 23); // 追加只此一轮（11 GET），不再自动刷新
   harness.service.deactivate();
 });
 
@@ -463,7 +463,7 @@ test('R2/A4 写锁先于任何 await 置位：配置曾读取失败（apiKeyVali
   ]);
   assert.deepEqual([first.data.result, second.data.result].sort(), ['in_progress', 'success']); // 恰一个出站
   assert.equal(harness.backend.count('use'), 1); // 锁置位晚于 await 的旧实现此处为 2
-  assert.equal(outboundCount(harness), 5 + 1 + 5); // 初轮 5 GET + 1 POST + 追加 5 GET；被拒请求零出站
+  assert.equal(outboundCount(harness), 11 + 1 + 11); // 初轮 11 GET（预取）+ 1 POST + 追加 11 GET；被拒请求零出站
   harness.service.deactivate();
 });
 
@@ -527,7 +527,7 @@ test('R2/A3 使用前已在途的刷新晚到完成：携带使用前数据，�
   assert.equal(harness.backend.count('quota'), 3); // R0 + R1 + 追加轮 R2：追加刷新没有被并入 R1
   assert.equal(harness.backend.count('resetList'), 3);
   assert.equal(harness.backend.count('use'), 1);
-  assert.equal(outboundCount(harness), 5 + 5 + 1 + 5);
+  assert.equal(outboundCount(harness), 11 + 11 + 1 + 11);
   // 门禁已由「使用完成之后开始」的 R2 解除：再次确认走复核（周卡已消耗 → card_unavailable），而非门禁
   const after = await useResetCard(harness.service, { resetType: 'WEEK' });
   assert.equal(after.data.result, 'card_unavailable');
@@ -556,7 +556,7 @@ test('R2/A3 追加刷新不并入使用前已在途的轮次：等待期结束�
   assert.equal(used.data.message, '已使用 1 张周重置卡，额度已回满，稍后自动刷新');
   assert.equal(weekUsedOf(used.data), 0);
   assert.equal(weekCardsOf(used.data), 0);
-  assert.equal(outboundCount(harness), 5 + 5 + 1 + 5);
+  assert.equal(outboundCount(harness), 11 + 11 + 1 + 11);
   const after = await useResetCard(harness.service, { resetType: 'WEEK' });
   assert.equal(after.data.result, 'card_unavailable'); // 门禁已由 R2 解除
   harness.service.deactivate();
@@ -621,27 +621,27 @@ test('T-18-1/T-18-4 写路由永不返回 HTTP 401；门禁文案逐字；配置
   other.service.deactivate();
 });
 
-test('T-87 出站计数公式矩阵（假时钟连跑）：一轮 5 GET；每次确认 +1 POST；成功 +5 GET；取消 / 复核不通过 / 被拒 / 失败 +0', async () => {
+test('T-87 出站计数公式矩阵（假时钟连跑，0.3.2）：一轮 11 GET；每次确认 +1 POST；成功 +11 GET；取消 / 复核不通过 / 被拒 / 失败 +0', async () => {
   const harness = await cardHarness({
     backend: { use: jsonResponse({ code: 1003, success: false, msg: FAKE_UPSTREAM_MSG }) }, // 先失败
   });
-  assert.equal(outboundCount(harness), 5); // 初轮 5 GET
+  assert.equal(outboundCount(harness), 11); // 初轮 11 GET（预取）
   harness.clock.advance(INTERVAL);
   await refresh(harness.service);
-  assert.equal(outboundCount(harness), 10);
+  assert.equal(outboundCount(harness), 22);
   const denied = await useResetCard(harness.service, ''); // 400：+0
   assert.equal(denied.status, 400);
-  assert.equal(outboundCount(harness), 10);
+  assert.equal(outboundCount(harness), 22);
   const fail = await useResetCard(harness.service, { resetType: 'WEEK' }); // 业务失败：+1 POST、+0 追加
   assert.equal(fail.data.result, 'business');
-  assert.equal(outboundCount(harness), 11);
+  assert.equal(outboundCount(harness), 23);
   harness.clock.advance(INTERVAL);
-  await refresh(harness.service); // +5
-  assert.equal(outboundCount(harness), 16);
+  await refresh(harness.service); // +11
+  assert.equal(outboundCount(harness), 34);
   harness.backend.set('use', jsonResponse({ code: 200, success: true })); // 再成功
-  const ok = await useResetCard(harness.service, { resetType: 'WEEK' }); // +1 POST +5 追加
+  const ok = await useResetCard(harness.service, { resetType: 'WEEK' }); // +1 POST +11 追加
   assert.equal(ok.data.ok, true);
-  assert.equal(outboundCount(harness), 22);
+  assert.equal(outboundCount(harness), 46);
   harness.service.deactivate();
 });
 

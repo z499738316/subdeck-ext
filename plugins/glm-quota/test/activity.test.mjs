@@ -82,7 +82,7 @@ test('T-63 每日图数据：默认近 7 天窗口每日一根柱、series 未�
   harness.service.deactivate();
 });
 
-test('T-64 窗口标注：windows.activity / windows.detail 与发给上游的 startTime / endTime 为同一窗口（Asia/Shanghai 换算一致）', async () => {
+test('T-64 窗口标注：windows 与出站窗口一致（Asia/Shanghai）；0.3.2 预取按生效档对号', async () => {
   const harness = await harnessWith({});
   const { data } = await refresh(harness.service);
   const windowInfo = data.summary.windows.activity;
@@ -91,21 +91,25 @@ test('T-64 窗口标注：windows.activity / windows.detail 与发给上游的 s
   const detailWindow = data.summary.windows.detail;
   assert.equal(detailWindow.start, START3); // 默认近 3 天
   assert.equal(detailWindow.end, NOW);
-  const call = harness.backend.calls.find((item) => new URL(item.url).pathname.endsWith('/token-usage/activity'));
-  const url = new URL(call.url);
   const toShanghai = (ms) => {
     const shifted = new Date(ms + OFFSET);
     const pad = (value) => String(value).padStart(2, '0');
     return `${shifted.getUTCFullYear()}-${pad(shifted.getUTCMonth() + 1)}-${pad(shifted.getUTCDate())} ${pad(shifted.getUTCHours())}:${pad(shifted.getUTCMinutes())}:${pad(shifted.getUTCSeconds())}`;
   };
-  assert.equal(url.searchParams.get('startTime'), toShanghai(windowInfo.start));
-  assert.equal(url.searchParams.get('endTime'), toShanghai(windowInfo.end));
+  // 0.3.2 预取：activity 出站 3 档窗口（last7 与生效窗口一致）；detail 出站 6 次调用（MODEL/MCP × 3 档，last3 与生效窗口一致）
+  const activityCalls = harness.backend.calls.filter((item) => new URL(item.url).pathname.endsWith('/token-usage/activity'));
+  assert.equal(activityCalls.length, 3);
+  const last7Call = activityCalls.map((item) => new URL(item.url))
+    .find((u) => u.searchParams.get('startTime') === toShanghai(windowInfo.start));
+  assert.ok(last7Call, 'last7 窗口应出站');
+  assert.equal(last7Call.searchParams.get('endTime'), toShanghai(windowInfo.end));
   const detailCalls = harness.backend.calls.filter((item) => new URL(item.url).pathname.endsWith('/token-usage/usage-detail'));
-  assert.equal(detailCalls.length, 2);
-  for (const item of detailCalls) {
-    const detailUrl = new URL(item.url);
-    assert.equal(detailUrl.searchParams.get('startTime'), toShanghai(detailWindow.start));
-    assert.equal(detailUrl.searchParams.get('endTime'), toShanghai(detailWindow.end));
+  assert.equal(detailCalls.length, 6);
+  const last3Detail = detailCalls.map((item) => new URL(item.url))
+    .filter((u) => u.searchParams.get('startTime') === toShanghai(detailWindow.start));
+  assert.equal(last3Detail.length, 2); // MODEL + MCP
+  for (const u of last3Detail) {
+    assert.equal(u.searchParams.get('endTime'), toShanghai(detailWindow.end));
   }
   harness.service.deactivate();
 });

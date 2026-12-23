@@ -26,6 +26,7 @@ import {
   RESET_USE_REFRESH_DELAY_MS,
   MAX_RANGE_DAYS,
   RANGE_DEFAULTS,
+  RANGE_PRESETS,
   RANGE_REFRESH_INTERVAL_MS,
 } from './constants.js';
 import { UpstreamError } from './errors.js';
@@ -334,8 +335,9 @@ export function createService(options = {}) {
 
   /**
    * 一轮全量刷新：恰 5 次 GET 并行、各恰 1 次请求、失败不自动重试（AC-16-1）；任一失败只影响对应区块。
-   * 一轮 = quota/limit + reset/list + activity + usage-detail MODEL + usage-detail MCP（同路径两种 query）。
-   * 返回 summary（已归一化、白名单字段、不含 Key）；失败区块保留上一份缓存里的旧数据（T-04-1）。
+   * 一轮（0.3.2 预取）：quota/limit + reset/list + activity×预设档 + usage-detail MODEL×预设档 + usage-detail
+   * MCP×预设档，全部并行（11 GET；生效档为 custom 时再加该窗口 3 个请求）。失败区块保留上一份缓存里的旧数据（T-04-1）。
+   * 返回 summary（已归一化、白名单字段、不含 Key）。
    */
   async function refreshOnce(fallback = {}) {
     const roundStarted = now(); // 本轮真实刷新的开始时刻（R2 / A3：门禁解除以此为准）
@@ -359,43 +361,95 @@ export function createService(options = {}) {
       detailWindow = windowOfRange('detail', { preset: RANGE_DEFAULTS.detail }, startedAt);
       effectiveFallback.detail = true;
     }
-    const activityStart = activityWindow.startMs;
-    const activityEnd = activityWindow.endMs;
-    const detailStart = detailWindow.startMs;
-    const detailEnd = detailWindow.endMs;
     const { region } = current;
     const { apiKey } = current;
     const previous = throttle.cache;
-
-    const [quota, resetList, activity, detailModel, detailMcp] = await Promise.all([
-      runBlock(
-        ENDPOINT_NAMES.quotaLimit,
-        () => upstream.fetchQuotaLimit(region, apiKey),
-        (data, ts) => normalizeQuotaLimitResponse(data, ts),
-      ),
-      runBlock(
-        ENDPOINT_NAMES.resetList,
-        () => upstream.fetchResetList(region, apiKey),
-        (data, ts) => normalizeResetListResponse(data, { nowMs: ts, offsetMs: CN_TIME_OFFSET_MS }),
-      ),
-      runBlock(
-        ENDPOINT_NAMES.activity,
-        () => upstream.fetchActivity(region, apiKey, activityStart, activityEnd),
-        (data) => normalizeActivityResponse(data, { startMs: activityStart, endMs: activityEnd, offsetMs: CN_TIME_OFFSET_MS }),
-      ),
-      runBlock(
-        ENDPOINT_NAMES.detailModel,
-        () => upstream.fetchUsageDetail(region, apiKey, 'MODEL', detailStart, detailEnd),
-        (data) => normalizeUsageDetailResponse(data, { usageType: 'MODEL', region, startMs: detailStart }),
-      ),
-      runBlock(
-        ENDPOINT_NAMES.detailMcp,
-        () => upstream.fetchUsageDetail(region, apiKey, 'MCP', detailStart, detailEnd),
-        (data) => normalizeUsageDetailResponse(data, { usageType: 'MCP', region, startMs: detailStart }),
-      ),
-    ]);
-    const updatedAt = now();
     const prevBlocks = previous?.blocks || {};
+
+    // 0.3.2（A-30）预取窗口集：预设档恒拉（页面本地切档零出站的依据）+ 生效 custom 窗口（若非 custom 则省）。
+    // 生效档窗口包含在对应预设档集合中（预设档）或单独追加（custom）。
+    const activityPresets = RANGE_PRESETS.activity.filter((preset) => preset !== 'custom');
+    const detailPresets = RANGE_PRESETS.detail.filter((preset) => preset !== 'custom');
+    const windowsOf = (block, preset) => {
+      const win = windowOfRange(block, { preset }, startedAt);
+      return usableWindow(win) ? win : null;
+    };
+
+    // 每轮请求清单：{ key, endpoint, runner, normalizer }；key 用于 byRange 归位与端点名区分。
+    const jobs = [
+      { key: 'quota', endpoint: ENDPOINT_NAMES.quotaLimit, runner: () => upstream.fetchQuotaLimit(region, apiKey), normalizer: (data, ts) => normalizeQuotaLimitResponse(data, ts) },
+      { key: 'reset', endpoint: ENDPOINT_NAMES.resetList, runner: () => upstream.fetchResetList(region, apiKey), normalizer: (data, ts) => normalizeResetListResponse(data, { nowMs: ts, offsetMs: CN_TIME_OFFSET_MS }) },
+    ];
+    const activityJobs = {}; // preset → jobs 下标
+    const detailModelJobs = {};
+    const detailMcpJobs = {};
+    for (const preset of activityPresets) {
+      const win = windowsOf('activity', preset);
+      if (!win) continue;
+      activityJobs[preset] = jobs.length;
+      jobs.push({
+        key: `activity:${preset}`,
+        endpoint: ENDPOINT_NAMES.activity,
+        runner: () => upstream.fetchActivity(region, apiKey, win.startMs, win.endMs),
+        normalizer: (data) => normalizeActivityResponse(data, { startMs: win.startMs, endMs: win.endMs, offsetMs: CN_TIME_OFFSET_MS }),
+        window: { start: win.startMs, end: win.endMs },
+      });
+    }
+    if (rangeState.activity.preset === 'custom' && usableWindow(activityWindow)) {
+      jobs.push({
+        key: 'activity:custom',
+        endpoint: ENDPOINT_NAMES.activity,
+        runner: () => upstream.fetchActivity(region, apiKey, activityWindow.startMs, activityWindow.endMs),
+        normalizer: (data) => normalizeActivityResponse(data, { startMs: activityWindow.startMs, endMs: activityWindow.endMs, offsetMs: CN_TIME_OFFSET_MS }),
+        window: { start: activityWindow.startMs, end: activityWindow.endMs },
+      });
+    }
+    for (const preset of detailPresets) {
+      const win = windowsOf('detail', preset);
+      if (!win) continue;
+      detailModelJobs[preset] = jobs.length;
+      detailMcpJobs[preset] = jobs.length + 1;
+      jobs.push({
+        key: `detailModel:${preset}`,
+        endpoint: ENDPOINT_NAMES.detailModel,
+        runner: () => upstream.fetchUsageDetail(region, apiKey, 'MODEL', win.startMs, win.endMs),
+        normalizer: (data) => normalizeUsageDetailResponse(data, { usageType: 'MODEL', region, startMs: win.startMs }),
+        window: { start: win.startMs, end: win.endMs },
+      });
+      jobs.push({
+        key: `detailMcp:${preset}`,
+        endpoint: ENDPOINT_NAMES.detailMcp,
+        runner: () => upstream.fetchUsageDetail(region, apiKey, 'MCP', win.startMs, win.endMs),
+        normalizer: (data) => normalizeUsageDetailResponse(data, { usageType: 'MCP', region, startMs: win.startMs }),
+        window: { start: win.startMs, end: win.endMs },
+      });
+    }
+    if (rangeState.detail.preset === 'custom' && usableWindow(detailWindow)) {
+      jobs.push({
+        key: 'detailModel:custom',
+        endpoint: ENDPOINT_NAMES.detailModel,
+        runner: () => upstream.fetchUsageDetail(region, apiKey, 'MODEL', detailWindow.startMs, detailWindow.endMs),
+        normalizer: (data) => normalizeUsageDetailResponse(data, { usageType: 'MODEL', region, startMs: detailWindow.startMs }),
+        window: { start: detailWindow.startMs, end: detailWindow.endMs },
+      });
+      jobs.push({
+        key: 'detailMcp:custom',
+        endpoint: ENDPOINT_NAMES.detailMcp,
+        runner: () => upstream.fetchUsageDetail(region, apiKey, 'MCP', detailWindow.startMs, detailWindow.endMs),
+        normalizer: (data) => normalizeUsageDetailResponse(data, { usageType: 'MCP', region, startMs: detailWindow.startMs }),
+        window: { start: detailWindow.startMs, end: detailWindow.endMs },
+      });
+    }
+
+    const outcomes = await Promise.all(jobs.map((job) => runBlock(
+      job.endpoint,
+      job.runner,
+      (data, ts) => job.normalizer(data, ts),
+    )));
+    const outcomeOf = (index) => outcomes[index];
+    const quota = outcomeOf(0);
+    const resetList = outcomeOf(1);
+    const updatedAt = now();
     // 到期字段以真实响应为准（AC-04）：接口给出可识别字段才 available；原始响应只在本闭包内使用。
     const expiry = quota.state === 'ok'
       ? (() => {
@@ -425,6 +479,58 @@ export function createService(options = {}) {
       // 失败且有旧数据：保留旧组数据 + stale（按钮按过期数据禁用）；无旧数据 → 仅固定错误、无组（页面渲染错误块）。
       : { ...blockView(resetList, prevBlocks.reset), supported: region === 'cn' };
     const resetStale = Boolean(resetView.stale);
+    // 0.3.2（A-30）预取缓存：每档 { block, window }；生效档 block 同时放 blocks.*（页面兼容），其余档仅 byRange。
+    // 失败档保留上一份 byRange 对应档的旧 block（与 blocks.* 的 stale 语义一致）。
+    const prevByRange = previous?.byRange || null;
+    const activityByRange = {};
+    for (const preset of Object.keys(activityJobs)) {
+      const outcome = outcomeOf(activityJobs[preset]);
+      activityByRange[preset] = {
+        block: blockView(outcome, prevByRange?.activity?.[preset]?.block || prevBlocks.activity),
+        window: jobs[activityJobs[preset]].window,
+      };
+    }
+    if (rangeState.activity.preset === 'custom' && usableWindow(activityWindow)) {
+      const idx = jobs.findIndex((job) => job.key === 'activity:custom');
+      activityByRange.custom = {
+        block: blockView(outcomeOf(idx), prevByRange?.activity?.custom?.block || prevBlocks.activity),
+        window: { start: activityWindow.startMs, end: activityWindow.endMs },
+      };
+    }
+    const detailByRange = {};
+    for (const preset of Object.keys(detailModelJobs)) {
+      const modelOutcome = outcomeOf(detailModelJobs[preset]);
+      const mcpOutcome = outcomeOf(detailMcpJobs[preset]);
+      detailByRange[preset] = {
+        block: blockView(modelOutcome, prevByRange?.detail?.[preset]?.block || prevBlocks.detailModel),
+        mcpBlock: blockView(mcpOutcome, prevByRange?.detail?.[preset]?.mcpBlock || prevBlocks.detailMcp),
+        window: jobs[detailModelJobs[preset]].window,
+      };
+    }
+    if (rangeState.detail.preset === 'custom' && usableWindow(detailWindow)) {
+      const idx = jobs.findIndex((job) => job.key === 'detailModel:custom');
+      detailByRange.custom = {
+        block: blockView(outcomeOf(idx), prevByRange?.detail?.custom?.block || prevBlocks.detailModel),
+        mcpBlock: blockView(outcomeOf(idx + 1), prevByRange?.detail?.custom?.mcpBlock || prevBlocks.detailMcp),
+        window: { start: detailWindow.startMs, end: detailWindow.endMs },
+      };
+    }
+    // 生效档 block：预设档从预取结果直接取（同一次请求，不重复出站）；custom 从追加请求取。
+    const effectiveActivity = rangeState.activity.preset === 'custom'
+      ? activityByRange.custom?.block
+      : activityByRange[rangeState.activity.preset]?.block;
+    const effectiveDetailModel = rangeState.detail.preset === 'custom'
+      ? detailByRange.custom?.block
+      : detailByRange[rangeState.detail.preset]?.block;
+    const effectiveDetailMcp = rangeState.detail.preset === 'custom'
+      ? detailByRange.custom?.mcpBlock
+      : detailByRange[rangeState.detail.preset]?.mcpBlock;
+    const effectiveActivityWindow = rangeState.activity.preset === 'custom'
+      ? { start: activityWindow.startMs, end: activityWindow.endMs }
+      : activityByRange[rangeState.activity.preset]?.window;
+    const effectiveDetailWindow = rangeState.detail.preset === 'custom'
+      ? { start: detailWindow.startMs, end: detailWindow.endMs }
+      : detailByRange[rangeState.detail.preset]?.window;
     const summary = {
       configured: true,
       region,
@@ -433,18 +539,20 @@ export function createService(options = {}) {
       level: quota.state === 'ok' ? quota.data.level : previous?.level ?? null,
       expiry,
       windows: {
-        activity: { start: activityStart, end: activityEnd },
-        detail: { start: detailStart, end: detailEnd },
+        activity: effectiveActivityWindow,
+        detail: effectiveDetailWindow,
       },
       // 0.3.0（01 附裁决 2）：生效档位回显（页面唯一事实源；选中态 = 生效档；fallback 仅本轮回退时出现）。
       ranges: rangesSnapshot(startedAt, effectiveFallback),
+      // 0.3.2（A-30）预取缓存：预设档切换本地渲染零出站的数据源；结构 { activity: { preset → { block, window } }, detail: { preset → { block, mcpBlock, window } } }。
+      byRange: { activity: activityByRange, detail: detailByRange },
       updatedAt,
       blocks: {
         quota: quotaView,
         reset: finalizeResetBlock(resetView, quotaView, resetStale, region),
-        activity: blockView(activity, prevBlocks.activity),
-        detailModel: blockView(detailModel, prevBlocks.detailModel),
-        detailMcp: blockView(detailMcp, prevBlocks.detailMcp),
+        activity: effectiveActivity || { state: 'empty' },
+        detailModel: effectiveDetailModel || { state: 'empty' },
+        detailMcp: effectiveDetailMcp || { state: 'empty' },
       },
     };
     roundStartedAt.set(summary, roundStarted); // 不进返回体：仅服务闭包内用于门禁解除判定
@@ -475,14 +583,65 @@ export function createService(options = {}) {
   }
 
   /**
+   * 0.3.2（A-30）：预设档本地切换。
+   * 前提：本轮缓存（throttle.cache）已有该预设档的预取块（byRange）。
+   * 行为：把 rangeState 推进到目标档、用缓存里的预取块重排生效 blocks/windows、返回同一轮缓存 summary 的新视图
+   * ——零出站、不受节流（无上游请求，红线 T-11 只约束出站）。任何档缺预取块（未配置 / 该档失败无旧数据）→ null
+   * 由调用方回退完整刷新。
+   * 只接受预设档（custom 走完整刷新，其窗口数据可能不在缓存里）。
+   */
+  function switchPresetRange(rangesInput) {
+    const cache = throttle.cache;
+    if (!isPlainObject(cache) || cache.configured !== true || !isPlainObject(cache.byRange)) return null;
+    if (!rangesInput || typeof rangesInput !== 'object') return null;
+    const next = { activity: rangeState.activity, detail: rangeState.detail };
+    for (const block of ['activity', 'detail']) {
+      if (!Object.hasOwn(rangesInput, block)) continue;
+      const raw = rangesInput[block];
+      if (!isPlainObject(raw) || typeof raw.preset !== 'string') return null;
+      if (!RANGE_PRESETS[block].includes(raw.preset) || raw.preset === 'custom') return null;
+      if (raw.from !== undefined || raw.to !== undefined) return null; // 预设档不带日期
+      next[block] = { preset: raw.preset };
+    }
+    const byRange = cache.byRange;
+    if (!isPlainObject(byRange.activity) || !isPlainObject(byRange.detail)) return null;
+    const activityEntry = byRange.activity[next.activity.preset];
+    const detailEntry = byRange.detail[next.detail.preset];
+    if (!isPlainObject(activityEntry) || !isPlainObject(activityEntry.block) || !isPlainObject(detailEntry)
+      || !isPlainObject(detailEntry.block) || !isPlainObject(detailEntry.mcpBlock)) return null;
+    rangeState = next;
+    // 直接重排缓存对象（同一引用）：/status 与后续切档看到的生效视图一致；byRange 快照原样保留。
+    // updatedAt / lastCompletedAt 不动（数据仍是本轮真实刷新的产物，切换只是视图重排）。
+    cache.windows = {
+      activity: activityEntry.window || cache.windows?.activity || null,
+      detail: detailEntry.window || cache.windows?.detail || null,
+    };
+    cache.ranges = {
+      activity: rangeSummaryOf('activity', next.activity, now(), {}),
+      detail: rangeSummaryOf('detail', next.detail, now(), {}),
+    };
+    cache.blocks = {
+      ...cache.blocks,
+      activity: activityEntry.block,
+      detailModel: detailEntry.block,
+      detailMcp: detailEntry.mcpBlock,
+    };
+    return cache;
+  }
+
+  /**
    * 节流 + 在途合并入口（T-11-1/2）。不读取任何页面入参（T-05-2）。
    * bypassCooldown 只能来自插件内部一次性标记（使用成功后的追加刷新，T-28-2）；/refresh 不接受任何参数。
-   * 0.3.1（A-29）：维度切换（rangesInput 将改变生效档位）声明 10 秒冷却（RANGE_REFRESH_INTERVAL_MS，
-   * 红线 T-11 下限）；其余触发源仍按 15 秒。判定只在服务端做——页面传什么不影响，重复点同一档不加速。
+   * 0.3.2（A-30）：预设档切换且预取块可用 → switchPresetRange 本地重排、零出站、不受节流；
+   * 其余（custom / 预取缺失 / 普通刷新）走完整轮：改变生效档位的切换按 10 秒冷却（A-29），其余 15 秒。
    */
   async function refresh(options = {}) {
     const bypass = bypassCooldownUntil > now();
     if (bypass) bypassCooldownUntil = 0; // 一次性：消费即作废（不可叠加）
+    const presetView = switchPresetRange(options.rangesInput);
+    if (presetView) {
+      return { ok: true, summary: presetView, updatedAt: throttle.cacheUpdatedAt, throttled: false, retryAfterSec: 0 };
+    }
     const intervalMs = isRangeSwitch(options.rangesInput) ? RANGE_REFRESH_INTERVAL_MS : undefined;
     const result = await throttle.run(() => {
       // 0.3.0（AC-27-2/3）：只有本轮真正执行（非节流、非在途合并）时才应用页面提交的维度入参；
