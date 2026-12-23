@@ -22,7 +22,7 @@ test('T-28/T-89 标识与 3.1 一致（id 与目录同名、name / menu.label、
   assert.equal(manifest.id, 'glm-quota');
   assert.equal(path.basename(pluginRoot), manifest.id);
   assert.equal(manifest.name, 'GLM Coding Plan 用量');
-  assert.equal(manifest.version, '0.3.4');
+  assert.equal(manifest.version, '0.3.5');
   assert.equal(manifest.type, 'utility');
   assert.equal(manifest.entry, 'src/index.js');
   assert.deepEqual(manifest.ui, { entry: 'ui/index.html' });
@@ -36,7 +36,7 @@ test('T-28/T-89 标识与 3.1 一致（id 与目录同名、name / menu.label、
   // 0.2.0 描述变更（裁决 4 的唯一 manifest 豁免项）：含「使用重置卡」、不再自称「只读」
   assert.ok(manifest.description.includes('使用重置卡'), manifest.description);
   assert.equal(manifest.description.includes('只读'), false, 'description 不再自称只读');
-  assert.equal(pkg.version, '0.3.4');
+  assert.equal(pkg.version, '0.3.5');
   assert.equal(pkg.description.includes('使用重置卡'), true);
   assert.equal(pkg.description.includes('纯只读'), false);
 });
