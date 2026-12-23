@@ -61,7 +61,7 @@ test('T-01 Key 含控制字符 / 空白 / 非 ASCII：按未配置处理，零�
   }
 });
 
-test('T-83 一轮刷新 = 恰 11 次 GET 并行、各恰 1 次（0.3.2 预取：quota/limit + reset/list + activity×3 档 + usage-detail MODEL/MCP×3 档）；失败不自动重试', async () => {
+test('T-83 一轮刷新 = 恰 11 次 GET（0.3.2 预取：quota/limit + reset/list + activity×3 档 + usage-detail MODEL/MCP×3 档，有界并行 ≤6 防宿主并发限流）；失败不自动重试', async () => {
   const { harness, ready } = wired();
   await ready;
   const { status, data } = await refresh(harness.service);
@@ -618,4 +618,24 @@ test('T-46/T-81 集成：卡列表正常时（两组各有可用卡），重置�
   for (const forbidden of ['customerId', 'organizationId', 'projectId', FAKE_CUSTOMER_ID]) {
     assert.equal(serialized.includes(forbidden), false, `返回体泄漏账号标识：${forbidden}`);
   }
+});
+
+test('A-30b 单轮出站有界并行 ≤6：11 请求的最大同时在途不超 6（宿主 http.request 并发上限 8 的插件侧防撞）', async () => {
+  const { harness, ready } = wired();
+  await ready;
+  let inflight = 0;
+  let peak = 0;
+  const original = harness.backend.httpRequest;
+  harness.hostState.httpHandler = async (req) => {
+    inflight += 1;
+    peak = Math.max(peak, inflight);
+    try {
+      return await original(req);
+    } finally {
+      inflight -= 1;
+    }
+  };
+  await refresh(harness.service);
+  assert.equal(outboundCount(harness), 11);
+  assert.ok(peak <= 6, `max in-flight=${peak} 应 ≤6`);
 });

@@ -441,11 +441,20 @@ export function createService(options = {}) {
       });
     }
 
-    const outcomes = await Promise.all(jobs.map((job) => runBlock(
-      job.endpoint,
-      job.runner,
-      (data, ts) => job.normalizer(data, ts),
-    )));
+    // 0.3.2b：有界并行执行（≤6 在途）——宿主 http.request 单插件并发上限 8（≥8 直接 rate_limited 无排队），
+    // 一轮 11 请求全并行必撞限；6 留出余量，按顺序复用空闲槽（每轮请求数不变，仅并行度受控）。
+    const OUTBOUND_CONCURRENCY = 6;
+    let nextJob = 0;
+    const results = new Array(jobs.length);
+    await Promise.all(
+      Array.from({ length: Math.min(OUTBOUND_CONCURRENCY, jobs.length) }, async () => {
+        while (nextJob < jobs.length) {
+          const index = nextJob++;
+          results[index] = await runBlock(jobs[index].endpoint, jobs[index].runner, (data, ts) => jobs[index].normalizer(data, ts));
+        }
+      }),
+    );
+    const outcomes = results;
     const outcomeOf = (index) => outcomes[index];
     const quota = outcomeOf(0);
     const resetList = outcomeOf(1);
