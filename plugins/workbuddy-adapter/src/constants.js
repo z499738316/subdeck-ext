@@ -1,6 +1,6 @@
 /* WorkBuddy 适配器常量与平台能力占位。 */
 export const PLUGIN_ID = 'workbuddy-adapter';
-export const PLUGIN_VERSION = '0.3.5';
+export const PLUGIN_VERSION = '0.3.6';
 
 export const REALMS = Object.freeze(['cn', 'global']);
 export const REALM_LABELS = Object.freeze({ cn: '国内版', global: '国际版' });
@@ -103,7 +103,9 @@ export const MAX_QUOTA_PACKAGES = 20; // v0.3.2 积分包到期明细：账号�
 export const MAX_SSE_FRAME_BYTES = 1024 * 1024; // 上游单帧缓冲上限
 export const MAX_AGGREGATE_BYTES = 4 * 1024 * 1024; // 非流式聚合（content+reasoning+工具参数合计）上限
 export const MAX_TOOL_CALLS = 64; // 单响应工具调用条数上限
-export const MAX_MESSAGES = 1000;
+// v0.3.6：1000 → 4000。Claude Code 等长会话 agent 一轮工具调用会产生多条消息，
+// 单会话很容易超过 1000 条（请求体仍远小于 4 MiB）；字节上限 MAX_CHAT_BODY_BYTES 仍是主边界。
+export const MAX_MESSAGES = 4000;
 export const MAX_TOOLS = 64;
 export const MAX_SESSION_KEY_LENGTH = 128;
 export const MAX_UPSTREAM_ERROR_BYTES = 64 * 1024; // 上游错误体有界读取

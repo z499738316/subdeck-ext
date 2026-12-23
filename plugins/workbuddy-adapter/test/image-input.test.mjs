@@ -257,16 +257,16 @@ test('IMG-05 模型目录能力同步：normalizeModels 保留 supportsImages �
   assert.equal(Object.hasOwn(byId.get('unknown-model'), 'supportsImages'), false);
 });
 
-test('IMG-06 文档与 UI 文案同步：版本 0.3.4、README 图片输入说明、不再出现「暂不支持图片输入」', () => {
+test('IMG-06 文档与 UI 文案同步：版本 0.3.6、README 图片输入说明、不再出现「暂不支持图片输入」', () => {
   const root = path.resolve(import.meta.dirname, '..');
   const manifest = JSON.parse(fs.readFileSync(path.join(root, 'plugin.json'), 'utf8'));
   const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
   const readme = fs.readFileSync(path.join(root, 'README.md'), 'utf8');
   const ui = fs.readFileSync(path.join(root, 'ui/app.js'), 'utf8');
-  assert.equal(manifest.version, '0.3.4');
-  assert.equal(pkg.version, '0.3.4');
-  assert.ok(readme.includes('当前 `0.3.4`'));
-  assert.ok(readme.includes('`version: 0.3.4`'));
+  assert.equal(manifest.version, '0.3.6');
+  assert.equal(pkg.version, '0.3.6');
+  assert.ok(readme.includes('当前 `0.3.6`'));
+  assert.ok(readme.includes('`version: 0.3.6`'));
   assert.ok(readme.includes('升级提示（0.3.0）'));
   assert.ok(readme.includes('升级提示（0.3.1）'));
   assert.ok(readme.includes('图片输入（v0.3.0）'));

@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { callGateway } from './helpers.mjs';
+import { MAX_MESSAGES } from '../src/constants.js';
 import { MODEL_A, MODEL_B, setupGateway } from './gateway-fixture.mjs';
 
 const ERROR_KEYS = ['code', 'message', 'param', 'type'];
@@ -151,7 +152,7 @@ test('GVAL4xx-01/02/03 请求校验边界 → 400 invalid_request_error（固定
     ['model 超长', JSON.stringify({ model: 'm'.repeat(201), messages: [{ role: 'user', content: 'x' }] })],
     ['messages 空', JSON.stringify({ model: MODEL_A, messages: [] })],
     ['messages 非数组', JSON.stringify({ model: MODEL_A, messages: 'x' })],
-    ['messages 超上限', JSON.stringify({ model: MODEL_A, messages: new Array(1001).fill({ role: 'user', content: 'x' }) })],
+    ['messages 超上限', JSON.stringify({ model: MODEL_A, messages: new Array(MAX_MESSAGES + 1).fill({ role: 'user', content: 'x' }) })],
     ['stream 非布尔', JSON.stringify({ model: MODEL_A, messages: [{ role: 'user', content: 'x' }], stream: 'yes' })],
     ['未知 role', JSON.stringify({ model: MODEL_A, messages: [{ role: 'robot', content: 'x' }] })],
     ['tool 缺 tool_call_id', JSON.stringify({ model: MODEL_A, messages: [{ role: 'tool', content: 'r' }] })],

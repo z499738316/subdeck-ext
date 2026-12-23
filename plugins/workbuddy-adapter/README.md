@@ -1,6 +1,6 @@
 # WorkBuddy 适配器（`workbuddy-adapter`）
 
-Subdeck L2 插件（`type: ai-adapter`，`apiVersion: host.v1`，当前 `0.3.5`）：把若干 WorkBuddy 账号池化成一个 **OpenAI 兼容网关**（`/plugin-http/workbuddy-adapter/v1`），包含账号池、登录态加密存储、OAuth/导入、Token 刷新、积分/模型同步（后台自动刷新与积分到期明细）、调度/冷却/会话绑定、对外 API Key、OpenAI Chat/Models 数据面（流式与非流式，**v0.3.0 起支持图片输入**）、**每日自动签到（v0.2.4 起）**与 UI。
+Subdeck L2 插件（`type: ai-adapter`，`apiVersion: host.v1`，当前 `0.3.6`）：把若干 WorkBuddy 账号池化成一个 **OpenAI 兼容网关**（`/plugin-http/workbuddy-adapter/v1`），包含账号池、登录态加密存储、OAuth/导入、Token 刷新、积分/模型同步（后台自动刷新与积分到期明细）、调度/冷却/会话绑定、对外 API Key、OpenAI Chat/Models 数据面（流式与非流式，**v0.3.0 起支持图片输入**）、**每日自动签到（v0.2.4 起）**与 UI。
 
 ## 对外使用（OpenAI 兼容网关）
 
@@ -20,7 +20,7 @@ Subdeck L2 插件（`type: ai-adapter`，`apiVersion: host.v1`，当前 `0.3.5`�
 | 触发条件 | 状态码 | `code` |
 | --- | --- | --- |
 | 缺少 / 无效 / 已停用 / 已删除 Key | 401 | `invalid_api_key` |
-| 请求体不合法（非 JSON、缺 model、messages 非法、图片格式/地址/数量超限、其他非文本内容段、超 4 MiB 等） | 400 | `invalid_request_error` |
+| 请求体不合法（非 JSON、缺 model、messages 非法或条数超 4000、图片格式/地址/数量超限、其他非文本内容段、超 4 MiB 等） | 400 | `invalid_request_error` |
 | 当前模型不支持图片输入（账号模型目录明确声明 `supportsImages:false`）或上游拒绝图片（11133 / 11135 / 图片格式数据错误） | 400 | `invalid_request_error` |
 | 模型不在已知模型全集（所有未删除账号含停用 / 登录过期 / 冷却中的模型并集） | 404 | `model_not_found` |
 | 上游内容审核拒绝（如业务码 11128 / moderation） | 400 | `content_policy_violation` |
@@ -57,7 +57,7 @@ Subdeck L2 插件（`type: ai-adapter`，`apiVersion: host.v1`，当前 `0.3.5`�
 - **对外 API Key**：生成（`wbk_` + 256bit 随机）、列表、轮换、删除、查看（`POST /keys/:id/reveal`，需 `{confirm:true}`，仅管理通道可达）；明文经凭据加密密钥加密落盘（与账号登录态同一机制），可随时查看并复制；存量旧版 Key（仅哈希）查看时引导轮换；Key 最近使用时间在请求进入时更新（按 Key 节流落盘）。
 - **OpenAI 兼容网关数据面**（`src/gateway.js`，经宿主 `/plugin-http/workbuddy-adapter/*` + `handleHttp`）：
   - 鉴权 fail-closed（缺失/无效/停用/已删除统一 401 同一文案；存储异常 503；鉴权先于请求体读取）；
-  - `GET /v1/models` 聚合可用模型（已知视觉模型带 `supports_images` / `modalities`）；`POST /v1/chat/completions` 请求校验（4 MiB 插件侧上限、消息形状、图片输入白名单校验、原型污染键、嵌套深度上限、会话标识限长 128）；
+  - `GET /v1/models` 聚合可用模型（已知视觉模型带 `supports_images` / `modalities`）；`POST /v1/chat/completions` 请求校验（4 MiB 插件侧上限、消息条数上限 4000（v0.3.6 由 1000 放宽）、消息形状、图片输入白名单校验、原型污染键、嵌套深度上限、会话标识限长 128）；
   - 执行循环：`selectAccount → 上游流式 → 记账（锁内读-改-写）→ 换号`，输出后不重放；输出前收到流内错误帧与 HTTP 层同路径分类换号/映射，输出后才写单帧错误；上游只收 `stream:true`，非流式由网关聚合；SSE 转换（`delta/message` 兼容、工具调用纯增量 + 累计快照双模式、`reasoning_content`/`refusal`、finish_reason 归一、`[DONE]` 恰好一次、空流不伪造成功、上游 `error:null` 不当错误、流内错误帧插件自建、CRLF 行尾归一）；
   - 客户端断开经 `request.signal` 全链路取消上游并释放资源；
   - 每请求一条脱敏取证日志（`requestId`、方法、路径、结果类别、状态、尝试数、上游调用数、耗时；不含 Key/账号标识/消息内容；经 `log.write` 走插件日志轮转；按「插件 + 结果类别」5 秒节流聚合，窗口内以 `suppressed` 计数）。
@@ -228,7 +228,8 @@ npm run check
 
 ## 版本与回滚
 
-- `version: 0.3.5`，兼容 `subdeck >=4.25.0`（宿主公共路由自 4.25.0 提供；4.25.0 起的公共路由加固在后续 4.26.x 未变更，故维持 4.25.0），`dataVersion: 1`（无数据迁移；新字段带默认值读取）。
+- `version: 0.3.6`，兼容 `subdeck >=4.25.0`（宿主公共路由自 4.25.0 提供；4.25.0 起的公共路由加固在后续 4.26.x 未变更，故维持 4.25.0），`dataVersion: 1`（无数据迁移；新字段带默认值读取）。
+- **升级提示（0.3.6）**：请求校验放宽——单请求 `messages` 条数上限由 1000 提高到 4000。Claude Code 等长会话 agent 一轮工具调用会产生多条消息，单会话很容易超过 1000 条而被误拒 400（请求体通常仍远小于 4 MiB）；4 MiB 请求体上限、其余校验（tools ≤64、图片 ≤8、嵌套深度、会话标识等）与有界读取均不变。权限集合、`hostApi`、网络白名单、配置项、依赖、数据文件与 `dataVersion` 均不变。
 - **升级提示（0.3.5）**：账号调度排序新增 FEFO（先到期先用）——同优先级下「7 天内到期的剩余积分」多的账号优先，无临期积分再按原「剩余额度 → LRU → 压力」排序；临期数据来自后台刷新已写入的 `quota.packages[]`（0.3.2 起），过期包不计入。会话亲和、冷却、错误分类、权限集合、`hostApi`、网络白名单、配置项、依赖与 `dataVersion` 均不变。
 - **升级提示（0.3.4）**：积分到期展示收敛——顶部统计新增第 5 张卡片「最近到期积分」（显示全池最早到期日的剩余积分合计与到期日期，悬停显示各到期日汇总 + 各账号积分包明细）；账号行积分列不再平铺所有到期日，只显示「最近到期 YYYY-MM-DD · X 积分」，悬停提示保留全部积分包名称/余量/到期时间。仅 UI 展示变化，API/落盘结构、权限集合、`hostApi`、网络白名单、配置项、依赖、数据文件与 `dataVersion` 均不变。
 - **升级提示（0.3.3）**：账号列表显示名内联备注——有备注时显示「名称（备注）」（如 `忙碌的咸鱼（陶洪）`），无备注只显示名称、不显示括号，原备注独立行移除；搜索仍可按备注匹配；签到按钮 `aria-label`、删除确认、页头批量刷新失败列表同步使用该显示名。仅 UI 展示变化，权限集合、`hostApi`、网络白名单、配置项、依赖、数据文件与 `dataVersion` 均不变。
