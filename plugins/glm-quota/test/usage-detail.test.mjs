@@ -1,7 +1,8 @@
 /* 用量明细（AC-13：T-68～T-73 + AC-14：T-75～T-77 集成部分）：数值直取、数组求和与占比、名称回退链、
  * 分桶（A-21 横轴推算 + PEAK 归一化）、MODEL/MCP 半区独立降级。峰谷说明静态 needle 见本文件末（T-74）。
  * 返工 R1：比率 value 与 trend 的真实口径为 0–1（04-test §4-④），按整响应证据自适应归一到 0–100（T-68 + R1 边界用例）。
- * 全部走替身上游，不访问外网。
+ * 返工 R-031（0.3.0）：真实 DAY 形态（近 7 天）顶层无 periodTypes → 桶数回退 xTime / 序列长度、peak 全 false（R-031 用例）；
+ * 旧 DAY 夹具曾合成 periodTypes 掩盖缺陷（同 DEF-1 模式），已改真实形状。全部走替身上游，不访问外网。
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -25,6 +26,40 @@ function shanghaiDayStart(nowMs, daysBack) {
 }
 
 const START3 = shanghaiDayStart(NOW, 2); // 2026-12-20 00:00 上海
+const START7 = shanghaiDayStart(NOW, 6); // 2026-12-16 00:00 上海（0.3.0 明细「近 7 天」档窗口起点）
+
+/**
+ * 真实 DAY 形态夹具（0.3.0 04 真实 Key 只读实测：近 7 天 usage-detail MODEL）：granularity='DAY'，modelUsage 顶层键仅
+ * modelDataList / modelSummaryList / totalUsage / xTime —— **无 periodTypes**；xTime 7 项、各模型 totalTokensUsage /
+ * cached / uncached / output 均 7 项。数值全部合成（R2 / A5），不是真实用量。
+ */
+function dayRealShape({ withSummaryList = true, xTimeLength = 7, periodTypes = undefined } = {}) {
+  const ttu = [
+    [1_170_000_000, 60_200_000, 0, 1_234_567, 9_876_543, 12, 345_678],
+    [16_000, 0, 5_000, 0, 1, 0, 2],
+    [10, 20, 30, 40, 50, 60, 70],
+  ];
+  const pad = (value) => String(value).padStart(2, '0');
+  const xTime = Array.from({ length: xTimeLength }, (_, i) => {
+    const at = START7 + i * DAY;
+    const d = new Date(at + OFFSET);
+    return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`;
+  });
+  const modelUsage = {
+    ...(periodTypes !== undefined ? { periodTypes } : {}),
+    xTime,
+    totalUsage: { totalTokens: 999 },
+    modelDataList: [
+      { modelCode: 'glm-a', modelName: 'GLM-A', sortOrder: 1, cachedInputTokensUsage: ttu[0].map((v) => v), uncachedInputTokensUsage: ttu[1], outputTokensUsage: ttu[2], totalTokensUsage: ttu[0] },
+      { modelCode: 'glm-b', modelName: '', sortOrder: 2, cachedInputTokensUsage: [10_000], uncachedInputTokensUsage: [5_000], outputTokensUsage: [1_000], totalTokensUsage: ttu[1] },
+      { modelCode: 'glm-c', modelName: 'GLM-C', sortOrder: 3, cachedInputTokensUsage: [1], uncachedInputTokensUsage: [1], outputTokensUsage: [1], totalTokensUsage: ttu[2] },
+    ],
+    ...(withSummaryList ? { modelSummaryList: [{ modelCode: 'glm-a', totalTokens: 1, summaryProbe: 'R031-PROBE-SUMMARY-LIST' }] } : {}),
+  };
+  return { code: 200, data: { granularity: 'DAY', timezone: 'Asia/Shanghai', summary: { totalTokens: { value: '1000', trend: '0.1' } }, modelUsage } };
+}
+/** 各模型同下标求和的期望值（与 dayRealShape 的三组序列对应）。 */
+const DAY_SUMS = [1_170_016_010, 60_200_020, 5_030, 1_234_607, 9_876_594, 72, 345_750];
 
 async function harnessWith(backend, config) {
   const { createHarness, FAKE_KEY } = await import('./helpers.mjs');
@@ -434,17 +469,14 @@ test('T-75 分桶横轴推算（A-21）：at = 窗口起点 + granularity × 桶
   assert.equal(buckets[2].at, START3 + 2 * 3_600_000);
   assert.equal(buckets[3].at, START3 + 3 * 3_600_000);
   harness.service.deactivate();
-  // DAY 粒度（T-77）：步长 1 天
-  // 顶层键兼容形态（A-23 回退）
-  const dayHarness = await harnessWith({
-    detailModel: jsonResponse(usageDetailBody('MODEL', { data: { granularity: 'DAY', modelUsage: { periodTypes: ['OFF_PEAK', 'PEAK'], totalTokensUsage: [10, 20], modelDataList: [] } } })),
-  });
-  const second = await refresh(dayHarness.service);
-  const dayBuckets = second.data.summary.blocks.detailModel.buckets.items;
-  assert.equal(dayBuckets.length, 2);
-  assert.equal(dayBuckets[0].at, START3);
-  assert.equal(dayBuckets[1].at, START3 + DAY);
-  assert.deepEqual(dayBuckets.map((bucket) => bucket.peak), [false, true]);
+  // DAY 粒度（T-77 / R-031）：真实形状（近 7 天，顶层无 periodTypes）→ 7 桶、步长 1 天；窗口切到近 7 天后 at 与窗口起点对齐
+  const dayHarness = await harnessWith({ detailModel: jsonResponse(dayRealShape()) });
+  const second = await refresh(dayHarness.service, { body: JSON.stringify({ ranges: { detail: { preset: 'last7' } } }) });
+  const dayBlock = second.data.summary.blocks.detailModel;
+  assert.equal(dayBlock.granularity, 'DAY');
+  const dayBuckets = dayBlock.buckets.items;
+  assert.equal(dayBuckets.length, 7); // 不再因缺 periodTypes 而 buckets=null
+  for (let i = 0; i < 7; i += 1) assert.equal(dayBuckets[i].at, START7 + i * DAY);
   dayHarness.service.deactivate();
 });
 
@@ -593,4 +625,144 @@ test('T-74 峰谷说明静态逐字 + 与 MCP 月额度卡「本月工具明细�
   assert.ok(html.includes('高峰期（周一至周五 14:00–18:00，UTC+8）按 3 倍计算，非高峰期按 1 倍；以智谱官方说明为准。'));
   assert.ok(app.includes('本月工具明细（')); // MCP 月额度卡文案保留，与「近 3 天」MCP 分布明确区分
   assert.ok(app.includes('MCP 调用分布'));
+});
+
+
+test('R-031（0.3.0 / AC-31-3）真实 DAY 形态（近 7 天）：无 periodTypes 仍建桶——桶数 = xTime 长度、合计 = 各模型同下标求和、peak 全 false、at 步长 1 天；modelSummaryList 未知键不投影；HOUR 带 periodTypes 行为不变', async () => {
+  // ① 纯归一化：真实 DAY 形状（04 实测：顶层仅 modelDataList / modelSummaryList / totalUsage / xTime）
+  const rawDay = dayRealShape();
+  assert.equal(Object.hasOwn(rawDay.data.modelUsage, 'periodTypes'), false); // 真实形状前提
+  const day = normalizeUsageDetailResponse(rawDay, { usageType: 'MODEL', region: 'cn', startMs: START7 });
+  assert.equal(day.granularity, 'DAY');
+  assert.notEqual(day.buckets, null); // 旧实现此处为 null（缺陷复现点）
+  assert.equal(day.buckets.items.length, 7);
+  assert.deepEqual(day.buckets.items.map((bucket) => bucket.tokens), DAY_SUMS); // A-23：各模型同下标求和
+  assert.deepEqual(day.buckets.items.map((bucket) => bucket.valid), [true, true, true, true, true, true, true]);
+  assert.deepEqual(day.buckets.items.map((bucket) => bucket.peak), [false, false, false, false, false, false, false]); // 接口未给高峰标记 → 不臆造
+  for (let i = 0; i < 7; i += 1) assert.equal(day.buckets.items[i].at, START7 + i * DAY); // DAY 步长 1 天（A-21）
+  assert.equal(day.buckets.truncated, undefined);
+  assert.deepEqual(day.buckets.items.map((bucket) => Object.keys(bucket).sort())[0], ['at', 'peak', 'tokens', 'valid']); // 桶形状不变（A-24）
+  assert.equal(day.models.length, 3); // 「按模型」照常（modelSummaryList 不参与）
+  // 白名单：modelSummaryList 与其探针不进输出；输出键集合固定
+  const dayText = JSON.stringify(day);
+  assert.equal(dayText.includes('modelSummaryList'), false);
+  assert.equal(dayText.includes('R031-PROBE-SUMMARY-LIST'), false);
+  assert.equal(dayText.includes('xTime'), false); // xTime 只读长度，不投影
+  assert.deepEqual(Object.keys(day).sort(), ['buckets', 'granularity', 'metrics', 'models']);
+  assert.doesNotMatch(dayText, /NaN|undefined|Infinity/);
+
+  // ② 集成（替身上游）：明细切「近 7 天」→ 页面区块拿到 7 桶 DAY 趋势（非 null）
+  const harness = await harnessWith({ detailModel: jsonResponse(dayRealShape()) });
+  const { data } = await refresh(harness.service, { body: JSON.stringify({ ranges: { detail: { preset: 'last7' } } }) });
+  const block = data.summary.blocks.detailModel;
+  assert.equal(block.state, 'ok');
+  assert.equal(block.granularity, 'DAY');
+  assert.equal(block.buckets.items.length, 7);
+  assert.deepEqual(block.buckets.items.map((bucket) => bucket.tokens), DAY_SUMS);
+  assert.deepEqual(block.buckets.items.map((bucket) => bucket.peak), [false, false, false, false, false, false, false]);
+  assert.equal(block.buckets.items[0].at, START7);
+  assert.equal(block.buckets.items[6].at, START7 + 6 * DAY);
+  assert.deepEqual(Object.keys(block).sort(), ['buckets', 'granularity', 'metrics', 'models', 'state', 'updatedAt']);
+  assert.equal(JSON.stringify(block).includes('R031-PROBE'), false);
+  harness.service.deactivate();
+
+  // ③ HOUR 真实形态（当日：periodTypes 10 = xTime 10 = 各序列 10）行为完全不变：桶数以 periodTypes 为准、peak 采信
+  const hourPeriodTypes = ['OFF_PEAK', 'PEAK', 'PEAK', 'OFF_PEAK', 'OFF_PEAK', 'OFF_PEAK', 'OFF_PEAK', 'OFF_PEAK', 'WEIRD', 'OFF_PEAK'];
+  const hourSeries = Array.from({ length: 3 }, (_, m) => hourPeriodTypes.map((_, i) => (m + 1) * 100 + i));
+  const hour = normalizeUsageDetailResponse({
+    code: 200,
+    data: {
+      granularity: 'HOUR', timezone: 'Asia/Shanghai',
+      summary: { totalTokens: { value: '1000', trend: '0.1' } },
+      modelUsage: {
+        periodTypes: hourPeriodTypes,
+        xTime: hourPeriodTypes.map((_, i) => `2026-12-22 ${String(i).padStart(2, '0')}:00`),
+        totalUsage: { totalTokens: 999 },
+        modelSummaryList: [{ modelCode: 'glm-a', summaryProbe: 'R031-PROBE-HOUR' }],
+        modelDataList: hourSeries.map((ttu, m) => ({ modelCode: `glm-${m}`, modelName: `GLM-${m}`, totalTokensUsage: ttu, cachedInputTokensUsage: ttu })),
+      },
+    },
+  }, { usageType: 'MODEL', region: 'cn', startMs: shanghaiDayStart(NOW, 0) });
+  assert.equal(hour.granularity, 'HOUR');
+  assert.equal(hour.buckets.items.length, 10);
+  assert.deepEqual(hour.buckets.items.map((bucket) => bucket.peak), [false, true, true, false, false, false, false, false, false, false]); // WEIRD → 非高峰
+  assert.deepEqual(hour.buckets.items.map((bucket) => bucket.tokens), hourPeriodTypes.map((_, i) => 100 + i + 200 + i + 300 + i));
+  assert.equal(hour.buckets.items[1].at, shanghaiDayStart(NOW, 0) + 3_600_000);
+  assert.equal(JSON.stringify(hour).includes('R031-PROBE-HOUR'), false);
+});
+
+test('R-031 边界：periodTypes 与 xTime 长度不匹配 → 照常建桶、peak 全 false；periodTypes 缺失时桶数回退 序列最大长度 / 顶层键；xTime 空数组不生效；无 periodTypes 超 96 桶 → 截断标记；全部缺失 → buckets=null', () => {
+  const normalize = (modelUsage, { granularity = 'DAY', startMs = START7 } = {}) => normalizeUsageDetailResponse(
+    { code: 200, data: { granularity, summary: { totalTokens: { value: '1', trend: '0.1' } }, modelUsage } },
+    { usageType: 'MODEL', region: 'cn', startMs },
+  );
+  // a) periodTypes 与 xTime 长度不匹配（2 vs 7）：桶数仍以 periodTypes 为准、正常建桶、peak 全 false、不崩
+  const mismatch = normalize({
+    periodTypes: ['PEAK', 'PEAK'],
+    xTime: Array.from({ length: 7 }, (_, i) => `2026-12-${16 + i}`),
+    modelDataList: [{ modelCode: 'a', totalTokensUsage: [1, 2, 3, 4, 5, 6, 7] }],
+  });
+  assert.equal(mismatch.buckets.items.length, 2);
+  assert.deepEqual(mismatch.buckets.items.map((bucket) => [bucket.tokens, bucket.valid, bucket.peak]), [[1, true, false], [2, true, false]]);
+  // 反向不匹配（periodTypes 7 vs xTime 2）同样不采信 peak
+  const mismatch2 = normalize({
+    periodTypes: Array.from({ length: 7 }, () => 'PEAK'),
+    xTime: ['2026-12-16', '2026-12-17'],
+    modelDataList: [{ modelCode: 'a', totalTokensUsage: [1, 2, 3, 4, 5, 6, 7] }],
+  });
+  assert.equal(mismatch2.buckets.items.length, 7);
+  assert.deepEqual(mismatch2.buckets.items.map((bucket) => bucket.peak), [false, false, false, false, false, false, false]);
+  // b) periodTypes 与 xTime 一致（含未知值 WEIRD → 非高峰）：peak 照常采信（既有口径）
+  const consistent = normalize({
+    periodTypes: ['PEAK', 'WEIRD', 'OFF_PEAK'],
+    xTime: ['2026-12-16', '2026-12-17', '2026-12-18'],
+    modelDataList: [{ modelCode: 'a', totalTokensUsage: [1, 2, 3] }],
+  });
+  assert.deepEqual(consistent.buckets.items.map((bucket) => bucket.peak), [true, false, false]);
+  // c) periodTypes 缺失且无 xTime → 桶数 = 各模型序列最大长度；短数组缺位按 0（valid=false）不截断
+  const bySeries = normalize({
+    modelDataList: [
+      { modelCode: 'a', totalTokensUsage: [1, 2, 3, 4, 5] },
+      { modelCode: 'b', totalTokensUsage: [10, 20] }, // 较短：桶 2–4 缺位
+    ],
+  });
+  assert.equal(bySeries.buckets.items.length, 5);
+  assert.deepEqual(bySeries.buckets.items.map((bucket) => [bucket.tokens, bucket.valid, bucket.peak]), [[11, true, false], [22, true, false], [3, true, false], [4, true, false], [5, true, false]]);
+  // d) xTime 为空数组 → 不作为桶数来源，回退序列长度
+  const emptyXTime = normalize({
+    xTime: [],
+    modelDataList: [{ modelCode: 'a', totalTokensUsage: [7, 8, 9] }],
+  });
+  assert.equal(emptyXTime.buckets.items.length, 3);
+  assert.deepEqual(emptyXTime.buckets.items.map((bucket) => bucket.peak), [false, false, false]);
+  // e) xTime 长度 > 序列长度：以 xTime 为准，短缺位按 0（valid=false）；序列长于 xTime 的部分丢弃
+  const longerXTime = normalize({
+    xTime: ['d1', 'd2', 'd3', 'd4'],
+    modelDataList: [{ modelCode: 'a', totalTokensUsage: [1, 2, 99, 99, 99] }],
+  });
+  assert.deepEqual(longerXTime.buckets.items.map((bucket) => [bucket.tokens, bucket.valid]), [[1, true], [2, true], [99, true], [99, true]]);
+  // f) 无 periodTypes、无模型、仅顶层 totalTokensUsage（0.2.1 兼容回退形态）→ 桶数 = 顶层长度、peak false
+  const topOnly = normalize({ totalTokensUsage: [10, 20, 30] });
+  assert.deepEqual(topOnly.buckets.items.map((bucket) => [bucket.tokens, bucket.valid, bucket.peak]), [[10, true, false], [20, true, false], [30, true, false]]);
+  assert.deepEqual(topOnly.buckets.items.map((bucket) => bucket.at), [START7, START7 + DAY, START7 + 2 * DAY]);
+  // g) 无 periodTypes 且 xTime 超上限（130）→ 96 桶截断 + truncated（上限逻辑保留）
+  const longDay = normalize({
+    xTime: Array.from({ length: 130 }, (_, i) => `d${i}`),
+    modelDataList: [{ modelCode: 'a', totalTokensUsage: Array.from({ length: 130 }, (_, i) => i + 1) }],
+  });
+  assert.equal(longDay.buckets.items.length, 96);
+  assert.equal(longDay.buckets.truncated, true);
+  assert.equal(longDay.buckets.items[95].at, START7 + 95 * DAY);
+  // h) 无 periodTypes、无 xTime、无序列、无顶层键 → buckets=null（既有语义不变）；granularity 未知同样 null
+  assert.equal(normalize({ modelDataList: [{ modelCode: 'a', cachedInputTokensUsage: [1] }] }).buckets, null);
+  assert.equal(normalize({ xTime: ['d1', 'd2'] }).buckets, null); // 只有时间轴没有数据 → 不建空桶
+  assert.equal(normalize({ xTime: ['d1', 'd2'], modelDataList: [{ modelCode: 'a', totalTokensUsage: [1, 2] }] }, { granularity: 'WEEK' }).buckets, null);
+  // i) HOUR 无 periodTypes（假想形态）同样容错：按 xTime 建桶、peak false、步长 1 小时
+  const hourNoTypes = normalize({
+    xTime: ['h1', 'h2', 'h3'],
+    modelDataList: [{ modelCode: 'a', totalTokensUsage: [1, 2, 3] }],
+  }, { granularity: 'HOUR' });
+  assert.equal(hourNoTypes.buckets.items.length, 3);
+  assert.equal(hourNoTypes.buckets.items[2].at, START7 + 2 * 3_600_000);
+  assert.deepEqual(hourNoTypes.buckets.items.map((bucket) => bucket.peak), [false, false, false]);
 });

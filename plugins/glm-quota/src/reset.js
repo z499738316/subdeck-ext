@@ -70,26 +70,32 @@ export function isCardAvailable(card, nowMs, offsetMs = 0) {
 }
 
 /**
- * 可用卡选取（A-15）：过滤可用卡 → 最早过期的可用卡（先过期先用）；并列时取列表靠前者（选择唯一且确定，T-22）。
- * 返回 { cards: [...可用卡最小集], selected } ｜ 无可用卡时 selected 为 null。
+ * 可用卡选取（A-15 / A-26）：过滤可用卡 → 按到期升序（最早在前，先过期先用；并列时保留列表原始顺序——稳定排序）；
+ * 默认选中 = 最早过期的一张（= cards[0]）；无可用卡时 selected 为 null。
+ * 返回 { cards: [...可用卡最小集，升序], selected }。
  */
 export function selectAvailableCards(records, nowMs, offsetMs = 0) {
   const raw = Array.isArray(records) ? records.slice(0, MAX_RESET_CARDS) : [];
   const cards = [];
+  const seen = new Set();
   for (const card of raw) {
     if (!isCardAvailable(card, nowMs, offsetMs)) continue;
+    const recordId = validRecordId(card.recordId);
+    // T-33-3：按规范键 String(recordId) 去重（与确认复核的 String 匹配、页面 String 查找同一口径）；
+    // 同一标识（含 number / string 跨类型、grantType / expireTime 矛盾）只保留原始列表靠前者，available = 去重后张数。
+    const key = String(recordId);
+    if (seen.has(key)) continue;
+    seen.add(key);
     const expireAt = parseResetTimestamp(card.expireTime, offsetMs);
     cards.push({
-      recordId: validRecordId(card.recordId),
+      recordId,
       grantType: validGrantType(card.grantType),
       expireTime: typeof card.expireTime === 'string' ? card.expireTime : '',
       expireAt,
     });
   }
-  let selected = null;
-  for (const card of cards) {
-    if (!selected || card.expireAt < selected.expireAt) selected = card;
-  }
+  cards.sort((a, b) => a.expireAt - b.expireAt); // 升序（ES2019 稳定排序：并列的保持原始顺序）
+  const selected = cards.length > 0 ? cards[0] : null;
   return { cards, selected };
 }
 

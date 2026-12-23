@@ -113,14 +113,28 @@ test('T-83 一轮刷新 = 恰 5 次 GET 并行、各恰 1 次（quota/limit + re
   const detailMcpUrl = detailUrls.find((url) => url.searchParams.get('usageType') === 'MCP');
   assert.ok(detailModelUrl && detailMcpUrl);
   assert.deepEqual([...detailModelUrl.searchParams.keys()], ['startTime', 'endTime', 'type', 'usageType']);
-  // 时间参数按 Asia/Shanghai（裁决 2）：UTC 2026-12-22T08:00Z = 上海 16:00；30 天窗口起点 = 上海今天 00:00 往回 29 天
+  // 时间参数按 Asia/Shanghai（裁决 2 / A-25）：UTC 2026-12-22T08:00Z = 上海 16:00；
+  // 0.3.0 默认窗口：活跃度近 7 天（今天 −6 天 00:00 起）、明细近 3 天（今天 −2 天 00:00 起）
   assert.equal(byEndpoint('activity')[0].searchParams.get('endTime'), '2026-12-22 16:00:00');
-  assert.equal(byEndpoint('activity')[0].searchParams.get('startTime'), '2026-11-23 00:00:00');
+  assert.equal(byEndpoint('activity')[0].searchParams.get('startTime'), '2026-12-16 00:00:00');
   assert.equal(detailModelUrl.searchParams.get('startTime'), '2026-12-20 00:00:00');
-  // summary 顶层键集合固定（T-06-6）；windows 双窗口
-  assert.deepEqual(Object.keys(summary).sort(), ['autoRefreshSec', 'blocks', 'configured', 'expiry', 'level', 'region', 'regionLabel', 'updatedAt', 'windows']);
+  assert.equal(detailModelUrl.searchParams.get('endTime'), '2026-12-22 16:00:00');
+  // summary 顶层键集合固定（T-06-6）；windows 双窗口；ranges 生效档回显（0.3.0）
+  assert.deepEqual(Object.keys(summary).sort(), ['autoRefreshSec', 'blocks', 'configured', 'expiry', 'level', 'ranges', 'region', 'regionLabel', 'updatedAt', 'windows']);
   assert.deepEqual(Object.keys(summary.windows).sort(), ['activity', 'detail']);
-  assert.equal(summary.windows.activity.start, summary.windows.activity.end - 29 * 86_400_000 - (16 * 3600_000));
+  assert.equal(summary.windows.activity.start, summary.windows.activity.end - 6 * 86_400_000 - (16 * 3600_000));
+  assert.deepEqual(Object.keys(summary.ranges).sort(), ['activity', 'detail']);
+  assert.deepEqual(Object.keys(summary.ranges.activity).sort(), ['defaultFrom', 'defaultTo', 'from', 'maxDate', 'minDate', 'preset', 'to']);
+  assert.equal(summary.ranges.activity.preset, 'last7');
+  assert.equal(summary.ranges.activity.from, '2026-12-16');
+  assert.equal(summary.ranges.activity.to, '2026-12-22');
+  assert.equal(summary.ranges.activity.defaultFrom, '2026-12-16');
+  assert.equal(summary.ranges.activity.defaultTo, '2026-12-22');
+  assert.equal(summary.ranges.activity.minDate, '2026-09-24'); // 今天 −89 天（90 天窗口）
+  assert.equal(summary.ranges.activity.maxDate, '2026-12-22');
+  assert.equal(summary.ranges.detail.preset, 'last3');
+  assert.equal(summary.ranges.detail.from, '2026-12-20');
+  assert.equal(summary.ranges.detail.defaultFrom, '2026-12-20');
   assert.deepEqual(Object.keys(summary.blocks).sort(), ['activity', 'detailMcp', 'detailModel', 'quota', 'reset']);
 });
 

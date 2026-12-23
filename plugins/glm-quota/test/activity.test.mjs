@@ -16,7 +16,8 @@ function shanghaiDayStart(nowMs, daysBack) {
   return Date.UTC(shifted.getUTCFullYear(), shifted.getUTCMonth(), shifted.getUTCDate()) - OFFSET - daysBack * DAY;
 }
 
-const START30 = shanghaiDayStart(NOW, 29); // 2026-11-23 00:00 上海
+const START7 = shanghaiDayStart(NOW, 6); // 2026-12-16 00:00 上海（0.3.0 默认档：活跃度近 7 天）
+const START3 = shanghaiDayStart(NOW, 2); // 2026-12-20 00:00 上海（默认档：明细近 3 天）
 
 async function harnessWith(backend) {
   const { createHarness } = await import('./helpers.mjs');
@@ -44,41 +45,52 @@ test('T-62 4 张统计卡数值直取（A-14 不自算）：注入特征值断�
   harness.service.deactivate();
 });
 
-test('T-63 每日图数据：窗口内每日一根柱、series 未给出的日期按 0、升序；MCP 调用次数可见（文本等价物由页面渲染）', async () => {
+test('T-63 每日图数据：默认近 7 天窗口每日一根柱、series 未给出的日期按 0、升序；MCP 调用次数可见（文本等价物由页面渲染）', async () => {
   const harness = await harnessWith({
     activity: jsonResponse({ code: 200, data: {
       granularity: 'DAY',
       summary: { totalTokens: 5, peakDailyTokens: 5, peakDailyTokensDate: '2026-06-18', totalUsageDurationMs: 1, currentStreakDays: 1, longestStreakDays: 1 },
       series: [
         { date: '2026-12-22', totalTokens: 456_789_012, mcpCalls: 12 }, // 今天
-        { date: '2026-11-23', totalTokens: 1_200_000, mcpCalls: 3 }, // 窗口首日
+        { date: '2026-12-16', totalTokens: 1_200_000, mcpCalls: 3 }, // 窗口首日（近 7 天 = 12-16 → 12-22）
+        { date: '2026-11-23', totalTokens: 9, mcpCalls: 9 }, // 窗口外 → 不占槽
       ],
     } }),
   });
   const { data } = await refresh(harness.service);
   const series = data.summary.blocks.activity.series;
-  assert.equal(series.length, 30); // 近 30 天（含今天）每日一槽
-  assert.equal(series[0].date, '2026-11-23');
+  assert.equal(series.length, 7); // 0.3.0 默认近 7 天（含今天）每日一槽
+  assert.equal(series[0].date, '2026-12-16');
   assert.equal(series[0].tokens, 1_200_000);
   assert.equal(series[0].mcpCalls, 3);
-  assert.equal(series[29].date, '2026-12-22'); // 今天（上海日界）
-  assert.equal(series[29].tokens, 456_789_012);
+  assert.equal(series[6].date, '2026-12-22'); // 今天（上海日界）
+  assert.equal(series[6].tokens, 456_789_012);
   // 中间的日期缺失 → 按 0
-  assert.equal(series[15].date, '2026-12-08');
-  assert.equal(series[15].tokens, 0);
-  assert.equal(series[15].mcpCalls, 0);
+  assert.equal(series[3].date, '2026-12-19');
+  assert.equal(series[3].tokens, 0);
+  assert.equal(series[3].mcpCalls, 0);
   for (let i = 1; i < series.length; i += 1) {
     assert.ok(series[i - 1].date < series[i].date); // 升序
   }
+  // summary.ranges 回显默认档（页面唯一事实源）
+  const ranges = data.summary.ranges.activity;
+  assert.equal(ranges.preset, 'last7');
+  assert.equal(ranges.from, '2026-12-16');
+  assert.equal(ranges.to, '2026-12-22');
+  assert.equal(ranges.defaultFrom, '2026-12-16');
+  assert.equal(ranges.defaultTo, '2026-12-22');
   harness.service.deactivate();
 });
 
-test('T-64 窗口标注：windows.activity 与发给上游的 startTime / endTime 为同一窗口（Asia/Shanghai 换算一致）', async () => {
+test('T-64 窗口标注：windows.activity / windows.detail 与发给上游的 startTime / endTime 为同一窗口（Asia/Shanghai 换算一致）', async () => {
   const harness = await harnessWith({});
   const { data } = await refresh(harness.service);
   const windowInfo = data.summary.windows.activity;
-  assert.equal(windowInfo.start, START30);
+  assert.equal(windowInfo.start, START7); // 默认近 7 天：今天 −6 天 00:00 上海
   assert.equal(windowInfo.end, NOW);
+  const detailWindow = data.summary.windows.detail;
+  assert.equal(detailWindow.start, START3); // 默认近 3 天
+  assert.equal(detailWindow.end, NOW);
   const call = harness.backend.calls.find((item) => new URL(item.url).pathname.endsWith('/token-usage/activity'));
   const url = new URL(call.url);
   const toShanghai = (ms) => {
@@ -88,6 +100,13 @@ test('T-64 窗口标注：windows.activity 与发给上游的 startTime / endTim
   };
   assert.equal(url.searchParams.get('startTime'), toShanghai(windowInfo.start));
   assert.equal(url.searchParams.get('endTime'), toShanghai(windowInfo.end));
+  const detailCalls = harness.backend.calls.filter((item) => new URL(item.url).pathname.endsWith('/token-usage/usage-detail'));
+  assert.equal(detailCalls.length, 2);
+  for (const item of detailCalls) {
+    const detailUrl = new URL(item.url);
+    assert.equal(detailUrl.searchParams.get('startTime'), toShanghai(detailWindow.start));
+    assert.equal(detailUrl.searchParams.get('endTime'), toShanghai(detailWindow.end));
+  }
   harness.service.deactivate();
 });
 
@@ -111,7 +130,7 @@ test('T-65 容错：summary 字段缺失 → 该项 null 其余正常；series �
   const second = await refresh(empty.service);
   const block = second.data.summary.blocks.activity;
   assert.equal(block.summary, null);
-  assert.equal(block.series, null); // 页面显示「近 30 天暂无用量」
+  assert.equal(block.series, null); // 页面显示「{档位名}暂无用量」（默认近 7 天 → 近 7 天暂无用量）
   empty.service.deactivate();
   // 请求失败 → 区块错误 + 重试；明细区与重置卡区不受影响
   const down = await harnessWith({ activity: { status: 500, body: { msg: 'down' } } });
@@ -125,20 +144,44 @@ test('T-65 容错：summary 字段缺失 → 该项 null 其余正常；series �
   down.service.deactivate();
 });
 
-test('T-66 series 超上限（>31 条）→ 截断 + 提示标记、不崩溃；脏条目（数值非法 / 日期形状不符）跳过', async () => {
-  const long = Array.from({ length: 40 }, (_, index) => ({
+test('T-66 series 上限 90 条（0.3.0：31 → 90）→ 超限截断 + 提示标记、不崩溃；脏条目（数值非法 / 日期形状不符）跳过', async () => {
+  // 直接对归一化函数验证 90 天上限：窗口 90 槽、原始 120 条 → 仅取前 90 条 + truncated
+  const startMs = shanghaiDayStart(NOW, 89); // 上海 2026-09-24 00:00（今天 12-22 往前 89 天）
+  const endMs = NOW;
+  const long = Array.from({ length: 120 }, (_, index) => {
+    const at = startMs + index * DAY;
+    const date = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).format(new Date(at));
+    return { date, totalTokens: index + 1, mcpCalls: index };
+  });
+  const normalized = normalizeActivityResponse(
+    { code: 200, data: { summary: { totalTokens: 1 }, series: long } },
+    { startMs, endMs, offsetMs: OFFSET },
+  );
+  assert.equal(normalized.truncated, true);
+  assert.equal(normalized.series.length, 90); // 每日序列上限 90
+  assert.equal(normalized.series[0].date, '2026-09-24');
+  assert.equal(normalized.series[89].date, '2026-12-22');
+  // 恰 90 条不截断
+  const exact = normalizeActivityResponse(
+    { code: 200, data: { series: long.slice(0, 90) } },
+    { startMs, endMs, offsetMs: OFFSET },
+  );
+  assert.equal(exact.truncated, undefined);
+  assert.equal(exact.series.length, 90);
+  // 集成：40 条原始 series（≤90）不再截断；默认 7 天窗口按 7 槽输出
+  const forty = Array.from({ length: 40 }, (_, index) => ({
     date: `2026-${String(Math.floor(index / 28) + 1).padStart(2, '0')}-${String((index % 28) + 1).padStart(2, '0')}`,
     totalTokens: index,
     mcpCalls: index,
   }));
   const harness = await harnessWith({
-    activity: jsonResponse({ code: 200, data: { granularity: 'DAY', summary: { totalTokens: 1 }, series: long } }),
+    activity: jsonResponse({ code: 200, data: { granularity: 'DAY', summary: { totalTokens: 1 }, series: forty } }),
   });
   const { data } = await refresh(harness.service);
   const activity = data.summary.blocks.activity;
   assert.equal(activity.state, 'ok');
-  assert.equal(activity.truncated, true); // 页面提示「数据较多，仅显示前 N 项」
-  assert.ok(activity.series.length <= 30); // 窗口 30 槽
+  assert.equal(activity.truncated, undefined); // 40 ≤ 90 → 不截断
+  assert.equal(activity.series.length, 7); // 默认近 7 天窗口
   harness.service.deactivate();
   // 脏条目：数值非法 / 日期不符 / 非对象 → 丢弃，对应日期按 0
   const dirty = await harnessWith({
@@ -175,11 +218,14 @@ test('T-67 上游字符串按白名单校验：不符合 YYYY-MM-DD 形状的峰
   harness.service.deactivate();
 });
 
-test('归一化单测：series 槽按上海日界生成、窗口恰 30 槽、payload 形态不符抛错（调用方归 format）', () => {
-  const start = START30;
+test('归一化单测：series 槽按上海日界生成、窗口槽数随 startMs/endMs（近 7 天 7 槽 / 30 天 30 槽）、payload 形态不符抛错（调用方归 format）', () => {
+  const start = START7;
   const ok = normalizeActivityResponse({ data: { summary: { totalTokens: 1 }, series: [{ date: '2026-12-22', totalTokens: 5, mcpCalls: 1 }] } }, { startMs: start, endMs: NOW, offsetMs: OFFSET });
-  assert.equal(ok.series.length, 30);
-  assert.equal(ok.series[0].date, '2026-11-23');
+  assert.equal(ok.series.length, 7);
+  assert.equal(ok.series[0].date, '2026-12-16');
+  const thirty = normalizeActivityResponse({ data: { series: [] } }, { startMs: shanghaiDayStart(NOW, 29), endMs: NOW, offsetMs: OFFSET });
+  assert.equal(thirty.series.length, 30);
+  assert.equal(thirty.series[0].date, '2026-11-23');
   // 跨年黄金值：上海 2026-01-01 00:30 → 窗口起点 2025-12-03（series 缺失 → null；给空数组才生成槽）
   const crossYear = normalizeActivityResponse({ data: { series: [] } }, { startMs: shanghaiDayStart(Date.UTC(2025, 11, 31, 16, 30, 0), 29), endMs: Date.UTC(2025, 11, 31, 16, 30, 0), offsetMs: OFFSET });
   assert.equal(crossYear.series[0].date, '2025-12-03');

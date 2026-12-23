@@ -177,13 +177,23 @@ test('T-06-6/T-93 响应投影：账号标识、上游未知字段一律不出�
   for (const forbidden of ['userId', 'account', 'email', 'phone', 'orderId', 'ORDER-', 'requestId', 'userToken', 'apiKeyHash', 'sessionId', 'u-123', 'a@b.c', '13800000000', 'customerId', 'organizationId', 'projectId', FAKE_CUSTOMER_ID, 'internalNote', 'leak?']) {
     assert.equal(text.includes(forbidden), false, `返回体泄漏上游字段：${forbidden}`);
   }
-  // reset/list 卡记录投影最小集（AC-18-2）：recordId / grantType / expireTime（+ expireAt / expireText 派生展示字段）
-  const card = body.summary.blocks.reset.groups[1].card;
+  // reset/list 卡记录投影最小集（AC-18-2 / A-26）：card = { recordId, grantType, expireText }；
+  // 0.3.0 每组另下发 cards[]（升序可用卡：{ recordId, grantType, expireText, expiringSoon }），card = cards[0]
+  const group = body.summary.blocks.reset.groups[1];
+  const card = group.card;
   assert.deepEqual(Object.keys(card).sort(), ['expireText', 'grantType', 'recordId']);
   assert.equal(card.recordId, FAKE_RECORD_ID);
+  assert.equal(Array.isArray(group.cards), true);
+  assert.equal(group.cards.length, 1);
+  assert.deepEqual(Object.keys(group.cards[0]).sort(), ['expireText', 'expiringSoon', 'grantType', 'recordId']);
+  assert.equal(typeof group.cards[0].expiringSoon, 'boolean');
+  assert.deepEqual(card, { recordId: group.cards[0].recordId, grantType: group.cards[0].grantType, expireText: group.cards[0].expireText });
   assert.equal(text.includes('expireTime'), false, '原始 expireTime 串不进返回体（只派生 expireText / nextExpire.raw）');
-  // summary 顶层键集合固定
-  assert.deepEqual(Object.keys(body.summary).sort(), ['autoRefreshSec', 'blocks', 'configured', 'expiry', 'level', 'region', 'regionLabel', 'updatedAt', 'windows']);
+  // summary 顶层键集合固定（0.3.0 新增 ranges）
+  assert.deepEqual(Object.keys(body.summary).sort(), ['autoRefreshSec', 'blocks', 'configured', 'expiry', 'level', 'ranges', 'region', 'regionLabel', 'updatedAt', 'windows']);
+  assert.deepEqual(Object.keys(body.summary.ranges.activity).sort(), ['defaultFrom', 'defaultTo', 'from', 'maxDate', 'minDate', 'preset', 'to']);
+  assert.deepEqual(Object.keys(body.summary.ranges.detail).sort(), ['defaultFrom', 'defaultTo', 'from', 'maxDate', 'minDate', 'preset', 'to']);
+  for (const forbidden of ['apiKey', FAKE_KEY]) assert.equal(text.includes(forbidden), false, `返回体泄漏：${forbidden}`);
 });
 
 test('T-02 日志白名单：config / apiKey / headers / url / body / message / stack 等键一律丢弃；resetType / outcome 枚举放行', () => {

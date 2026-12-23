@@ -100,9 +100,9 @@ test('T-53 确认 → 恰 1 次 POST；body 恰五字段（targetType=PERSONAL /
   assert.equal(body.recordId, FAKE_RECORD_ID); // 与缓存中该组最早过期的可用卡一致
   assert.equal(body.grantType, 'GLOBAL');
   assert.match(body.requestId, UUID_PATTERN); // UUID 形态（T-17-4）
-  // 页面传入的 recordId / grantType / requestId / targetType 任何多余键 → 400（T-29-2 / T-95）
+  // 0.3.0：recordId 为允许键（须为安全整数或数字串，且命中当前缓存 cards[]，否则零出站拒绝——见 0.3.0 用例）；
+  // 其余多余键（grantType / requestId / targetType / force 等）→ 400（T-29-2 / T-95）
   for (const junk of [
-    { resetType: 'WEEK', recordId: 1 },
     { resetType: 'WEEK', grantType: 'GLOBAL' },
     { resetType: 'WEEK', requestId: 'fake' },
     { resetType: 'WEEK', targetType: 'ORG' },

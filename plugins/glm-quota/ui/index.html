@@ -138,8 +138,28 @@
         <div id="tabpanel-stats" role="tabpanel" aria-labelledby="tab-stats" tabindex="0" hidden>
           <section class="panel" id="panel-activity" aria-labelledby="activity-h">
             <div class="section-head">
-              <h2 id="activity-h">活跃度（近 30 天）</h2>
-              <span class="window mono" id="activity-window"></span>
+              <div class="section-head-row">
+                <h2 id="activity-h">活跃度（近 7 天）</h2>
+                <span class="window mono" id="activity-window"></span>
+              </div>
+              <div id="range-activity" class="segmented" role="radiogroup" aria-label="活跃度时间范围">
+                <button class="seg" type="button" role="radio" data-range="day" aria-checked="false" tabindex="-1">当日</button>
+                <button class="seg" type="button" role="radio" data-range="last7" aria-checked="true" tabindex="0">近 7 天</button>
+                <button class="seg" type="button" role="radio" data-range="last30" aria-checked="false" tabindex="-1">近 30 天</button>
+                <button class="seg" type="button" role="radio" data-range="custom" aria-checked="false" tabindex="-1" aria-controls="custom-activity">自选日期</button>
+              </div>
+              <div id="custom-activity" class="range-custom" hidden>
+                <div class="range-field">
+                  <label class="range-label" for="range-activity-from">开始日期</label>
+                  <input id="range-activity-from" class="range-input" type="date" />
+                </div>
+                <div class="range-field">
+                  <label class="range-label" for="range-activity-to">结束日期</label>
+                  <input id="range-activity-to" class="range-input" type="date" />
+                </div>
+                <button id="btn-range-activity-apply" class="btn range-apply" type="button">应用</button>
+              </div>
+              <p id="range-activity-hint" class="range-hint" role="status" hidden></p>
             </div>
             <div id="activity-stale" class="stale-bar" hidden>
               <span id="activity-stale-text"></span>
@@ -149,14 +169,34 @@
               <p id="activity-error-text"></p>
               <button id="btn-activity-error-retry" class="btn" type="button">重试</button>
             </div>
-            <p id="activity-empty" class="state muted" hidden>近 30 天暂无用量</p>
+            <p id="activity-empty" class="state muted" hidden>近 7 天暂无用量</p>
             <div id="activity-body"></div>
           </section>
 
           <section class="panel" id="panel-detail" aria-labelledby="detail-h">
             <div class="section-head">
-              <h2 id="detail-h">用量明细（近 3 天）</h2>
-              <span class="window mono" id="detail-window"></span>
+              <div class="section-head-row">
+                <h2 id="detail-h">用量明细（近 3 天）</h2>
+                <span class="window mono" id="detail-window"></span>
+              </div>
+              <div id="range-detail" class="segmented" role="radiogroup" aria-label="用量明细时间范围">
+                <button class="seg" type="button" role="radio" data-range="day" aria-checked="false" tabindex="-1">当日</button>
+                <button class="seg" type="button" role="radio" data-range="last3" aria-checked="true" tabindex="0">近 3 天</button>
+                <button class="seg" type="button" role="radio" data-range="last7" aria-checked="false" tabindex="-1">近 7 天</button>
+                <button class="seg" type="button" role="radio" data-range="custom" aria-checked="false" tabindex="-1" aria-controls="custom-detail">自选日期</button>
+              </div>
+              <div id="custom-detail" class="range-custom" hidden>
+                <div class="range-field">
+                  <label class="range-label" for="range-detail-from">开始日期</label>
+                  <input id="range-detail-from" class="range-input" type="date" />
+                </div>
+                <div class="range-field">
+                  <label class="range-label" for="range-detail-to">结束日期</label>
+                  <input id="range-detail-to" class="range-input" type="date" />
+                </div>
+                <button id="btn-range-detail-apply" class="btn range-apply" type="button">应用</button>
+              </div>
+              <p id="range-detail-hint" class="range-hint" role="status" hidden></p>
             </div>
             <div id="detail-model-stale" class="stale-bar" hidden>
               <span id="detail-model-stale-text"></span>

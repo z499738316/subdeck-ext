@@ -82,7 +82,7 @@ export const REQUEST_HEADERS = Object.freeze({
 });
 
 export const PLUGIN_ID = 'glm-quota';
-export const PLUGIN_VERSION = '0.2.1';
+export const PLUGIN_VERSION = '0.3.0';
 
 /** 默认配置（region 查表未命中回落 cn；autoRefresh 未命中回落 '300'）。 */
 export const DEFAULT_CONFIG = Object.freeze({
@@ -141,11 +141,11 @@ export const MAX_UNIT_LENGTH = 32;
 /** UI 展示层字符串上限（02 §14-5：后端截断到 64）。 */
 export const MAX_DISPLAY_LENGTH = 64;
 
-/** 统计区上限（01 §3.3「桶数/条目数上限由研发定并写入 README」；02 §16-6 建议）。 */
-export const MAX_ACTIVITY_DAYS = 31; // 每日序列（窗口 30 天）
+/** 统计区上限（01 §3.3「桶数/条目数上限由研发定并写入 README」；02 §16-6 建议；0.3.0：每日序列 31 → 90，A-29）。 */
+export const MAX_ACTIVITY_DAYS = 90; // 每日序列（自选日期最长 90 天；0.2.x 为 31）
 export const MAX_DETAIL_MODELS = 50; // 按模型条目
 export const MAX_DETAIL_MCPS = 50; // MCP 分布条目
-export const MAX_BUCKETS = 96; // 分桶趋势桶数（近 3 天 = 72 桶）
+export const MAX_BUCKETS = 96; // 分桶趋势桶数（近 3 天 = 72 桶；上限沿用）
 export const MAX_TOKENS_ARRAY = 400; // *TokensUsage[] / mcpCallCount[] / series 数值数组元素数（T-22）
 export const MAX_RESET_CARDS = 50; // 每组卡记录数（T-22）
 export const MAX_METRICS = 8;
@@ -200,9 +200,19 @@ export const RESET_USE_REASONS = Object.freeze({
   stale_reset: '重置卡列表可能已过期，请先刷新',
 });
 
-/** 统计窗口长度（A-13 冻结：均为「含今天」的自然日窗口）。 */
-export const ACTIVITY_WINDOW_DAYS = 30; // 近 30 天（今天往回 29 天）
-export const DETAIL_WINDOW_DAYS = 3; // 近 3 天（今天往回 2 天）
+/** 统计维度档位（0.3.0，A-25 / 01 §3.3）：两区块各自的 preset 枚举常量（段值白名单，页面入参只接受这些值）。 */
+export const RANGE_PRESETS = Object.freeze({
+  activity: Object.freeze(['day', 'last7', 'last30', 'custom']),
+  detail: Object.freeze(['day', 'last3', 'last7', 'custom']),
+});
+/** 每区块默认档（近 7 天 / 近 3 天；0.2.x 活跃度近 30 天 → 0.3.0 近 7 天）。 */
+export const RANGE_DEFAULTS = Object.freeze({ activity: 'last7', detail: 'last3' });
+/** preset → 窗口自然日数（「含起止日」；custom 由 from/to 决定）。 */
+export const RANGE_PRESET_DAYS = Object.freeze({ day: 1, last3: 3, last7: 7, last30: 30 });
+/** 自选日期窗口上限（含起止日的自然日数）：止日 − 起日 + 1 ≤ 90，最早可选 = 今天 − 89 天。 */
+export const MAX_RANGE_DAYS = 90;
+/** 自选日期串格式（YYYY-MM-DD；后端校验并只转换为 startTime/endTime）。 */
+export const DATE_PARAM_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 
 /** cn 区时间参数时区偏移（Asia/Shanghai = UTC+8；裁决 2：不依赖进程本地时区）。 */
 export const CN_TIME_OFFSET_MS = 8 * 3600_000;

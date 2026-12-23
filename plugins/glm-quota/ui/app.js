@@ -27,6 +27,7 @@ import {
   formatWindow,
   quotaStateOf,
   shouldTriggerZeroRefresh,
+  validateRangeInput,
 } from './format.js';
 
 const PLUGIN_ID = 'glm-quota';
@@ -73,8 +74,8 @@ const SUBMITTING_LABEL = '正在使用…';
 
 /* 重置卡组定义（与后端 RESET_GROUPS 对应：FIVE_HOUR ↔ 5 小时额度卡、WEEK ↔ 周额度卡）。 */
 const RESET_GROUP_DEFS = Object.freeze({
-  FIVE_HOUR: Object.freeze({ window: '5h', label: '5 小时重置卡', windowLabel: '5 小时', btnId: 'btn-use-5h', reasonId: 'reset-reason-5h' }),
-  WEEK: Object.freeze({ window: 'week', label: '周重置卡', windowLabel: '周', btnId: 'btn-use-week', reasonId: 'reset-reason-week' }),
+  FIVE_HOUR: Object.freeze({ window: '5h', label: '5 小时重置卡', legend: '选择5 小时重置卡', windowLabel: '5 小时', btnId: 'btn-use-5h', reasonId: 'reset-reason-5h' }),
+  WEEK: Object.freeze({ window: 'week', label: '周重置卡', legend: '选择周重置卡', windowLabel: '周', btnId: 'btn-use-week', reasonId: 'reset-reason-week' }),
 });
 const RESET_GROUP_ORDER = Object.freeze(['FIVE_HOUR', 'WEEK']);
 
@@ -97,8 +98,7 @@ const RATIO_KEYS = new Set(['cacheHitRate', 'offPeakUsageRate']);
 /* 图表常量（02 §5）。 */
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const CHART_HEIGHT = 144;
-const MINI_HEIGHT = 40;
-const DAILY_SLOT_WIDTH = 8; // 每日图槽宽下限（30 槽 = 240，不滚动）
+const DAILY_SLOT_WIDTH = 8; // 每日图槽宽下限（90 槽 = 720，超宽横向滚动；7 槽 = 56 铺满）
 const TREND_SLOT_WIDTH = 12; // 分桶趋势槽宽下限（HOUR，72 桶 = 864）
 const TREND_DAY_SLOT_WIDTH = 24; // DAY 粒度
 const PATTERN_STRIPE_ID = 'glm-quota-pattern-stripe'; // 固定 id 的纹理（代码常量，上游字符串不进属性；只在趋势图 SVG 内定义一次）
@@ -107,6 +107,25 @@ const AXIS_LABEL_BASELINE_OFFSET = 5; // 轴标签基线距 SVG 底边（基线�
 const PEAK_LABEL_BAND = 16; // 每日图顶部预留的峰值标注带（11px 文字整行盒 ≈13px + 间隙）：柱顶永远到不了上沿，标注始终在柱顶上方的空隙里
 
 const BLOCK_KEYS = Object.freeze(['quota', 'reset', 'activity', 'detailModel', 'detailMcp']);
+
+/* 统计维度（0.3.0，02 §20 / §25.2）：档位枚举与显示名（值冻结为页面常量，上游字符串不参与文案拼接）。 */
+const RANGE_PRESETS = Object.freeze({
+  activity: Object.freeze(['day', 'last7', 'last30', 'custom']),
+  detail: Object.freeze(['day', 'last3', 'last7', 'custom']),
+});
+const RANGE_DEFAULTS = Object.freeze({ activity: 'last7', detail: 'last3' });
+const RANGE_LABELS = Object.freeze({
+  day: '当日',
+  last7: '近 7 天',
+  last30: '近 30 天',
+  last3: '近 3 天',
+  custom: '自选日期',
+});
+const RANGE_INVALID_HINT = '日期范围无效，已恢复默认范围';
+const RANGE_DAY_NOTE = '当日仅显示单日摘要，不绘制趋势图';
+/* 重置卡 grantType 显示名（代码内常量表；未知值卡已不可用、不出现）。 */
+const GRANT_TYPE_LABELS = Object.freeze({ GLOBAL: '通用' });
+const DATE_PARAM_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 /* 多标签布局（T1，02 §13）：标签 id 为代码常量，面板 / 骨架分组按 `tabpanel-<id>` / `loading-<id>` 对应；DOM 中标签按钮 id = `tab-<id>`。 */
 const TAB_IDS = Object.freeze(['quota', 'stats']);
@@ -128,6 +147,11 @@ const state = {
   trendDataOpen: false, // 分桶趋势「查看数据」
   focusAfterRender: null,
   activeTab: TAB_DEFAULT, // 当前标签（仅内存：重绘 / 刷新 / 主题切换后保持；页面重开回默认「额度」，不写存储、不改 URL）
+  // 0.3.0 重置卡自选（仅内存）：每组的选中 recordId（原值 number|string）；刷新后由 reconcileResetSelection 协调。
+  resetSelection: { FIVE_HOUR: null, WEEK: null },
+  // 0.3.0 统计维度（仅内存）：自选草稿是否展开；每区块的提示条 { text, kind: 'warn' | 'info' } | null。
+  rangeDraft: { activity: false, detail: false },
+  rangeHint: { activity: null, detail: null },
 };
 
 const els = {
@@ -167,6 +191,14 @@ const els = {
   activityStale: document.getElementById('activity-stale'),
   activityStaleText: document.getElementById('activity-stale-text'),
   activityEmpty: document.getElementById('activity-empty'),
+  activityH: document.getElementById('activity-h'),
+  // 统计维度（0.3.0）
+  rangeActivity: document.getElementById('range-activity'),
+  customActivity: document.getElementById('custom-activity'),
+  rangeActivityFrom: document.getElementById('range-activity-from'),
+  rangeActivityTo: document.getElementById('range-activity-to'),
+  btnRangeActivityApply: document.getElementById('btn-range-activity-apply'),
+  rangeActivityHint: document.getElementById('range-activity-hint'),
   // 用量明细
   detailWindow: document.getElementById('detail-window'),
   detailBody: document.getElementById('detail-body'),
@@ -182,6 +214,13 @@ const els = {
   detailMcpStale: document.getElementById('detail-mcp-stale'),
   detailMcpStaleText: document.getElementById('detail-mcp-stale-text'),
   detailTrend: document.getElementById('detail-trend'),
+  detailH: document.getElementById('detail-h'),
+  rangeDetail: document.getElementById('range-detail'),
+  customDetail: document.getElementById('custom-detail'),
+  rangeDetailFrom: document.getElementById('range-detail-from'),
+  rangeDetailTo: document.getElementById('range-detail-to'),
+  btnRangeDetailApply: document.getElementById('btn-range-detail-apply'),
+  rangeDetailHint: document.getElementById('range-detail-hint'),
   // 确认弹窗
   useDialog: document.getElementById('use-dialog'),
   useDialogTitle: document.getElementById('use-dialog-title'),
@@ -306,15 +345,18 @@ window.addEventListener('message', (event) => {
   }
 });
 
-/** 只读路由请求（GET /status、POST /refresh）：401 只重取 token 一次并重放（读操作幂等）。 */
-async function api(method, path, attempt = 0) {
+/** 只读路由请求（GET /status、POST /refresh）：401 只重取 token 一次并重放（读操作幂等）。
+ * 0.3.0：POST /refresh 可带可选维度入参 body（{ ranges }），仅当 body 给出时写 JSON 请求体并加 content-type。 */
+async function api(method, path, body, attempt = 0) {
   const current = await getToken();
   let response;
+  const headers = { authorization: `Bearer ${current}` };
+  if (body !== undefined) headers['content-type'] = 'application/json';
   try {
     response = await fetch(`${API_BASE}${path}`, {
       method,
-      headers: { authorization: `Bearer ${current}` },
-      body: undefined,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
     });
   } catch {
     throw new Error(PAGE_ERRORS.api);
@@ -322,7 +364,7 @@ async function api(method, path, attempt = 0) {
   if (response.status === 401 && attempt === 0) {
     token = null;
     requestToken(true); // 强制请求：401 可能紧跟上次请求（如插件重启后旧 token 立即失效），不受 800ms 去重影响
-    return api(method, path, 1); // 401 只重取 token 一次并重放；getToken 内层的请求会被 800ms 去重，不再重复发
+    return api(method, path, body, 1); // 401 只重取 token 一次并重放；getToken 内层的请求会被 800ms 去重，不再重复发
   }
   const data = await response.json().catch(() => ({}));
   if (!response.ok || data?.ok !== true) {
@@ -474,15 +516,30 @@ function applyThrottle(data) {
   }
 }
 
-async function doRefresh() {
+/**
+ * 刷新（唯一访问 /refresh 的入口）。
+ * 无参调用 = 0.2.x 行为（不带维度入参，服务端沿用当前生效档位）。
+ * 0.3.0 扩展 options：{ ranges, rangeBlock, preserveHint }
+ *   - ranges：只含被操作区块的维度入参 { [block]: { preset, from?, to? } }（随 POST /refresh body 发送）。
+ *   - rangeBlock：本次维度动作所属区块；响应后按服务端生效视图回显，并写该区块提示条：
+ *       throttled（选择未生效）→ #THROTTLE（info）；ranges[block].fallback === true → #78（warn）。
+ *   - preserveHint：保留先前已设的 #78 提示（非法输入触发恢复默认档的请求，其提示不被节流提示覆盖）。
+ */
+async function doRefresh(options = {}) {
   if (state.refreshing) return; // 刷新中按钮已禁用；这里兜底防重复提交
   // T-24-2 / 02 §8-2：确认弹窗打开或提交中，手动 / 自动 / 归零刷新一律直接返回（防止缓存被中途替换）。
   if (state.dialog || state.submitting) return;
+  const { ranges, rangeBlock = null, preserveHint = false } = options || {};
   setRefreshing(true);
   try {
-    const data = await api('POST', '/refresh');
+    const data = await api('POST', '/refresh', ranges ? { ranges } : undefined);
     state.pageError = null;
     clearResetStatus(); // 行内状态保留到下一次使用或手动刷新（02 §4.2）
+    if (rangeBlock && !preserveHint) {
+      if (data.throttled) setRangeHint(rangeBlock, THROTTLE_HINT, 'info');
+      else if (data.summary?.ranges?.[rangeBlock]?.fallback === true) setRangeHint(rangeBlock, RANGE_INVALID_HINT, 'warn');
+      else setRangeHint(rangeBlock, null);
+    }
     applySummary(data);
     const blockFailure = firstBlockError(data.summary);
     if (data.throttled) announce('刚更新过，稍后可刷新');
@@ -694,6 +751,88 @@ function currentResetGroup(resetType) {
   return groups.find((group) => group.resetType === resetType) || null;
 }
 
+/** recordId 形态白名单（T-33-5）：非负安全整数或 ^\d{1,18}$ 字符串；不符合的卡项跳过。 */
+function validRecordIdValue(value) {
+  return (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0)
+    || (typeof value === 'string' && /^\d{1,18}$/.test(value));
+}
+
+/**
+ * 该组可用卡列表（0.3.0 cards[] 升序；cards 缺失 / 非数组时回退 0.2.x 的单卡 card，兼容旧缓存与夹具）。
+ * 页面渲染防御（T-34-4 / T-33-5）：最多 50 项；跳过非对象 / recordId 形态非法 / 缺必需键的项；
+ * 按规范键 String(recordId) 去重（与后端去重 / 复核同一口径），只保留靠前者。
+ */
+function cardsOf(group) {
+  if (!group) return [];
+  const raw = Array.isArray(group.cards) ? group.cards : (group.card ? [group.card] : []);
+  const out = [];
+  const seen = new Set();
+  for (const item of raw.slice(0, 50)) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    if (!validRecordIdValue(item.recordId)) continue;
+    if (typeof item.grantType !== 'string' || !item.grantType) continue;
+    if (typeof item.expireText !== 'string' || !item.expireText) continue;
+    const key = String(item.recordId);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(item);
+  }
+  return out;
+}
+
+/** 刷新后协调每组选中项（仅内存）：原选中 recordId 仍在 cards → 保持；否则回退最早过期（cards[0]）；无卡 → null。 */
+function reconcileResetSelection() {
+  for (const resetType of RESET_GROUP_ORDER) {
+    const cards = cardsOf(currentResetGroup(resetType));
+    const current = state.resetSelection[resetType];
+    const keep = current !== null && current !== undefined
+      && cards.some((card) => String(card.recordId) === String(current));
+    state.resetSelection[resetType] = keep
+      ? current
+      : (cards.length > 0 ? cards[0].recordId : null);
+  }
+}
+
+/** 该组当前选中的卡（取记录原值；匹配不到回退 cards[0]）；无卡 → null。 */
+function selectedCardOf(group) {
+  if (!group) return null;
+  const cards = cardsOf(group);
+  if (cards.length === 0) return null;
+  const selected = state.resetSelection[group.resetType];
+  const found = selected !== null && selected !== undefined
+    ? cards.find((card) => String(card.recordId) === String(selected))
+    : null;
+  return found || cards[0];
+}
+
+/** 单选卡列表（仅 ≥2 张可用卡时渲染；原生 radio + 整块可点 label；recordId 只进 radio 的 value 属性，不进文本）。 */
+function resetChoicesNode(group) {
+  const cards = cardsOf(group);
+  if (cards.length < 2) return null;
+  const def = RESET_GROUP_DEFS[group.resetType];
+  const selected = state.resetSelection[group.resetType];
+  const items = cards.map((card, index) => {
+    const inputId = `reset-choice-${group.resetType}-${index}`;
+    const checked = String(card.recordId) === String(selected);
+    const tagLabel = GRANT_TYPE_LABELS[card.grantType];
+    return h('div', { class: 'choice' },
+      h('input', {
+        type: 'radio',
+        id: inputId,
+        name: `reset-choice-${group.resetType}`,
+        value: String(card.recordId),
+        checked: checked ? true : undefined,
+      }),
+      h('label', { class: 'choice-body', for: inputId },
+        h('span', { class: 'choice-title' }, `有效期至 ${card.expireText}`),
+        tagLabel ? h('span', { class: 'choice-tag' }, tagLabel) : null,
+        card.expiringSoon === true ? badge('warn', '即将过期') : null));
+  });
+  return h('fieldset', { class: 'reset-choices', id: `reset-choices-${group.resetType}` },
+    h('legend', { class: 'sr-only' }, def.legend),
+    ...items);
+}
+
 function resetCardNode(group, supported) {
   const def = RESET_GROUP_DEFS[group.resetType];
   const submitting = state.submitting;
@@ -719,6 +858,8 @@ function resetCardNode(group, supported) {
     disabled: !enabled,
     on: { click: () => openUseDialog(group.resetType) },
   }, submitting ? SUBMITTING_LABEL : '使用重置卡');
+  // 单选列表仅在 cn 且 ≥2 张可用卡时渲染（intl 只读不渲染；1 张 / 0 张沿用 0.2.x 卡面）。
+  const choices = supported ? resetChoicesNode(group) : null;
   return h('article', { class: 'reset-card', 'aria-labelledby': `reset-${group.resetType}-h` },
     h('div', { class: 'reset-head' },
       h('h3', { id: `reset-${group.resetType}-h` }, def.label),
@@ -728,6 +869,7 @@ function resetCardNode(group, supported) {
       h('span', { class: 'reset-count-unit' }, ' 张可用')),
     row3,
     h('p', { class: 'reset-meta muted' }, `上次使用 ${lastUsed}`),
+    choices,
     supported ? button : null,
     reason ? h('p', { class: 'reset-reason', id: def.reasonId }, reason) : null,
   );
@@ -746,6 +888,7 @@ function renderReset() {
     staleTextEl: els.resetStaleText,
     bodyEl: els.resetGrid,
     renderBody: () => {
+      reconcileResetSelection(); // 0.3.0（A-26）：刷新后协调每组选中（原选中仍在 → 保持；消失 → 回退最早过期；清空 → null）
       clear(els.resetGrid);
       const supported = block.supported !== false;
       for (const resetType of RESET_GROUP_ORDER) {
@@ -756,6 +899,21 @@ function renderReset() {
     },
   });
 }
+
+// 单选卡列表事件委托（0.3.0，02 §19.3）：change 只更新内存选中，不 render、不出站、不改按钮可用性。
+els.resetGrid.addEventListener('change', (event) => {
+  const input = event.target;
+  if (!input || typeof input.getAttribute !== 'function') return;
+  if (input.getAttribute('type') !== 'radio') return;
+  const name = String(input.getAttribute('name') || '');
+  if (!name.startsWith('reset-choice-')) return;
+  const resetType = name.slice('reset-choice-'.length);
+  if (!Object.hasOwn(RESET_GROUP_DEFS, resetType)) return;
+  const cards = cardsOf(currentResetGroup(resetType));
+  const value = input.getAttribute('value');
+  const card = cards.find((item) => String(item.recordId) === String(value));
+  if (card) state.resetSelection[resetType] = card.recordId;
+});
 
 /* ==================== 图表构造（零依赖 SVG；T-25） ==================== */
 
@@ -818,69 +976,78 @@ function peakLabelPlacement(index, slotCount, centerPercent, barTop) {
   return { ...labelAttrs(chartLabelAnchor(index, slotCount), centerPercent), y: Math.round((barTop - 5) * 100) / 100 };
 }
 
-/** 每日用量图（活跃度；30 槽 × 8px，不滚动；chart-1 实色；峰值日柱顶标 compact 值）。 */
-function dailyChart(series, windowStartMs) {
+/**
+ * 活跃度合并图（0.3.0，AC-29 / 02 §21）：一张 SVG = 每日 Tokens 柱（主轴，chart-1 实色）+ MCP 调用圆点与折线
+ * （次轴，按 maxMcp 独立归一，chart-2 点线）。绘制顺序：基线 → Tokens 柱 → 峰值标注 + x 轴标签 → MCP 折线 → MCP 圆点。
+ * 边界：maxMcp=0 不绘制点线（无 NaN/Infinity）；maxTokens=0 柱高全 0；单槽只画 1 柱 + 1 点、不画折线；
+ * 值缺失 / 非法按 0。几何属性只写校验后的有限数值（T-25-2）。
+ */
+function activityChart(series) {
   const geometry = chartGeometry(series.length, DAILY_SLOT_WIDTH);
   if (!geometry) return null;
-  const max = series.reduce((peak, slot) => Math.max(peak, Number.isFinite(slot.tokens) ? slot.tokens : 0), 0);
-  const children = [baselineNode(CHART_HEIGHT)]; // T1b：不再在此定义未被引用的同 id <pattern>（纹理 pattern 只在趋势图内定义）
   const slotCount = series.length;
   const slotPercent = 100 / slotCount;
+  const maxTokens = series.reduce((peak, slot) => Math.max(peak, Number.isFinite(slot.tokens) ? slot.tokens : 0), 0);
+  const maxMcp = series.reduce((peak, slot) => Math.max(peak, Number.isFinite(slot.mcpCalls) ? slot.mcpCalls : 0), 0);
+  const children = [baselineNode(CHART_HEIGHT)];
+  const mcpYs = [];
   let peakMarked = false;
   series.forEach((slot, index) => {
-    const { y, h: barHeight } = barGeometry(slot.tokens, max, CHART_HEIGHT, PEAK_LABEL_BAND);
+    const tokensValue = Number.isFinite(slot.tokens) ? slot.tokens : 0;
+    const mcpValue = Number.isFinite(slot.mcpCalls) ? slot.mcpCalls : 0;
+    const { y, h: barHeight } = barGeometry(tokensValue, maxTokens, CHART_HEIGHT, PEAK_LABEL_BAND);
     const x = slotLeft(index, slotPercent);
-    const titleText = `${slot.date} · 每日 Tokens ${formatCount(slot.tokens)} · MCP 调用 ${formatCount(slot.mcpCalls)}`;
-    const bar = svgH('rect', {
+    const dateText = typeof slot.date === 'string' ? slot.date : '';
+    const titleText = `${dateText} · 每日 Tokens ${formatCount(tokensValue)} · MCP 调用 ${formatCount(mcpValue)}`;
+    children.push(svgH('rect', {
       class: 'bar',
       x: `${x}%`,
       y: Math.round(y * 100) / 100,
-      width: `${slotPercent * 0.6}%`,
+      width: `${slotPercent * CHART_SLOT_FILL}%`,
       height: Math.round(barHeight * 100) / 100,
-    }, svgH('title', {}, document.createTextNode(titleText)));
-    children.push(bar);
-    // 峰值日柱顶标注（只标一根；T1b：落在顶部标注带内、不压任何柱，首末槽贴边不被 SVG 左右缘裁切）。
-    if (!peakMarked && max > 0 && slot.tokens === max) {
+    }, svgH('title', {}, document.createTextNode(titleText))));
+    // 峰值日柱顶标注（只标一根；落在顶部标注带内、不压柱，首末槽贴边不被 SVG 左右缘裁切）。
+    if (!peakMarked && maxTokens > 0 && tokensValue === maxTokens) {
       peakMarked = true;
       children.push(svgH('text', {
         class: 'bar-label',
         ...peakLabelPlacement(index, slotCount, slotCenter(index, slotPercent), y),
-      }, document.createTextNode(formatCompact(slot.tokens))));
+      }, document.createTextNode(formatCompact(tokensValue))));
     }
-    // 每 5 根一个 x 轴标签：MM-DD（接口 date 去年）。
-    if (index % 5 === 0) children.push(axisLabelNode(slotCenter(index, slotPercent), slot.date.slice(5), CHART_HEIGHT, chartLabelAnchor(index, slotCount)));
+    // 每 5 槽一个 x 轴标签：MM-DD（接口 date 去年）；单槽（自选单日）标签居中（02 §21.5）。
+    if (index % 5 === 0) {
+      const axisAnchor = slotCount === 1 ? { anchor: 'middle', x: null } : chartLabelAnchor(index, slotCount);
+      children.push(axisLabelNode(slotCenter(index, slotPercent), dateText.slice(5), CHART_HEIGHT, axisAnchor));
+    }
+    // MCP 次轴（独立归一）：与柱同一绘图区；0 / 非法值落在基线上（barGeometry 对 0 的归位）。
+    mcpYs.push(maxMcp > 0 ? Math.round(barGeometry(mcpValue, maxMcp, CHART_HEIGHT, PEAK_LABEL_BAND).y * 100) / 100 : 0);
   });
+  if (maxMcp > 0) {
+    // 折线：相邻槽连线（多段 line，x 用百分比与柱同一坐标体系）；单槽不画折线。
+    for (let index = 1; index < slotCount; index += 1) {
+      children.push(svgH('line', {
+        class: 'mcp-line',
+        x1: `${slotCenter(index - 1, slotPercent)}%`,
+        y1: mcpYs[index - 1],
+        x2: `${slotCenter(index, slotPercent)}%`,
+        y2: mcpYs[index],
+      }));
+    }
+    // 圆点（压在最上层，不被柱遮挡）；不重复放 <title>（每槽 <title> 在柱上）。
+    series.forEach((slot, index) => {
+      children.push(svgH('circle', {
+        class: 'mcp-dot',
+        cx: `${slotCenter(index, slotPercent)}%`,
+        cy: mcpYs[index],
+        r: 2.5,
+      }));
+    });
+  }
   const svg = svgH('svg', {
     class: 'chart',
     'aria-hidden': 'true',
     focusable: 'false',
   }, children);
-  svg.style.width = '100%';
-  svg.style.minWidth = `${geometry.minWidth}px`;
-  return svg;
-}
-
-/** MCP 调用迷你图（活跃度；高 40，chart-2 实色，与每日图共用 x 位置）。 */
-function mcpMiniChart(series) {
-  const geometry = chartGeometry(series.length, DAILY_SLOT_WIDTH);
-  if (!geometry) return null;
-  const max = series.reduce((peak, slot) => Math.max(peak, Number.isFinite(slot.mcpCalls) ? slot.mcpCalls : 0), 0);
-  const children = [];
-  const slotPercent = 100 / series.length;
-  series.forEach((slot, index) => {
-    const { y, h: barHeight } = barGeometry(slot.mcpCalls, max, MINI_HEIGHT);
-    const x = slotLeft(index, slotPercent);
-    children.push(svgH('rect', {
-      class: 'bar-mcp',
-      x: `${x}%`,
-      y: Math.round(y * 100) / 100,
-      width: `${slotPercent * 0.6}%`,
-      height: Math.round(barHeight * 100) / 100,
-    }, svgH('title', {}, document.createTextNode(`${slot.date} · MCP 调用 ${formatCount(slot.mcpCalls)}`))));
-    if (index % 5 === 0) children.push(axisLabelNode(slotCenter(index, slotPercent), slot.date.slice(5), MINI_HEIGHT, chartLabelAnchor(index, series.length)));
-  });
-  children.push(baselineNode(MINI_HEIGHT));
-  const svg = svgH('svg', { class: 'chart svg-mini', 'aria-hidden': 'true', focusable: 'false' }, children);
   svg.style.width = '100%';
   svg.style.minWidth = `${geometry.minWidth}px`;
   return svg;
@@ -969,6 +1136,216 @@ function truncationNote(count) {
   return h('p', { class: 'chart-note' }, `数据较多，仅显示前 ${formatCount(count)} 项`);
 }
 
+/* ==================== 统计维度（0.3.0，02 §20 / §25.3）：分段切换 + 自选日期 ==================== */
+
+/** 合法日期串（形状 + 真实日历日）：写入 input 的 min / max / 预填 value 前必须通过（T-36-8 / T-38-2）。 */
+function isRealDateParam(value) {
+  return typeof value === 'string' && DATE_PARAM_RE.test(value) && validateRangeInput(value, value);
+}
+
+function rangeEls(block) {
+  return block === 'activity'
+    ? { root: els.rangeActivity, custom: els.customActivity, from: els.rangeActivityFrom, to: els.rangeActivityTo, hint: els.rangeActivityHint, heading: els.activityH }
+    : { root: els.rangeDetail, custom: els.customDetail, from: els.rangeDetailFrom, to: els.rangeDetailTo, hint: els.rangeDetailHint, heading: els.detailH };
+}
+
+/**
+ * 服务端生效档位（唯一事实源 = summary.ranges[block]；缺失 / 未知档 → 该区块默认档）。
+ * 返回 { preset, from?, to?, defaultFrom?, defaultTo?, minDate?, maxDate?, fallback? } 的浅拷贝。
+ */
+function effectiveRange(block) {
+  const raw = state.summary?.ranges?.[block];
+  const record = raw && typeof raw === 'object' ? raw : {};
+  const preset = RANGE_PRESETS[block].includes(record.preset) ? record.preset : RANGE_DEFAULTS[block];
+  return { ...record, preset };
+}
+
+function rangeLabelOf(preset) {
+  return RANGE_LABELS[preset] || '';
+}
+
+/** 提示条状态（只存内存；#78 与 #THROTTLE 的文字均为页面常量）。kind: 'warn' | 'info'。 */
+function setRangeHint(block, text, kind) {
+  state.rangeHint[block] = text ? { text, kind: kind === 'info' ? 'info' : 'warn' } : null;
+}
+
+function clearRangeHint(block) {
+  state.rangeHint[block] = null;
+}
+
+/**
+ * 同步一个区块的段控与自选表单（不重建节点）：选中态 = 服务端生效档（aria-checked / roving tabindex）、
+ * 区块标题、日期输入 min/max 边界、草稿表单显隐与提示条。输入框值不在此函数改写（避免异步回显抢焦点 / 覆盖用户草稿）。
+ */
+function syncRangeControls(block) {
+  const refs = rangeEls(block);
+  const range = effectiveRange(block);
+  const preset = range.preset;
+  const label = rangeLabelOf(preset);
+  if (refs.heading) refs.heading.textContent = block === 'activity' ? `活跃度（${label}）` : `用量明细（${label}）`;
+  if (refs.root) {
+    for (const seg of Array.from(refs.root.children || [])) {
+      if (!seg || typeof seg.getAttribute !== 'function' || !seg.getAttribute('data-range')) continue;
+      const selected = seg.getAttribute('data-range') === preset;
+      seg.setAttribute('aria-checked', selected ? 'true' : 'false');
+      seg.setAttribute('tabindex', selected ? '0' : '-1');
+    }
+  }
+  for (const input of [refs.from, refs.to]) {
+    if (!input) continue;
+    if (isRealDateParam(range.minDate)) input.setAttribute('min', range.minDate);
+    else if (typeof input.removeAttribute === 'function') input.removeAttribute('min');
+    if (isRealDateParam(range.maxDate)) input.setAttribute('max', range.maxDate);
+    else if (typeof input.removeAttribute === 'function') input.removeAttribute('max');
+  }
+  // 自选表单：正在草稿（rangeDraft）或生效档为自选 → 展开；否则收起。
+  // 生效为自选且未在编辑草稿、输入为空（如页面重开 / 服务端已生效自选）→ 回填生效起止；
+  // 已有输入值（用户草稿 / 异步回显）一律不改写，避免覆盖用户输入或抢焦点。
+  const draftOpen = Boolean(state.rangeDraft[block]) || preset === 'custom';
+  if (preset === 'custom' && !state.rangeDraft[block] && refs.from && refs.to && !refs.from.value && !refs.to.value) {
+    if (isRealDateParam(range.from)) refs.from.value = range.from;
+    if (isRealDateParam(range.to)) refs.to.value = range.to;
+  }
+  show(refs.custom, draftOpen);
+  const hint = state.rangeHint[block];
+  if (refs.hint) {
+    show(refs.hint, Boolean(hint));
+    if (hint) {
+      refs.hint.textContent = hint.text;
+      refs.hint.className = hint.kind === 'info' ? 'range-hint info' : 'range-hint';
+    } else {
+      refs.hint.textContent = '';
+    }
+  }
+}
+
+/** 打开「自选日期」草稿（不请求）：草稿从关→开时预填（生效为自选 → 回填生效 from/to；否则回填 defaultFrom/defaultTo），聚焦开始日期。 */
+function openCustomDraft(block) {
+  const refs = rangeEls(block);
+  const range = effectiveRange(block);
+  if (!state.rangeDraft[block]) {
+    state.rangeDraft[block] = true;
+    if (range.preset === 'custom') {
+      // 生效为自选 → 回填生效起止；形状不符不写入（T-36-8 / T-38-2）
+      if (refs.from) refs.from.value = isRealDateParam(range.from) ? range.from : '';
+      if (refs.to) refs.to.value = isRealDateParam(range.to) ? range.to : '';
+    } else {
+      if (refs.from) refs.from.value = isRealDateParam(range.defaultFrom) ? range.defaultFrom : '';
+      if (refs.to) refs.to.value = isRealDateParam(range.defaultTo) ? range.defaultTo : '';
+    }
+  }
+  syncRangeControls(block);
+  if (refs.from && typeof refs.from.focus === 'function') refs.from.focus();
+}
+
+/** 切档（段控点击 / 方向键）。点当前生效档：只收草稿、零请求；点「自选日期」：只展开草稿、零请求；其余 → POST /refresh 带 ranges。 */
+function onRangePick(block, preset) {
+  if (state.dialog || state.submitting) return;
+  if (!RANGE_PRESETS[block].includes(preset)) return;
+  clearRangeHint(block);
+  if (preset === 'custom') {
+    openCustomDraft(block);
+    return;
+  }
+  state.rangeDraft[block] = false;
+  if (preset === effectiveRange(block).preset) {
+    syncRangeControls(block);
+    return;
+  }
+  requestRange(block, { preset });
+}
+
+/** 「应用」自选日期：页面先校验（format.js validateRangeInput，与后端钳制规则同口径）；非法走非法反馈，合法才出站。 */
+function onApplyRange(block) {
+  if (state.dialog || state.submitting) return;
+  clearRangeHint(block);
+  const refs = rangeEls(block);
+  const range = effectiveRange(block);
+  const from = refs.from ? refs.from.value : '';
+  const to = refs.to ? refs.to.value : '';
+  if (!validateRangeInput(from, to, range.minDate, range.maxDate)) {
+    handleInvalidRange(block);
+    return;
+  }
+  requestRange(block, { preset: 'custom', from, to });
+}
+
+/**
+ * 页面预校验失败（#78，AC-28）：收起自选表单 + 提示「日期范围无效，已恢复默认范围」。
+ * 若当前生效档不是默认档 → 以默认档发一次 POST /refresh（保留 #78 不被节流提示覆盖）；
+ * 已是默认档 → 零出站，仅重绘回显。
+ */
+function handleInvalidRange(block) {
+  setRangeHint(block, RANGE_INVALID_HINT, 'warn');
+  state.rangeDraft[block] = false;
+  syncRangeControls(block); // 立即收起表单并显示 #78（恢复默认档的请求在途 / 失败也不丢提示）
+  if (effectiveRange(block).preset !== RANGE_DEFAULTS[block]) {
+    requestRange(block, { preset: RANGE_DEFAULTS[block] }, { preserveHint: true });
+    return;
+  }
+  render();
+}
+
+/**
+ * 维度请求入口：始终走 refresh（POST /refresh 可选 body `{ ranges: { [block]: { preset, from?, to? } } }`）。
+ * 刷新在途（或服务端 15s 节流命中）：选择不生效、不新增出站（合并在途轮次）；在途时先示节流提示，响应后由
+ * doRefresh 按服务端生效视图回显（summary.ranges 为唯一事实源），被节流时保留 info 提示。
+ */
+function requestRange(block, payload, options = {}) {
+  if (state.dialog || state.submitting) return;
+  if (state.refreshing) {
+    if (!options.preserveHint) setRangeHint(block, THROTTLE_HINT, 'info');
+    render();
+    return;
+  }
+  void doRefresh({ ranges: { [block]: payload }, rangeBlock: block, preserveHint: Boolean(options.preserveHint) });
+}
+
+function segOf(root, node) {
+  for (let cur = node; cur && cur !== root; cur = cur.parentNode) {
+    if (cur && typeof cur.getAttribute === 'function' && cur.getAttribute('role') === 'radio' && cur.getAttribute('data-range')) return cur;
+  }
+  return null;
+}
+
+function segForPreset(root, preset) {
+  for (const node of Array.from(root.children || [])) {
+    if (node && typeof node.getAttribute === 'function' && node.getAttribute('data-range') === preset) return node;
+  }
+  return null;
+}
+
+/** 段控事件（两区块共用）：点击选中；方向键 / Home / End 循环移动焦点并选择（roving tabindex 由 syncRangeControls 维护）。 */
+function wireRangeSegmented(block, root) {
+  if (!root) return;
+  root.addEventListener('click', (event) => {
+    const seg = segOf(root, event.target);
+    if (!seg) return;
+    onRangePick(block, seg.getAttribute('data-range'));
+  });
+  root.addEventListener('keydown', (event) => {
+    if (!['ArrowRight', 'ArrowDown', 'ArrowLeft', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
+    if (state.dialog || state.submitting) return;
+    const seg = segOf(root, event.target);
+    if (!seg) return;
+    const presets = RANGE_PRESETS[block];
+    const current = presets.indexOf(seg.getAttribute('data-range'));
+    if (current < 0) return;
+    let next = current;
+    if (event.key === 'ArrowRight' || event.key === 'ArrowDown') next = (current + 1) % presets.length;
+    else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') next = (current + presets.length - 1) % presets.length;
+    else if (event.key === 'Home') next = 0;
+    else if (event.key === 'End') next = presets.length - 1;
+    if (typeof event.preventDefault === 'function') event.preventDefault();
+    const targetPreset = presets[next];
+    if (targetPreset !== 'custom') {
+      const targetSeg = segForPreset(root, targetPreset);
+      if (targetSeg && typeof targetSeg.focus === 'function') targetSeg.focus();
+    }
+    onRangePick(block, targetPreset); // 自选日期 → openCustomDraft 聚焦开始日期（覆盖上面的段控聚焦）
+  });
+}
+
 /* ==================== 活跃度区（02 §6.1 / AC-12） ==================== */
 
 function statWell({ label, value, hint }, ...hintRest) {
@@ -981,8 +1358,12 @@ function statWell({ label, value, hint }, ...hintRest) {
 function renderActivity() {
   const summary = state.summary;
   const block = summary.blocks.activity;
+  const range = effectiveRange('activity');
+  const label = rangeLabelOf(range.preset);
+  syncRangeControls('activity');
   const windowInfo = summary.windows?.activity;
   els.activityWindow.textContent = formatWindow(windowInfo?.start, windowInfo?.end) || '';
+  els.activityEmpty.textContent = `${label}暂无用量`;
   decorateBlock({
     block,
     errorEl: els.activityError,
@@ -995,10 +1376,11 @@ function renderActivity() {
       const data = block;
       const hasSummary = data.summary !== null && typeof data.summary === 'object';
       const hasSeries = Array.isArray(data.series) && data.series.length > 0;
-      // 两者皆无 → 「近 30 天暂无用量」（不留空图 / 空井）。
+      // 两者皆无 → 「{档位名}暂无用量」（不留空图 / 空井）。
       if (!hasSummary && !hasSeries) {
         show(els.activityBody, false);
         show(els.activityEmpty, true);
+        els.activityEmpty.textContent = `${label}暂无用量`;
         return;
       }
       show(els.activityEmpty, false);
@@ -1013,31 +1395,35 @@ function renderActivity() {
         ));
       }
       if (!hasSeries) {
-        // series 缺失 → 统计卡照常，图块位置「图表数据暂不可用」。
+        // series 缺失 → 统计卡照常，图块位置「图表数据暂不可用」（当日档同样优先于此判断，AC-30-6）。
         els.activityBody.append(h('p', { class: 'state muted' }, '图表数据暂不可用'));
         return;
       }
       const series = data.series;
-      const maxTokens = series.reduce((peak, slot) => Math.max(peak, slot.tokens || 0), 0);
-      const daily = dailyChart(series);
-      const mini = mcpMiniChart(series);
-      const chartBlock = h('div', { class: 'chart-block' },
-        h('div', { class: 'chart-head' },
-          h('h3', {}, '每日 Tokens'),
-          formatPeakLabel(maxTokens) ? h('span', { class: 'chart-peak mono' }, formatPeakLabel(maxTokens)) : null),
-        h('div', { class: 'legend' },
-          h('span', {}, h('i', { class: 'swatch solid-1', 'aria-hidden': 'true' }), '每日 Tokens'),
-          h('span', {}, h('i', { class: 'swatch solid-2', 'aria-hidden': 'true' }), 'MCP 调用')),
-        h('div', {
-          class: 'chart-scroll',
-          role: 'region',
-          'aria-label': '近 30 天每日用量图',
-          tabindex: '0',
-        }, daily, mini));
-      els.activityBody.append(chartBlock);
+      if (range.preset === 'day') {
+        // 当日档（AC-30 / 02 §21.3）：四个统计井照常，不渲染合并图 SVG，改为单日说明条。
+        els.activityBody.append(h('p', { class: 'notice range-note' }, RANGE_DAY_NOTE));
+      } else {
+        const maxTokens = series.reduce((peak, slot) => Math.max(peak, Number.isFinite(slot.tokens) ? slot.tokens : 0), 0);
+        const chart = activityChart(series);
+        const chartBlock = h('div', { class: 'chart-block' },
+          h('div', { class: 'chart-head' },
+            h('h3', {}, '每日用量'),
+            formatPeakLabel(maxTokens) ? h('span', { class: 'chart-peak mono' }, formatPeakLabel(maxTokens)) : null),
+          h('div', { class: 'legend' },
+            h('span', {}, h('i', { class: 'swatch solid-1', 'aria-hidden': 'true' }), '每日 Tokens'),
+            h('span', {}, h('i', { class: 'swatch line-2', 'aria-hidden': 'true' }), 'MCP 调用')),
+          h('div', {
+            class: 'chart-scroll',
+            role: 'region',
+            'aria-label': `${label}每日用量与 MCP 调用图`,
+            tabindex: '0',
+          }, chart));
+        els.activityBody.append(chartBlock);
+      }
       if (data.truncated) els.activityBody.append(truncationNote(series.length));
       const table = dataTable({
-        caption: '近 30 天每日用量数据',
+        caption: range.preset === 'day' ? '当日用量数据' : `${label}每日用量数据`,
         headers: ['日期', '每日 Tokens', 'MCP 调用'],
         rows: series.map((slot) => [slot.date, formatCount(slot.tokens), formatCount(slot.mcpCalls)]),
         expanded: state.activityDataOpen,
@@ -1132,6 +1518,9 @@ function renderDetail() {
   const summary = state.summary;
   const block = summary.blocks.detailModel;
   const mcpBlock = summary.blocks.detailMcp;
+  const range = effectiveRange('detail');
+  const label = rangeLabelOf(range.preset);
+  syncRangeControls('detail');
   const windowInfo = summary.windows?.detail;
   els.detailWindow.textContent = formatWindow(windowInfo?.start, windowInfo?.end) || '';
   // 模型半区（指标 + 按模型 + 分桶趋势）；失败无旧数据 → 跨两列错误块、MCP 半区照常（02 §6.1）。
@@ -1153,7 +1542,7 @@ function renderDetail() {
       // 按模型列表
       const models = Array.isArray(block.models) ? block.models : [];
       if (models.length === 0) {
-        els.detailModelList.append(h('p', { class: 'state muted' }, '近 3 天暂无模型用量'));
+        els.detailModelList.append(h('p', { class: 'state muted' }, `${label}暂无模型用量`));
       } else {
         // 条长基准 = 各模型 max(合计, 三段之和) 的最大值（02 §5）。
         const basis = models.reduce((peak, model) => {
@@ -1196,13 +1585,13 @@ function renderDetail() {
           h('div', {
             class: 'chart-scroll',
             role: 'region',
-            'aria-label': '近 3 天分桶趋势图',
+            'aria-label': `${label}分桶趋势图`,
             tabindex: '0',
           }, chart),
         );
         if (block.buckets.truncated) els.detailTrend.append(truncationNote(buckets.length));
         const table = dataTable({
-          caption: '近 3 天分桶趋势数据',
+          caption: `${label}分桶趋势数据`,
           headers: ['时段', 'Tokens', '类型'],
           rows: buckets.map((bucket) => [axisTextOf(bucket.at, block.granularity, true), formatCount(bucket.tokens), bucket.peak ? '高峰' : '非高峰']),
           expanded: state.trendDataOpen,
@@ -1229,7 +1618,7 @@ function renderDetail() {
       clear(els.detailMcpBody);
       const items = Array.isArray(mcpBlock.items) ? mcpBlock.items : [];
       if (items.length === 0) {
-        els.detailMcpBody.append(h('p', { class: 'state muted' }, '近 3 天暂无 MCP 调用'));
+        els.detailMcpBody.append(h('p', { class: 'state muted' }, `${label}暂无 MCP 调用`));
         return;
       }
       const total = mcpBlock.totalCalls;
@@ -1258,7 +1647,7 @@ function renderDetail() {
 function openUseDialog(resetType) {
   const def = RESET_GROUP_DEFS[resetType];
   const group = currentResetGroup(resetType);
-  if (!def || !group || !group.use?.enabled || !group.card) return; // 只在按钮启用时打开；未确认零出站
+  if (!def || !group || !group.use?.enabled || !selectedCardOf(group)) return; // 只在按钮启用且有卡时打开；未确认零出站
   state.dialog = { resetType };
   state.submitting = false;
   fillUseDialog(def, group);
@@ -1271,7 +1660,8 @@ function openUseDialog(resetType) {
 
 function fillUseDialog(def, group) {
   els.useDialogTitle.textContent = `使用${def.windowLabel}重置卡？`;
-  const expireText = group.card?.expireText || '—';
+  const card = selectedCardOf(group); // 0.3.0：正文有效期取所选卡（默认最早过期）
+  const expireText = card?.expireText || '—';
   els.useDialogDesc.textContent = `将消耗 1 张${def.windowLabel}重置卡（有效期至 ${expireText}），把${def.windowLabel}额度回满。此操作不可撤销。`;
   els.btnUseCancel.disabled = false;
   els.btnUseConfirm.disabled = false;
@@ -1310,7 +1700,11 @@ async function confirmUse() {
   els.useDialog.focus(); // T-24：提交中先聚焦 dialog（tabindex=-1）再禁用按钮，焦点不落到弹窗外
   syncSubmittingUi();
   try {
-    const data = await postOnce('/reset-use', { resetType });
+    // 0.3.0（AC-25）：页面提交 { resetType, recordId }（recordId = 所选卡；仅在防御性无卡分支省略 → 0.2.x 语义兼容）。
+    const body = { resetType };
+    const card = selectedCardOf(currentResetGroup(resetType));
+    if (card) body.recordId = card.recordId;
+    const data = await postOnce('/reset-use', body);
     closeUseDialog(resetType);
     state.submitting = false;
     const tone = data.result === 'success'
@@ -1568,6 +1962,12 @@ for (const id of [
   // 区块「重试」= 一次全量刷新，与页头「刷新」共享同一节流（02 审查意见 #4）。
   document.getElementById(id)?.addEventListener('click', () => void doRefresh());
 }
+
+// 统计维度段控（0.3.0，02 §20）：两区块各自委托点击 / 方向键；「应用」按钮在自选日期表单内。
+wireRangeSegmented('activity', els.rangeActivity);
+wireRangeSegmented('detail', els.rangeDetail);
+els.btnRangeActivityApply?.addEventListener('click', () => onApplyRange('activity'));
+els.btnRangeDetailApply?.addEventListener('click', () => onApplyRange('detail'));
 
 async function boot() {
   setRefreshing(true);

@@ -52,14 +52,17 @@ test('T-26 页面只请求白名单路径：只读 api() = POST /refresh；写�
   assert.doesNotMatch(app, /api\([^)]*\$\{/); // 路径不拼接变量
   // 写路由：postOnce 独立函数，任何失败都不重放（T-18-2 / 02 §7.4）
   assert.match(app, /async function postOnce\(/);
-  assert.match(app, /postOnce\('\/reset-use', \{ resetType \}\)/);
+  assert.match(app, /await postOnce\('\/reset-use', body\)/);
   const postOnceStart = app.indexOf('async function postOnce(');
   const postOnceBody = app.slice(postOnceStart, app.indexOf('// ---------- 安全 DOM 构造'));
   assert.doesNotMatch(postOnceBody, /401 只重取 token 一次|attempt/); // 无重放分支
   assert.match(postOnceBody, /RESET_USE_PAGE_TIMEOUT_MS/); // 30 秒超时
   assert.match(postOnceBody, /AbortController/);
-  // 写请求 body 恰一项 { resetType }（裁决 1：页面仅传 resetType，recordId / grantType 由后端选取）
-  assert.doesNotMatch(app, /postOnce\([^)]*recordId|postOnce\([^)]*grantType|postOnce\([^)]*requestId/);
+  // 写请求 body（0.3.0 / AC-25）：{ resetType, recordId }（recordId = 所选卡，防御性无卡分支省略）；
+  // grantType / requestId / targetType 仍由后端补齐，页面不得出现在写路由调用中
+  assert.match(app, /const body = \{ resetType \};/);
+  assert.match(app, /if \(card\) body\.recordId = card\.recordId;/);
+  assert.doesNotMatch(app, /postOnce\([^)]*grantType|postOnce\([^)]*requestId|postOnce\([^)]*targetType/);
   assert.match(html, /<script type="module" src="\.\/app\.js"><\/script>/);
   assert.match(html, /<link rel="stylesheet" href="\.\/styles\.css" \/>/);
 });
@@ -107,9 +110,9 @@ test('T-25/T-110 文案 needle（02 §11 逐字 + 裁决 #2 门禁文案）', ()
   // #2-3 重置卡区标题 / 副标题
   must(html, '重置卡');
   must(html, '使用后立即回满对应窗口额度；每张卡只能用一次，不可撤销');
-  // #29 / #44 统计区标题、#62 峰谷说明（静态逐字）
-  must(html, '活跃度（近 30 天）');
-  must(html, '用量明细（近 3 天）');
+  // #29 改写（静态默认 #93）/ #44 统计区标题、#62 峰谷说明（静态逐字）
+  must(html, '活跃度（近 7 天）'); // #93
+  must(html, '用量明细（近 3 天）'); // #44 不变
   must(html, '高峰期（周一至周五 14:00–18:00，UTC+8）按 3 倍计算，非高峰期按 1 倍；以智谱官方说明为准。');
   // 02 §11 沿用不变项
   for (const text of ['5 小时额度', '周额度', 'MCP 月额度', '已用 ', '按月重置', '本月工具明细（', '展开全部（', '收起', '数据可能过期 · 上次成功 ', '稍后可刷新', '已更新 · ', '刷新失败：',
@@ -143,12 +146,29 @@ test('T-25/T-110 文案 needle（02 §11 逐字 + 裁决 #2 门禁文案）', ()
   }
   for (const message of ['宿主握手未完成，请重新打开插件页面', '获取宿主令牌超时，请重试', '无法连接插件 API，请确认插件正在运行']) must(app, message);
   must(app, '智谱用量接口未提供订阅到期时间，请以智谱控制台为准');
-  // #30-35 活跃度井、#34 / #35 值形态、#36-37 空态、#38-39 图例、#40 图头、#41 披露
-  for (const text of ['累计 Tokens', '峰值 Tokens', '累计使用时长', '连续使用', '近 30 天暂无用量', '图表数据暂不可用',
+  // #30-35 活跃度井、#34 / #35 值形态、#36 改写为模板 #90（{档位名}暂无用量）、#38-39 图例、#40 图头、#41 披露
+  for (const text of ['累计 Tokens', '峰值 Tokens', '累计使用时长', '连续使用', '暂无用量', '图表数据暂不可用',
     '每日 Tokens', 'MCP 调用', '查看数据（']) must(app, text);
-  // #45-48 明细井、#49 趋势、#50-51 空态、#52-54 小标题、#55-57 / #58-59 图例、#60 次数、#61 分段合计、#63 截断
-  for (const text of ['合计 Tokens', '日均 Tokens', '缓存命中率', '低峰期占比', '近 3 天暂无模型用量', '近 3 天暂无 MCP 调用',
+  // #45-48 明细井、#49 趋势、#50-51 改写为模板 #91/#92、#52-54 小标题、#55-57 / #58-59 图例、#60 次数、#61 分段合计、#63 截断
+  for (const text of ['合计 Tokens', '日均 Tokens', '缓存命中率', '低峰期占比', '暂无模型用量', '暂无 MCP 调用',
     '按模型', 'MCP 调用分布', '分桶趋势', '缓存输入', '未缓存输入', '输出', '非高峰', '高峰', ' 次', '分段合计', '数据较多，仅显示前 '] ) must(app, text);
+  // 0.3.0 新增 needle #68–#92（#93 见上方 html 静态默认）
+  for (const text of ['当日', '近 7 天', '近 30 天', '近 3 天', '自选日期']) must(app, text); // #68–#72 档位名（RANGE_LABELS）
+  for (const text of ['开始日期', '结束日期', '应用']) must(html, text); // #75–#77（自选日期表单）
+  must(html, 'aria-label="活跃度时间范围"'); // #73（radiogroup 可访问名）
+  must(html, 'aria-label="用量明细时间范围"'); // #74
+  must(app, '日期范围无效，已恢复默认范围'); // #78
+  for (const text of ['选择5 小时重置卡', '选择周重置卡']) must(app, text); // #79–#80 legend 字面量
+  must(app, '有效期至 '); // #81 模板前缀（有效期至 {expireText}）
+  must(app, "GLOBAL: '通用'"); // #82 grantType 显示名
+  must(app, '每日用量'); // #83 合并图图头 h3
+  must(app, '每日用量与 MCP 调用图'); // #84 滚动容器 aria-label 模板
+  must(app, '每日用量数据'); // #85 合并表 caption 模板
+  must(app, '当日用量数据'); // #86 当日档 caption
+  must(app, '分桶趋势图'); // #87 分桶趋势 aria-label 模板
+  must(app, '分桶趋势数据'); // #88 分桶趋势 caption 模板
+  must(app, '当日仅显示单日摘要，不绘制趋势图'); // #89 当日说明条
+  must(html, 'aria-label="活跃度时间范围"');
   for (const text of ['较上一周期 ↑', '较上一周期 ↓', '较上一周期持平']) must(format, text);
   for (const text of ['正常', '警告', '危险', '已耗尽', '已到重置时间', '下次重置 ', '当前 ', ' 天 / 最长 ', ' 小时', '订阅到期：', '已到期', '（今天到期）', '（剩 ', '更新于 ',
     '每 1 分钟刷新', '每 5 分钟刷新', '每 15 分钟刷新', '不自动刷新', '—', '最高 ']) must(format, text);
@@ -181,8 +201,24 @@ test('T-25 可访问性：刷新结果有文本播报、错误块 role=alert、�
   // 图表：SVG aria-hidden、滚动容器与数据表为具名 region
   assert.match(app, /'aria-hidden': 'true',\s*\n\s*focusable: 'false'/);
   assert.match(app, /role: 'region',/);
-  assert.match(app, /'aria-label': '近 30 天每日用量图'/);
-  assert.match(app, /'aria-label': '近 3 天分桶趋势图'/);
+  // 0.3.0：图表容器 aria-label 随生效档位 label（模板常量 + 页面常量表）
+  assert.match(app, /'aria-label': `\$\{label\}每日用量与 MCP 调用图`/);
+  assert.match(app, /'aria-label': `\$\{label\}分桶趋势图`/);
+  // 段控可访问性（02 §24.2）：radiogroup ×2 + role=radio ×8 + aria-checked / roving tabindex + 组可访问名
+  assert.equal((html.match(/role="radiogroup"/g) || []).length, 2);
+  assert.equal((html.match(/role="radio"/g) || []).length, 8);
+  assert.match(html, /role="radiogroup" aria-label="活跃度时间范围"/);
+  assert.match(html, /role="radiogroup" aria-label="用量明细时间范围"/);
+  assert.match(app, /seg\.setAttribute\('aria-checked', selected \? 'true' : 'false'\)/);
+  assert.match(app, /seg\.setAttribute\('tabindex', selected \? '0' : '-1'\)/);
+  // 自选日期：4 个原生 date 输入各配 label for（#75/#76）；提示条 role=status（#78 可读屏）
+  assert.equal((html.match(/type="date"/g) || []).length, 4);
+  for (const id of ['range-activity-from', 'range-activity-to', 'range-detail-from', 'range-detail-to']) {
+    assert.match(html, new RegExp(`<label class="range-label" for="${id}">`));
+    assert.match(html, new RegExp(`<input id="${id}" class="range-input" type="date"`));
+  }
+  assert.equal((html.match(/id="range-activity-hint" class="range-hint" role="status" hidden/g) || []).length, 1);
+  assert.equal((html.match(/id="range-detail-hint" class="range-hint" role="status" hidden/g) || []).length, 1);
 });
 
 test('T-25 刷新行为：刷新中 / 提交中 / 弹窗打开时禁用与守卫；区块重试 = 全量刷新；倒计时页面内走动；归零仅刷新一次', () => {
@@ -283,7 +319,11 @@ test('T-07/T-107 样式 token 纪律：hex / rgba 只出现在文件头镜像段
   }
   // SVG 内不写颜色字面量：柱色 / 纹理 / 轴全部走类 + var()
   assert.match(css, /\.chart-scroll svg \.bar\s*\{[^}]*fill:\s*var\(--color-chart-1\)/);
-  assert.match(css, /\.chart-scroll svg \.bar-mcp\s*\{[^}]*fill:\s*var\(--color-chart-2\)/);
+  // 0.3.0：MCP 迷你图（.svg-mini / .bar-mcp）已并入合并图，改由 .mcp-dot / .mcp-line 复用 --color-chart-2
+  assert.match(css, /\.chart-scroll svg \.mcp-dot\s*\{[^}]*fill:\s*var\(--color-chart-2\)/);
+  assert.match(css, /\.chart-scroll svg \.mcp-line\s*\{[^}]*stroke:\s*var\(--color-chart-2\)/);
+  assert.doesNotMatch(css.replace(/\/\*[^]*?\*\//g, ''), /\.bar-mcp|\.svg-mini/); // 旧样式已删除
+  assert.match(css, /\.swatch\.line-2\s*\{[^}]*var\(--color-chart-2\)/);
   assert.match(css, /\.chart-scroll svg \.axis\s*\{[^}]*fill:\s*var\(--color-chart-axis\)/);
   assert.match(app, /svgH\('rect', \{\s*\n\s*class: 'bar',/);
   assert.doesNotMatch(app, /fill=\{['"`]#/); // SVG 属性无颜色字面量
@@ -294,7 +334,10 @@ test('T-110 图表零依赖与无壳层（A-20）：无外部字体 / 脚本 / �
   assert.doesNotMatch(css, /url\(/); // CSS 无 url() 引用（纹理用 repeating-linear-gradient / radial-gradient）
   assert.match(app, /url\(#\$\{PATTERN_STRIPE_ID\}\)/); // 唯一 url() 引用：同文档 pattern id（非外部资源）
   assert.match(app, /createElementNS/);
-  assert.doesNotMatch(app + html, /热力图|date-picker|datepicker|<input type="date"/);
+  // 0.3.0（裁决 3 / AC-28）：原生 <input type="date"> 允许（自选日期），仍禁第三方日期组件 / 热力图 / 外链
+  assert.equal((html.match(/<input [^>]*type="date"/g) || []).length, 4);
+  assert.doesNotMatch(app + html, /热力图|date-picker|datepicker|flatpickr|pikaday|air-datepicker/i);
+  assert.doesNotMatch(app + html, /localStorage|sessionStorage|indexedDB/);
   assert.doesNotMatch(app, /foreignObject|<image|xlink:href|<use\b|<animate|<set\b|<a\b/);
   // 纹理 pattern id 是代码常量（上游字符串不进属性）
   assert.match(app, /const PATTERN_STRIPE_ID = 'glm-quota-pattern-stripe';/);
@@ -357,7 +400,35 @@ test('T1（02 §13）多标签布局静态：tablist / tab ×2 / tabpanel ×2、
   assert.match(app, /els\.tabBar\.addEventListener\('click'/); // #tab-bar 上委托
   assert.match(app, /els\.tabBar\.addEventListener\('keydown'/);
   assert.match(app, /event\.key !== 'ArrowRight' && event\.key !== 'ArrowLeft'/);
-  assert.doesNotMatch(app, /event\.key\s*[!=]==\s*'(ArrowDown|ArrowUp|Home|End)'/); // 仅两项：不实现 Home / End / 上下键
+  // 方向键禁令只约束 #tab-bar 的 keydown 处理块（0.3.0 裁决 3：段控 radiogroup 支持上下键 / Home / End）
+  const tabKeyStart = app.indexOf("els.tabBar.addEventListener('keydown'");
+  const tabKeyBody = app.slice(tabKeyStart, app.indexOf('});', tabKeyStart));
+  assert.ok(tabKeyStart > 0);
+  assert.doesNotMatch(tabKeyBody, /event\.key\s*[!=]==\s*'(ArrowDown|ArrowUp|Home|End)'/);
+  // 段控（0.3.0）：radiogroup / radio 计数与默认态；不与 T1 tablist / tab 计数冲突
+  assert.equal((html.match(/role="radiogroup"/g) || []).length, 2);
+  assert.equal((html.match(/role="radio"/g) || []).length, 8);
+  assert.match(html, /<h2 id="activity-h">活跃度（近 7 天）<\/h2>/);
+  assert.match(html, /<h2 id="detail-h">用量明细（近 3 天）<\/h2>/);
+  for (const [rangeId, def] of [['range-activity', 'last7'], ['range-detail', 'last3']]) {
+    assert.match(html, new RegExp(`<div id="${rangeId}" class="segmented" role="radiogroup" aria-label="${rangeId === 'range-activity' ? '活跃度时间范围' : '用量明细时间范围'}">`));
+    const start = html.indexOf(`id="${rangeId}"`);
+    const block = html.slice(start, html.indexOf('</div>', start));
+    assert.equal((block.match(/class="seg"/g) || []).length, 4);
+    assert.match(block, new RegExp(`data-range="${def}" aria-checked="true" tabindex="0"`));
+    assert.equal((block.match(/aria-checked="false" tabindex="-1"/g) || []).length, 3);
+  }
+  for (const id of ['custom-activity', 'custom-detail']) {
+    const start = html.indexOf(`id="${id}"`);
+    const block = html.slice(start, html.indexOf('</div>\n              <p ', start));
+    assert.match(html, new RegExp(`id="${id}" class="range-custom" hidden`));
+    assert.equal((block.match(/type="date"/g) || []).length, 2);
+    assert.match(block, /class="btn range-apply" type="button">应用<\/button>/);
+  }
+  for (const id of ['range-activity-hint', 'range-detail-hint']) must(html, `id="${id}" class="range-hint" role="status" hidden`);
+  assert.match(app, /function syncRangeControls\(block\)/);
+  assert.match(app, /const RANGE_INVALID_HINT = '日期范围无效，已恢复默认范围';/);
+  assert.match(app, /const GRANT_TYPE_LABELS = Object\.freeze\(\{ GLOBAL: '通用' \}\);/);
   assert.match(app, /function inHiddenTabpanel\(node\)/); // 焦点归位守卫
   assert.doesNotMatch(app, /\.closest\(/); // 沿 parentNode 上溯，不用 closest
   assert.match(app, /tabButton\(state\.activeTab\)\?\.focus\(\)/);
@@ -418,10 +489,12 @@ test('T1b（03 §13.7 裁决）静态：PEAK 纹理覆盖层无任何 CSS fill �
   assert.match(app, /const AXIS_BAND = 16;/);
   assert.match(app, /const PEAK_LABEL_BAND = 16;/);
   assert.match(app, /const AXIS_LABEL_BASELINE_OFFSET = 5;/);
-  assert.equal((app.match(/baselineNode\(/g) || []).length, 4); // 定义 + 每日 / 迷你 / 趋势三张图各一
-  assert.equal((app.match(/chartLabelAnchor\(/g) || []).length, 4); // 格式化函数在页面侧的引用：导入 + 三张图（峰值标注经 peakLabelPlacement）
+  assert.equal((app.match(/baselineNode\(/g) || []).length, 3); // 定义 + 合并图 / 趋势图各一（0.3.0 迷你图已并入合并图）
+  assert.equal((app.match(/chartLabelAnchor\(/g) || []).length, 3); // 峰值定位定义 + 合并图 / 趋势图各一
   assert.match(app, /function peakLabelPlacement\(index, slotCount, centerPercent, barTop\)/);
-  assert.match(app, /barGeometry\(slot\.tokens, max, CHART_HEIGHT, PEAK_LABEL_BAND\)/); // 每日图顶部预留峰值标注带
+  assert.match(app, /barGeometry\(tokensValue, maxTokens, CHART_HEIGHT, PEAK_LABEL_BAND\)/); // 合并图 Tokens 柱顶部预留峰值标注带
+  assert.match(app, /function activityChart\(series\)/);
+  assert.doesNotMatch(app, /dailyChart|mcpMiniChart/); // 两张旧图已由合并图替代
   assert.match(css, /\.chart-scroll svg \.chart-baseline\s*\{[^}]*stroke:\s*var\(--color-chart-axis\)[^}]*stroke-width:\s*1/);
   // ③ 指标井提示行分隔：只用既有 token，无颜色字面量
   const item = ruleOf('.stat-well .stat-hint-item');

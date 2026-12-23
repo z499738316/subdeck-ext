@@ -63,8 +63,10 @@ export function createClock(startMs = Date.UTC(2026, 11, 22, 8, 0, 0)) {
  *     modelUsage:{ periodTypes, xTime, totalUsage:{totalTokens}, modelDataList:[{ ..., totalTokensUsage:[按桶] }] } }。
  *     **按真实形状（0.2.1 / DEF-1，生产实测 2026-12-23）**：modelUsage 顶层**没有** totalTokensUsage 按桶合计数组
  *     （0.2.0 夹具曾合成该键，掩盖了趋势图不渲染的缺陷）；按桶合计只存在于 modelDataList 各条目（插件按同下标求和）；
- *     顶层只有 totalUsage:{totalTokens} 标量，并有 xTime（字符串数组，与桶序号对应，插件不消费）。趋势桶「顶层键」
- *     兼容形态只在显式用例中传入。
+ *     顶层只有 totalUsage:{totalTokens} 标量，并有 xTime（字符串数组，与桶序号对应；0.3.0 R-031：插件只读其长度作为
+ *     periodTypes 缺失时的桶数回退，不解析字符串）。**真实 DAY 形态（近 7 天窗口，0.3.0 04 实测）顶层无 periodTypes**
+ *     （仅 modelDataList / modelSummaryList / totalUsage / xTime），夹具见 usage-detail.test.mjs 的 dayRealShape。
+ *     趋势桶「顶层键」兼容形态只在显式用例中传入。
  *     比率口径（04-test 真实只读验证，返工 R1）：cacheHitRate / offPeakUsageRate 的 value 与全部 4 项 trend
  *     均为 **0–1 量纲的数字字符串**（如 '0.9768' / '-0.1062'，trend 可为负、无 % 无单位）；插件归一为 0–100 后下发页面。
  *     默认 fixture 即真实形状；0–100 兼容形状（'87.4' / '+12.3%'）仅在 compat 用例中显式传入。

@@ -243,3 +243,34 @@ export function formatPeakLabel(max) {
   if (!Number.isFinite(max) || max <= 0) return null;
   return `最高 ${formatCompact(max)}`;
 }
+
+/* ==================== 0.3.0 统计维度：自选日期预校验（纯函数，不读浏览器本地时区） ==================== */
+
+/** 'YYYY-MM-DD' → 日历日序号（UTC 毫秒）；形状不符 / 非真实日历日（如 2026-02-30）→ null。 */
+function rangeDayIndex(dateStr) {
+  if (typeof dateStr !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return null;
+  const [year, month, day] = dateStr.split('-').map(Number);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  const ms = Date.UTC(year, month - 1, day);
+  const back = new Date(ms);
+  if (back.getUTCFullYear() !== year || back.getUTCMonth() !== month - 1 || back.getUTCDate() !== day) return null;
+  return ms;
+}
+
+/**
+ * 自选日期页面预校验（0.3.0，02 §20.3）：from / to 必须匹配 YYYY-MM-DD 且为真实日历日、from ≤ to、
+ * to − from + 1 ≤ 90（UTC 毫秒差）；minDate / maxDate 为合法 YYYY-MM-DD 时才生效（缺失时不阻断，
+ * 直接发请求由后端钳制并靠 summary.ranges.fallback 回显）。返回 true（合法）/ false（非法）。
+ */
+export function validateRangeInput(from, to, minDate, maxDate) {
+  const fromMs = rangeDayIndex(from);
+  const toMs = rangeDayIndex(to);
+  if (fromMs === null || toMs === null) return false;
+  if (fromMs > toMs) return false;
+  if ((toMs - fromMs) / 86_400_000 + 1 > 90) return false;
+  const minMs = rangeDayIndex(minDate);
+  if (minMs !== null && fromMs < minMs) return false;
+  const maxMs = rangeDayIndex(maxDate);
+  if (maxMs !== null && toMs > maxMs) return false;
+  return true;
+}

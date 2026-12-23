@@ -368,12 +368,12 @@ function inside(page, id, ancestorId) {
   return false;
 }
 
-/** 30 槽每日序列（窗口 30 天：起点日 → 今天；缺失日已由后端补 0）。 */
-function dailySeries(endMs, overrides = []) {
+/** 每日序列（默认 7 槽 = 0.3.0 默认近 7 天；缺失日已由后端补 0）。 */
+function dailySeries(endMs, days = 7, overrides = []) {
   const byDate = new Map(overrides.map((slot) => [slot.date, slot]));
   const series = [];
   const pad = (value) => String(value).padStart(2, '0');
-  for (let i = 29; i >= 0; i -= 1) {
+  for (let i = days - 1; i >= 0; i -= 1) {
     const at = endMs - i * 86_400_000;
     const date = new Date(at);
     const key = `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
@@ -385,8 +385,10 @@ function dailySeries(endMs, overrides = []) {
 
 function okSummary(overrides = {}) {
   const now = overrides.__now ?? Date.now();
-  const start30 = now - 29 * 86_400_000;
+  const start7 = now - 6 * 86_400_000;
   const start3 = now - 2 * 86_400_000;
+  const minDateKey = todayKey(now - 89 * 86_400_000);
+  const maxDateKey = todayKey(now);
   return {
     ok: true,
     throttled: false,
@@ -400,8 +402,13 @@ function okSummary(overrides = {}) {
       level: 'Pro',
       expiry: { available: false, message: '智谱用量接口未提供订阅到期时间，请以智谱控制台为准' },
       windows: {
-        activity: { start: start30, end: now },
+        activity: { start: start7, end: now },
         detail: { start: start3, end: now },
+      },
+      // 0.3.0 生效档位回显（页面唯一事实源；默认：活跃度近 7 天 / 明细近 3 天）
+      ranges: {
+        activity: { preset: 'last7', from: todayKey(start7), to: maxDateKey, defaultFrom: todayKey(start7), defaultTo: maxDateKey, minDate: minDateKey, maxDate: maxDateKey },
+        detail: { preset: 'last3', from: todayKey(start3), to: maxDateKey, defaultFrom: todayKey(start3), defaultTo: maxDateKey, minDate: minDateKey, maxDate: maxDateKey },
       },
       updatedAt: now,
       blocks: {
@@ -447,9 +454,9 @@ function okSummary(overrides = {}) {
             currentStreakDays: 3,
             longestStreakDays: 7,
           },
-          series: dailySeries(now, [
+          series: dailySeries(now, 7, [
             { date: todayKey(now), tokens: 456_789_012, mcpCalls: 12 },
-            { date: todayKey(start30), tokens: 1_111_111, mcpCalls: 3 },
+            { date: todayKey(start7), tokens: 1_111_111, mcpCalls: 3 },
           ]),
         },
         detailModel: {
@@ -588,22 +595,29 @@ test('页面运行时：空态（未配置）→ 不请求出站；成功态渲�
   assert.equal(weekBtn.disabled, true);
   assert.equal(weekBtn.getAttribute('aria-describedby'), 'reset-reason-week');
   assert.match(page.doc.getElementById('reset-reason-week').innerText, /暂无可用重置卡/);
-  // 到期条 + 活跃度 4 井 + 每日图 + MCP 迷你图 + 查看数据
+  // 到期条 + 活跃度 4 井 + 合并图（每日用量：Tokens 柱 + MCP 点线）+ 查看数据
   assert.match(page.text('expiry-notice'), /^智谱用量接口未提供订阅到期时间，请以智谱控制台为准$/);
-  assert.match(page.text('panel-activity'), /活跃度（近 30 天）/);
+  assert.match(page.text('panel-activity'), /活跃度（近 7 天）/);
   assert.match(page.text('activity-window'), /^\d{2}-\d{2} \d{2}:\d{2} – \d{2}-\d{2} \d{2}:\d{2}$/);
   assert.match(page.text('activity-body'), /累计 Tokens/);
   assert.match(page.text('activity-body'), /1\.23B/); // 紧凑写法
   assert.match(page.text('activity-body'), /1,234,567,890/); // 完整值提示行
   assert.match(page.text('activity-body'), /27\.4 小时/);
   assert.match(page.text('activity-body'), /当前 3 天 \/ 最长 7 天/);
+  assert.match(page.text('activity-body'), /每日用量/);
   assert.match(page.text('activity-body'), /每日 Tokens/);
   assert.match(page.text('activity-body'), /MCP 调用/);
   assert.match(page.text('activity-body'), /最高 456\.8M/);
-  assert.match(page.text('activity-body'), /查看数据（30）/);
+  assert.match(page.text('activity-body'), /查看数据（7）/);
   const activitySvgs = page.doc.getElementById('activity-body').queryAll((el) => el.tagName === 'SVG');
-  assert.equal(activitySvgs.length, 2); // 每日图 + MCP 迷你图
-  assert.equal(page.doc.getElementById('activity-body').queryAll((el) => el.tagName === 'RECT').length, 60); // 30+30 柱（T1b：每日图不再内嵌未引用的 <pattern> 刮色条）
+  assert.equal(activitySvgs.length, 1); // 0.3.0：两张旧图合并为一张 SVG（Tokens 柱 + MCP 点线）
+  const actCls = (el) => (el.getAttribute('class') || '').split(/\s+/);
+  const actSvg = activitySvgs[0];
+  assert.equal(actSvg.queryAll((el) => actCls(el).includes('bar')).length, 7); // 7 槽 Tokens 柱
+  assert.equal(actSvg.queryAll((el) => actCls(el).includes('mcp-dot')).length, 7); // 7 个 MCP 圆点（maxMcp = 12 > 0）
+  assert.equal(actSvg.queryAll((el) => actCls(el).includes('mcp-line')).length, 6); // 折线 = N − 1
+  assert.equal(actSvg.queryAll((el) => el.tagName === 'RECT').length, 7); // 仅列 Tokens 柱（无迷你图柱）
+  assert.match(actSvg.queryAll((el) => el.tagName === 'TITLE').map((el) => el.textContent).join('|'), /每日 Tokens .*MCP 调用/); // 每槽 <title> 文本等价物
   // 明细：4 井 + 按模型 + MCP 分布 + 分桶趋势 + 峰谷说明
   assert.match(page.text('panel-detail'), /用量明细（近 3 天）/);
   assert.match(page.text('detail-body'), /合计 Tokens/);
@@ -823,8 +837,9 @@ test('页面运行时（T-55/T-58）：确认使用 → 恰 1 次写请求、提
       confirmCount += 1;
       assert.equal(init.method, 'POST');
       const body = JSON.parse(init.body);
-      assert.deepEqual(Object.keys(body), ['resetType']); // 裁决 1：页面仅传 resetType
+      assert.deepEqual(Object.keys(body).sort(), ['recordId', 'resetType']); // 0.3.0 / AC-25：{ resetType, recordId }
       assert.equal(body.resetType, 'FIVE_HOUR');
+      assert.equal(body.recordId, 990001); // = fixture 该组 card（cards[0]，最早过期）的 recordId
       await gate; // 在途：第二个确认进入不了
       return { status: 200, body: { ok: true, result: 'success', message: '已使用 1 张5 小时重置卡，额度已回满，稍后自动刷新', updatedAt: page.now(), summary: okSummary({ __now: page.now() }).summary } };
     }
@@ -1085,7 +1100,7 @@ test('页面运行时（T1 / 02 §13.2–13.5）：默认「额度」；点击�
   assert.match(page.text('quota-grid'), /87\.3/);
   assert.match(page.text('reset-section'), /5 小时重置卡/);
   assert.match(page.text('expiry-notice'), /智谱用量接口未提供订阅到期时间/);
-  assert.match(page.text('panel-activity'), /活跃度（近 30 天）/);
+  assert.match(page.text('panel-activity'), /活跃度（近 7 天）/);
   assert.match(page.text('panel-detail'), /用量明细（近 3 天）/);
   // 面板归属：额度 = 套餐额度 + 重置卡 + 到期条 + 脚注；统计 = 活跃度 + 用量明细（含峰谷说明条）；弹窗仍在 main 之外
   for (const id of ['quota-h', 'reset-section', 'expiry-notice']) assert.equal(inside(page, id, 'tabpanel-quota'), true, `${id} 应在额度面板`);
@@ -1286,7 +1301,7 @@ test('页面运行时（T1 / 02 §13.4）：确认弹窗打开或提交中时点
 
 /* ==================== T1b 抛光（03 §13.7 裁决）：PEAK 纹理可见、图表标签不裁不压柱、指标井提示行分隔 ==================== */
 
-test('页面运行时（T1b / AC-14-2）：PEAK 纹理覆盖层存在且不被 .bar 类覆盖、文档内仅一个 pattern；柱区留出标签带与基线；首末标签贴边；峰值标注不压柱', async () => {
+test('页面运行时（T1b / AC-14-2 / AC-29）：PEAK 纹理覆盖层存在且不被 .bar 类覆盖、文档内仅一个 pattern；合并图柱区留出标签带与基线；首末标签贴边；峰值标注不压柱；MCP 点线在柱之上', async () => {
   const page = loadPage();
   page.setResponder(async () => okSummary());
   await page.handshake();
@@ -1299,17 +1314,19 @@ test('页面运行时（T1b / AC-14-2）：PEAK 纹理覆盖层存在且不被 .
     for (let cur = node; cur; cur = cur.parentNode) if (cur === ancestor) return true;
     return false;
   };
-  const [dailySvg, miniSvg] = svgOf('activity-body');
+  // 0.3.0：activity-body 只有一张合并 SVG（Tokens 柱 + MCP 点线）；趋势图仍一张
+  const [mergedSvg] = svgOf('activity-body');
   const [trendSvg] = svgOf('detail-trend');
+  assert.equal(svgOf('activity-body').length, 1);
   const HEIGHT = 144;
   const AXIS_BAND = 16;
 
-  // ① PEAK 纹理：文档内恰一个 <pattern>（id 为代码常量），定义在趋势图 SVG 内；每日图不再内嵌未引用的同 id pattern
+  // ① PEAK 纹理：文档内恰一个 <pattern>（id 为代码常量），定义在趋势图 SVG 内；合并图不内嵌 pattern
   const patterns = doc.body.queryAll((el) => el.tagName === 'PATTERN');
   assert.equal(patterns.length, 1);
   assert.equal(patterns[0].id, 'glm-quota-pattern-stripe');
   assert.equal(ancestryHas(patterns[0], trendSvg), true);
-  assert.equal(dailySvg.queryAll((el) => el.tagName === 'PATTERN').length, 0);
+  assert.equal(mergedSvg.queryAll((el) => el.tagName === 'PATTERN').length, 0);
   // fixture：4 桶，periodTypes = OFF_PEAK / PEAK / OFF_PEAK / WEIRD → 恰一个高峰桶
   const overlays = byClass(trendSvg, 'bar-peak-pattern');
   assert.equal(overlays.length, 1);
@@ -1321,16 +1338,16 @@ test('页面运行时（T1b / AC-14-2）：PEAK 纹理覆盖层存在且不被 .
   for (const attr of ['x', 'y', 'width', 'height']) {
     assert.equal(overlays[0].getAttribute(attr), trendBars[1].getAttribute(attr), `覆盖层 ${attr} 应与 PEAK 桶一致`);
   }
-  assert.equal(byClass(dailySvg, 'bar-peak-pattern').length, 0);
+  assert.equal(byClass(mergedSvg, 'bar-peak-pattern').length, 0);
 
   // ② 标签带与基线：每张图恰一条基线，位于柱区与标签带之间（y = 高 − 标签带 − 0.5）；柱底不越过基线
-  for (const [svg, height] of [[dailySvg, HEIGHT], [miniSvg, 40], [trendSvg, HEIGHT]]) {
+  for (const [svg, height] of [[mergedSvg, HEIGHT], [trendSvg, HEIGHT]]) {
     const baselines = byClass(svg, 'chart-baseline');
     assert.equal(baselines.length, 1);
     assert.equal(baselines[0].tagName, 'LINE');
     assert.equal(Number(baselines[0].getAttribute('y1')), height - AXIS_BAND - 0.5);
     assert.equal(baselines[0].getAttribute('y2'), baselines[0].getAttribute('y1'));
-    for (const bar of [...byClass(svg, 'bar'), ...byClass(svg, 'bar-mcp')]) {
+    for (const bar of byClass(svg, 'bar')) {
       assert.ok(Number(bar.getAttribute('y')) + Number(bar.getAttribute('height')) <= height - AXIS_BAND - 1, '柱底应在基线上方');
     }
     // 轴标签整行落在标签带内（基线 = 高 − 5，其下仍有 descent）：不压柱
@@ -1341,21 +1358,37 @@ test('页面运行时（T1b / AC-14-2）：PEAK 纹理覆盖层存在且不被 .
       assert.ok(Number(label.getAttribute('y')) - 12 >= height - AXIS_BAND - 1, '轴标签应在基线下方');
     }
   }
-
-  // ③ 首末标签贴边：首槽 start @0%；每日图峰值标注（末槽）end @100% 且落在顶部标注带内、不压柱
-  const firstAxisOf = (svg) => byClass(svg, 'axis')[0];
-  for (const svg of [dailySvg, miniSvg, trendSvg]) {
-    assert.equal(firstAxisOf(svg).getAttribute('text-anchor'), 'start');
-    assert.equal(firstAxisOf(svg).getAttribute('x'), '0%');
+  // MCP 圆点全部落在绘图区内（基线上方、顶部标注带之下），折线在圆点之下绘制（文档顺序：先 line 后 circle）
+  const dots = byClass(mergedSvg, 'mcp-dot');
+  const mcpLines = byClass(mergedSvg, 'mcp-line');
+  assert.equal(dots.length, 7);
+  assert.equal(mcpLines.length, 6);
+  for (const dot of dots) {
+    assert.ok(Number.isFinite(Number(dot.getAttribute('cy'))));
+    assert.ok(Number(dot.getAttribute('cy')) <= HEIGHT - AXIS_BAND && Number(dot.getAttribute('cy')) >= 16);
+    assert.match(dot.getAttribute('cx'), /^\d+(\.\d+)?%$/);
   }
-  const peakLabels = byClass(dailySvg, 'bar-label');
+  const mergedChildren = mergedSvg.children;
+  const firstLineIndex = mergedChildren.findIndex((child) => hasClass(child, 'mcp-line'));
+  const firstDotIndex = mergedChildren.findIndex((child) => hasClass(child, 'mcp-dot'));
+  assert.ok(firstLineIndex > 0 && firstDotIndex > firstLineIndex, '绘制顺序：折线在圆点之前（点线压在柱上）');
+
+  // ③ 首末标签贴边：首槽 start @0%；峰值标注（末槽）end @100% 且落在顶部标注带内、不压柱
+  for (const svg of [mergedSvg, trendSvg]) {
+    assert.equal(byClass(svg, 'axis')[0].getAttribute('text-anchor'), 'start');
+    assert.equal(byClass(svg, 'axis')[0].getAttribute('x'), '0%');
+  }
+  const peakLabels = byClass(mergedSvg, 'bar-label');
   assert.equal(peakLabels.length, 1);
   assert.equal(peakLabels[0].getAttribute('text-anchor'), 'end');
   assert.equal(peakLabels[0].getAttribute('x'), '100%');
   assert.ok(Number(peakLabels[0].getAttribute('y')) < 16, '峰值标注应在顶部标注带内');
-  for (const bar of byClass(dailySvg, 'bar')) assert.ok(Number(bar.getAttribute('y')) >= 16, '每日图柱顶不得进入标注带');
-  // 居中槽仍为 middle（不在两端）
-  assert.equal(byClass(dailySvg, 'axis')[1].getAttribute('text-anchor'), 'middle');
+  for (const bar of byClass(mergedSvg, 'bar')) assert.ok(Number(bar.getAttribute('y')) >= 16, '合并图柱顶不得进入标注带');
+  // 7 槽时轴标签为下标 0 / 5：末标签（倒数第二槽）贴右
+  const axis7 = byClass(mergedSvg, 'axis');
+  assert.equal(axis7.length, 2);
+  assert.equal(axis7[1].getAttribute('text-anchor'), 'end');
+  assert.equal(axis7[1].getAttribute('x'), '100%');
 
   // ④ 49 桶（真实只读验证观测到的分桶数）：末桶恰是最后一个被标注的桶 → end @100%；高峰桶各有一层纹理
   const start3 = page.now() - 2 * 86_400_000;
@@ -1439,3 +1472,933 @@ test('页面运行时（0.2.1 / AC-21 / AC-22）：真实形状（modelUsage 无
   const typeCells = table.queryAll((el) => el.tagName === 'TD').filter((cell) => cell.textContent === '高峰' || cell.textContent === '非高峰');
   assert.deepEqual(typeCells.map((cell) => cell.textContent), ['非高峰', '高峰', '非高峰', '非高峰']);
 });
+
+/* ==================== 0.3.0 增量：重置卡自选 / 统计维度 / 合并图 / 当日档 / 键盘（AC-24～AC-30 / AC-33） ==================== */
+
+const RANGE_LABEL_BY_PRESET = Object.freeze({
+  day: '当日', last7: '近 7 天', last30: '近 30 天', last3: '近 3 天', custom: '自选日期',
+});
+const RANGE_DAYS_BY_PRESET = Object.freeze({ day: 1, last3: 3, last7: 7, last30: 30 });
+
+/** 段控按钮列表（#range-{block} 的直接子按钮）。 */
+function segsOf(page, block) {
+  return page.doc.getElementById(`range-${block}`).queryAll((el) => clsOf(el).includes('seg'));
+}
+function segOf(page, block, preset) {
+  return segsOf(page, block).find((el) => el.getAttribute('data-range') === preset);
+}
+function clickSeg(page, block, preset) {
+  const seg = segOf(page, block, preset);
+  seg.dispatch('click', { target: seg });
+  return seg;
+}
+function pressKeyOn(page, block, preset, key) {
+  const seg = segOf(page, block, preset);
+  let prevented = false;
+  seg.dispatch('keydown', { key, target: seg, preventDefault: () => { prevented = true; } });
+  return { seg, prevented };
+}
+/** HTML 元素 class 经 className，SVG 经 setAttribute('class')（桩语义）。 */
+function clsOf(el) {
+  return String(el.className || el.getAttribute('class') || '').split(/\s+/).filter(Boolean);
+}
+/** 按请求体里的 ranges 构造下一轮 summary（模拟后端生效档 + 窗口）。 */
+function applyRangeToSummary(next, block, reqRange) {
+  const now = next.summary.updatedAt;
+  const range = next.summary.ranges[block];
+  const preset = reqRange.preset;
+  range.preset = preset;
+  if (preset === 'custom') {
+    range.from = reqRange.from;
+    range.to = reqRange.to;
+  } else {
+    const days = RANGE_DAYS_BY_PRESET[preset] || 1;
+    range.from = todayKey(now - (days - 1) * 86_400_000);
+    range.to = todayKey(now);
+  }
+  next.summary.windows[block] = { start: now - 86_400_000, end: now };
+}
+/** 响应函数：/refresh 带 ranges 时按请求更新 summary；无 body 时返回默认 summary。 */
+function rangedResponder({ onRefresh } = {}) {
+  return async (url, init) => {
+    if (!String(url).endsWith('/refresh')) return okSummary();
+    const payload = init?.body ? JSON.parse(init.body) : null;
+    const next = okSummary();
+    if (payload?.ranges) {
+      if (payload.ranges.activity) applyRangeToSummary(next, 'activity', payload.ranges.activity);
+      if (payload.ranges.detail) applyRangeToSummary(next, 'detail', payload.ranges.detail);
+    }
+    if (onRefresh) onRefresh(payload, next);
+    return next;
+  };
+}
+async function loadWithSummary(body) {
+  const page = loadPage();
+  page.setResponder(async () => body);
+  await page.handshake();
+  return page;
+}
+
+test('页面运行时（0.3.0 / AC-24）：≥2 张可用卡渲染原生 radio 列表（默认最早 + 有效期至 + 通用 + 即将过期）；1 张 / 0 张 / intl 不渲染；recordId 不进文本', async () => {
+  const cardOf = (recordId, expireText, extra = {}) => ({ recordId, grantType: 'GLOBAL', expireText, expiringSoon: false, ...extra });
+  const resetOf = (cards, supported = true, weekCards = []) => {
+    const groupOf = (resetType, def, list) => ({
+      resetType, window: def.window, label: def.label, available: list.length,
+      nextExpire: list.length ? { text: list[0].expireText, raw: '2026-12-23 12:00:00', expiringSoon: list[0].expiringSoon } : null,
+      lastUsedText: null,
+      card: list.length ? { recordId: list[0].recordId, grantType: list[0].grantType, expireText: list[0].expireText } : null,
+      cards: list,
+      use: list.length ? { enabled: true, reason: null } : { enabled: false, reason: '暂无可用重置卡' },
+    });
+    return { state: 'ok', updatedAt: Date.now(), supported, groups: [
+      groupOf('FIVE_HOUR', { window: '5h', label: '5 小时重置卡' }, cards),
+      groupOf('WEEK', { window: 'week', label: '周重置卡' }, weekCards),
+    ] };
+  };
+  const three = [
+    cardOf(990001, '12-23 12:00', { expiringSoon: true }),
+    cardOf(990002, '12-28 12:00'),
+    cardOf(990003, '12-30 12:00', { grantType: 'OTHER' }),
+  ];
+  const body = okSummary();
+  body.summary.blocks.reset = resetOf(three, true, [cardOf(990010, '01-15 23:59')]);
+  const page = await loadWithSummary(body);
+  const resetGrid = page.doc.getElementById('reset-grid');
+  const radios = resetGrid.queryAll((el) => el.tagName === 'INPUT' && el.getAttribute('type') === 'radio');
+  assert.equal(radios.length, 3); // 仅 5 小时组 3 张；周组 1 张不渲染列表
+  // fieldset / legend / id / name / value / checked
+  const fieldset = resetGrid.queryAll((el) => el.tagName === 'FIELDSET' && clsOf(el).includes('reset-choices'));
+  assert.equal(fieldset.length, 1);
+  assert.equal(fieldset[0].getAttribute('id'), 'reset-choices-FIVE_HOUR');
+  const legend = fieldset[0].queryAll((el) => el.tagName === 'LEGEND')[0];
+  assert.equal(legend.innerText, '选择5 小时重置卡');
+  assert.equal(clsOf(legend).includes('sr-only'), true);
+  assert.equal(resetGrid.queryAll((el) => el.tagName === 'LEGEND').some((el) => el.innerText === '选择周重置卡'), false);
+  radios.forEach((radio, index) => {
+    assert.equal(radio.getAttribute('id'), `reset-choice-FIVE_HOUR-${index}`);
+    assert.equal(radio.getAttribute('name'), 'reset-choice-FIVE_HOUR');
+    assert.equal(radio.getAttribute('value'), String(three[index].recordId));
+    assert.equal(radio.getAttribute('checked'), index === 0 ? '' : null); // 默认最早过期（cards[0]）
+  });
+  // label 文本：有效期至 + 通用 + 即将过期（仅第一张）
+  const labels = fieldset[0].queryAll((el) => el.tagName === 'LABEL');
+  assert.equal(labels.length, 3);
+  assert.equal(labels[0].getAttribute('for'), 'reset-choice-FIVE_HOUR-0');
+  assert.match(labels[0].innerText.replace(/\s+/g, ' '), /有效期至 12-23 12:00 通用 即将过期/);
+  assert.match(labels[1].innerText.replace(/\s+/g, ' '), /有效期至 12-28 12:00 通用/);
+  assert.doesNotMatch(labels[1].innerText, /即将过期/);
+  assert.match(labels[2].innerText, /有效期至 12-30 12:00/);
+  assert.doesNotMatch(labels[2].innerText, /通用/); // 未知 grantType 不渲染类型标签
+  // recordId 不进入任何文本节点（仅 radio value 属性与内存态）
+  const gridText = resetGrid.innerText.replace(/\s+/g, ' ');
+  for (const recordId of [990001, 990002, 990003, 990010]) {
+    assert.equal(gridText.includes(String(recordId)), false, `recordId ${recordId} 不应出现在文本中`);
+  }
+  // 1 张 / 0 张不渲染列表
+  const oneBody = okSummary();
+  oneBody.summary.blocks.reset = resetOf([cardOf(990001, '12-23 12:00')], true, []);
+  const onePage = await loadWithSummary(oneBody);
+  assert.equal(onePage.doc.getElementById('reset-grid').queryAll((el) => el.tagName === 'INPUT' && el.getAttribute('type') === 'radio').length, 0);
+  assert.equal(onePage.doc.getElementById('reset-grid').queryAll((el) => el.tagName === 'FIELDSET').length, 0);
+  assert.match(onePage.text('reset-grid'), /1\s+张可用/);
+  const zeroBody = okSummary();
+  zeroBody.summary.blocks.reset = resetOf([], true, []);
+  const zeroPage = await loadWithSummary(zeroBody);
+  assert.equal(zeroPage.doc.getElementById('reset-grid').queryAll((el) => el.tagName === 'INPUT').length, 0);
+  assert.match(zeroPage.text('reset-grid'), /0\s+张可用/);
+  assert.match(zeroPage.text('reset-grid'), /暂无可用重置卡/);
+  // intl：即使 ≥2 张也不渲染列表与按钮
+  const intlBody = okSummary();
+  intlBody.summary.blocks.reset = resetOf(three, false, []);
+  const intlPage = await loadWithSummary(intlBody);
+  assert.equal(intlPage.doc.getElementById('reset-grid').queryAll((el) => el.tagName === 'INPUT').length, 0);
+  assert.equal(intlPage.doc.getElementById('reset-grid').queryAll((el) => el.tagName === 'BUTTON').length, 0); // 无「使用重置卡」按钮（intl 只读）
+  assert.equal(intlPage.text('reset-grid').includes('使用重置卡'), false);
+  assert.equal(intlPage.visible('reset-intl'), true);
+});
+
+test('页面运行时（0.3.0 / AC-25）：点选另一张卡零出站、不改按钮可用性；弹窗正文取所选卡；确认 body { resetType, recordId: 所选 }', async () => {
+  const body = okSummary();
+  const five = body.summary.blocks.reset.groups[0];
+  const cards = [
+    { recordId: 990001, grantType: 'GLOBAL', expireText: '12-23 12:00', expiringSoon: true },
+    { recordId: 990002, grantType: 'GLOBAL', expireText: '12-28 12:00', expiringSoon: false },
+  ];
+  five.available = 2;
+  five.cards = cards;
+  five.card = { recordId: 990001, grantType: 'GLOBAL', expireText: '12-23 12:00' };
+  five.nextExpire = { text: '12-23 12:00', raw: '2026-12-23 12:00:00', expiringSoon: true };
+  const resetBodies = [];
+  const page = loadPage();
+  page.setResponder(async (url, init) => {
+    if (String(url).endsWith('/reset-use')) {
+      resetBodies.push(JSON.parse(init.body));
+      return { ok: true, result: 'success', message: '已使用 1 张5 小时重置卡，额度已回满，稍后自动刷新' };
+    }
+    return body;
+  });
+  await page.handshake();
+  const fetchBefore = page.fetchCalls.length;
+  const radios = page.doc.getElementById('reset-grid').queryAll((el) => el.tagName === 'INPUT' && el.getAttribute('type') === 'radio');
+  assert.equal(radios.length, 2);
+  const second = radios[1];
+  second.dispatch('change', { target: second });
+  assert.equal(page.api.state.resetSelection.FIVE_HOUR, 990002); // 内存选中更新
+  assert.equal(page.fetchCalls.length, fetchBefore); // 零出站
+  assert.equal(page.doc.getElementById('btn-use-5h').disabled, false); // 按钮可用性不变
+  // 打开弹窗：正文有效期取所选卡（而非最早过期卡）
+  page.doc.getElementById('btn-use-5h').dispatch('click');
+  await page.flush();
+  assert.equal(page.doc.getElementById('use-dialog').open, true);
+  const desc = page.doc.getElementById('use-dialog-desc').innerText;
+  assert.match(desc, /有效期至 12-28 12:00/);
+  assert.doesNotMatch(desc, /有效期至 12-23 12:00/);
+  assert.equal(page.doc.getElementById('use-dialog-title').innerText, '使用5 小时重置卡？');
+  // 确认：写请求 body = { resetType, recordId: 所选 }
+  page.doc.getElementById('btn-use-confirm').dispatch('click');
+  await page.flush(10);
+  assert.equal(resetBodies.length, 1);
+  assert.deepEqual(resetBodies[0], { resetType: 'FIVE_HOUR', recordId: 990002 });
+  assert.equal(page.doc.getElementById('use-dialog').open, false);
+});
+
+test('页面运行时（0.3.0 / AC-24）：刷新后协调选中（仍在 → 保持；消失 → 回退 cards[0]；清空 → null）并回显 checked', async () => {
+  const makeBody = (cards) => {
+    const body = okSummary();
+    const five = body.summary.blocks.reset.groups[0];
+    five.available = cards.length;
+    five.cards = cards;
+    five.card = cards.length ? { recordId: cards[0].recordId, grantType: 'GLOBAL', expireText: cards[0].expireText } : null;
+    five.use = cards.length ? { enabled: true, reason: null } : { enabled: false, reason: '暂无可用重置卡' };
+    return body;
+  };
+  const cardOf = (recordId, expireText) => ({ recordId, grantType: 'GLOBAL', expireText, expiringSoon: false });
+  let current = makeBody([cardOf(990001, '12-23 12:00'), cardOf(990002, '12-28 12:00')]);
+  const page = loadPage();
+  page.setResponder(async () => current);
+  await page.handshake();
+  const radios = () => page.doc.getElementById('reset-grid').queryAll((el) => el.tagName === 'INPUT' && el.getAttribute('type') === 'radio');
+  const checkedValues = () => radios().filter((el) => el.getAttribute('checked') === '').map((el) => el.getAttribute('value'));
+  // 用户选中第 2 张
+  radios()[1].dispatch('change', { target: radios()[1] });
+  assert.equal(page.api.state.resetSelection.FIVE_HOUR, 990002);
+  // 刷新后仍在（990001 消失）→ 保持 990002
+  current = makeBody([cardOf(990002, '12-28 12:00'), cardOf(990003, '12-30 12:00')]);
+  page.doc.getElementById('btn-refresh').dispatch('click');
+  await page.flush(10);
+  assert.equal(page.api.state.resetSelection.FIVE_HOUR, 990002);
+  assert.deepEqual(checkedValues(), ['990002']);
+  // 刷新后选中卡消失（仅剩 990003 单卡）→ 回退 cards[0]，列表不渲染
+  current = makeBody([cardOf(990003, '12-30 12:00')]);
+  page.doc.getElementById('btn-refresh').dispatch('click');
+  await page.flush(10);
+  assert.equal(page.api.state.resetSelection.FIVE_HOUR, 990003);
+  assert.equal(radios().length, 0);
+  // 刷新后清空 → 选中 null、按钮禁用
+  current = makeBody([]);
+  page.doc.getElementById('btn-refresh').dispatch('click');
+  await page.flush(10);
+  assert.equal(page.api.state.resetSelection.FIVE_HOUR, null);
+  assert.equal(page.doc.getElementById('btn-use-5h').disabled, true);
+  assert.equal(radios().length, 0);
+});
+
+test('页面运行时（0.3.0 / AC-26 / AC-27）：段控默认态与切档——点击活跃度「近 30 天」→ 1 次 POST /refresh body.ranges 仅活跃度；回显标题 / aria / caption / 空态', async () => {
+  const page = loadPage();
+  page.setResponder(rangedResponder());
+  await page.handshake();
+  // 默认选中态：活跃度 last7、明细 last3；roving tabindex
+  const stateOf = (block) => Object.fromEntries(segsOf(page, block).map((el) => [el.getAttribute('data-range'), [el.getAttribute('aria-checked'), el.getAttribute('tabindex')]]));
+  assert.deepEqual(stateOf('activity'), {
+    day: ['false', '-1'], last7: ['true', '0'], last30: ['false', '-1'], custom: ['false', '-1'],
+  });
+  assert.deepEqual(stateOf('detail'), {
+    day: ['false', '-1'], last3: ['true', '0'], last7: ['false', '-1'], custom: ['false', '-1'],
+  });
+  assert.match(page.text('activity-h'), /活跃度（近 7 天）/);
+  assert.match(page.text('detail-h'), /用量明细（近 3 天）/);
+  const fetchBefore = page.fetchCalls.length;
+  clickSeg(page, 'activity', 'last30');
+  await page.flush(10);
+  assert.equal(page.fetchCalls.length, fetchBefore + 1);
+  const req = page.fetchCalls.at(-1);
+  assert.equal(req.url, '/plugin-api/glm-quota/refresh');
+  assert.equal(req.init.method, 'POST');
+  assert.deepEqual(JSON.parse(req.init.body), { ranges: { activity: { preset: 'last30' } } }); // 只含被操作区块
+  // 回显：标题 / 段控 / 图表 aria / 表 caption 全部随生效档
+  assert.match(page.text('activity-h'), /活跃度（近 30 天）/);
+  assert.deepEqual(stateOf('activity'), {
+    day: ['false', '-1'], last7: ['false', '-1'], last30: ['true', '0'], custom: ['false', '-1'],
+  });
+  assert.deepEqual(stateOf('detail'), {
+    day: ['false', '-1'], last3: ['true', '0'], last7: ['false', '-1'], custom: ['false', '-1'],
+  });
+  const chartRegion = page.doc.getElementById('activity-body').queryAll((el) => clsOf(el).includes('chart-scroll'))[0];
+  assert.equal(chartRegion.getAttribute('aria-label'), '近 30 天每日用量与 MCP 调用图');
+  const caption = page.doc.getElementById('activity-body').queryAll((el) => el.tagName === 'CAPTION')[0];
+  assert.equal(caption.innerText, '近 30 天每日用量数据');
+  // 空态标签随档位：活跃度无 summary 且无 series → 「近 30 天暂无用量」
+  const emptyPage = loadPage();
+  emptyPage.setResponder(rangedResponder({ onRefresh: (payload, next) => {
+    if (payload?.ranges?.activity) next.summary.blocks.activity = { state: 'ok', updatedAt: next.summary.updatedAt, summary: null, series: null };
+  } }));
+  await emptyPage.handshake();
+  clickSeg(emptyPage, 'activity', 'last30');
+  await emptyPage.flush(10);
+  assert.equal(emptyPage.visible('activity-empty'), true);
+  assert.equal(emptyPage.text('activity-empty'), '近 30 天暂无用量');
+  assert.match(emptyPage.text('activity-h'), /活跃度（近 30 天）/);
+});
+
+test('页面运行时（0.3.0 / AC-27）：被节流时选择不生效并回显旧生效档 + 节流提示；刷新在途时点档位零新请求 + 提示；完成后清提示', async () => {
+  const page = loadPage();
+  page.setResponder(async (url, init) => {
+    if (!String(url).endsWith('/refresh')) return okSummary();
+    const payload = init?.body ? JSON.parse(init.body) : null;
+    if (!payload) return okSummary(); // 握手首轮
+    return { ...okSummary(), throttled: true, retryAfterSec: 14 }; // 冷却内：返回旧生效档
+  });
+  await page.handshake();
+  const fetchBefore = page.fetchCalls.length;
+  clickSeg(page, 'activity', 'last30');
+  await page.flush(10);
+  assert.equal(page.fetchCalls.length, fetchBefore + 1);
+  // 被节流：选中态回旧生效档（last7），标题不变，提示条为节流轻提示（info）
+  assert.equal(segOf(page, 'activity', 'last7').getAttribute('aria-checked'), 'true');
+  assert.equal(segOf(page, 'activity', 'last30').getAttribute('aria-checked'), 'false');
+  assert.match(page.text('activity-h'), /活跃度（近 7 天）/);
+  assert.equal(page.visible('range-activity-hint'), true);
+  assert.equal(page.text('range-activity-hint'), '刚更新过，请稍后再刷新');
+  assert.equal(clsOf(page.doc.getElementById('range-activity-hint')).includes('info'), true);
+  assert.equal(page.api.state.rangeHint.activity.kind, 'info');
+  assert.equal(page.visible('range-detail-hint'), false); // 另一区块不受影响
+
+  // 在途：第一轮（last30）尚未返回时点「当日」→ 零新请求 + 节流提示（合并在途轮次）
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  page.setResponder(async (url, init) => {
+    if (!String(url).endsWith('/refresh')) return okSummary();
+    const payload = init?.body ? JSON.parse(init.body) : null;
+    if (!payload) return okSummary();
+    await gate;
+    const next = okSummary();
+    if (payload.ranges?.activity) applyRangeToSummary(next, 'activity', payload.ranges.activity);
+    return next;
+  });
+  clickSeg(page, 'activity', 'last30');
+  await page.flush(3); // 让首轮 fetch 发出并被门控挂起
+  assert.equal(page.api.state.refreshing, true);
+  const beforeInFlightClick = page.fetchCalls.length;
+  clickSeg(page, 'activity', 'day'); // 在途点击：不发新请求
+  await page.flush(2);
+  assert.equal(page.fetchCalls.length, beforeInFlightClick);
+  assert.equal(page.text('range-activity-hint'), '刚更新过，请稍后再刷新');
+  assert.equal(clsOf(page.doc.getElementById('range-activity-hint')).includes('info'), true);
+  assert.equal(page.api.state.summary.ranges.activity.preset, 'last7'); // 尚未回显
+  release();
+  await page.flush(12);
+  // 第一轮生效：回显 last30、提示清空
+  assert.match(page.text('activity-h'), /活跃度（近 30 天）/);
+  assert.equal(segOf(page, 'activity', 'last30').getAttribute('aria-checked'), 'true');
+  assert.equal(segOf(page, 'activity', 'day').getAttribute('aria-checked'), 'false'); // 在途点击未生效
+  assert.equal(page.visible('range-activity-hint'), false);
+  assert.equal(page.api.state.rangeHint.activity, null);
+});
+
+test('页面运行时（0.3.0 / AC-28）：自选日期——展开预填零请求、合法应用带 custom、非法四类拦截（默认档零请求 / 非默认档恢复默认并显示 #78）、后端 fallback 显示 #78', async () => {
+  let throttledRecovery = false;
+  let live = okSummary();
+  const page = loadPage();
+  page.setResponder(async (url, init) => {
+    if (!String(url).endsWith('/refresh')) return okSummary();
+    const payload = init?.body ? JSON.parse(init.body) : null;
+    if (!payload) { live = okSummary(); return live; }
+    const r = payload.ranges?.activity;
+    if (r && r.preset === 'last7' && throttledRecovery) return { ...live, throttled: true, retryAfterSec: 14 };
+    live = okSummary();
+    if (r) applyRangeToSummary(live, 'activity', r);
+    if (payload.ranges?.detail) applyRangeToSummary(live, 'detail', payload.ranges.detail);
+    return live;
+  });
+  await page.handshake();
+  const now = page.now();
+  const fetchBefore = page.fetchCalls.length;
+  // 点「自选日期」：展开表单、预填 defaultFrom/defaultTo、聚焦开始日期、零请求
+  clickSeg(page, 'activity', 'custom');
+  await page.flush();
+  assert.equal(page.fetchCalls.length, fetchBefore);
+  assert.equal(page.visible('custom-activity'), true);
+  const fromInput = page.doc.getElementById('range-activity-from');
+  const toInput = page.doc.getElementById('range-activity-to');
+  assert.equal(fromInput.value, todayKey(now - 6 * 86_400_000));
+  assert.equal(toInput.value, todayKey(now));
+  assert.equal(page.doc.activeElement?.id, 'range-activity-from');
+  assert.equal(segOf(page, 'activity', 'last7').getAttribute('aria-checked'), 'true'); // 选中态不变
+  assert.equal(fromInput.getAttribute('min'), todayKey(now - 89 * 86_400_000));
+  assert.equal(fromInput.getAttribute('max'), todayKey(now));
+
+  // 非法（起 > 止）且当前生效为默认档 → 零出站 + 收起表单 + #78
+  fromInput.value = '2026-12-21';
+  toInput.value = '2026-12-20';
+  page.doc.getElementById('btn-range-activity-apply').dispatch('click');
+  await page.flush();
+  assert.equal(page.fetchCalls.length, fetchBefore);
+  assert.equal(page.visible('range-activity-hint'), true);
+  assert.equal(page.text('range-activity-hint'), '日期范围无效，已恢复默认范围');
+  assert.equal(clsOf(page.doc.getElementById('range-activity-hint')).includes('info'), false); // warn 样式
+  assert.equal(page.visible('custom-activity'), false);
+  assert.match(page.text('activity-h'), /活跃度（近 7 天）/);
+
+  // 合法应用：仅带 custom from/to 的 1 次 POST /refresh；回显「自选日期」
+  clickSeg(page, 'activity', 'custom'); // 重新展开（清 #78、预填默认档）
+  assert.equal(page.visible('range-activity-hint'), false);
+  fromInput.value = '2026-12-01';
+  toInput.value = '2026-12-05';
+  page.doc.getElementById('btn-range-activity-apply').dispatch('click');
+  await page.flush(10);
+  assert.equal(page.fetchCalls.length, fetchBefore + 1);
+  assert.deepEqual(JSON.parse(page.fetchCalls.at(-1).init.body), {
+    ranges: { activity: { preset: 'custom', from: '2026-12-01', to: '2026-12-05' } },
+  });
+  assert.match(page.text('activity-h'), /活跃度（自选日期）/);
+  assert.equal(segOf(page, 'activity', 'custom').getAttribute('aria-checked'), 'true');
+  assert.equal(page.visible('custom-activity'), true);
+  assert.equal(page.visible('range-activity-hint'), false);
+  assert.equal(fromInput.value, '2026-12-01'); // 表单输入保留
+  assert.equal(toInput.value, '2026-12-05');
+
+  // 生效为自选（非默认档）时非法应用：收起表单 + #78；恢复默认档请求被节流 → 保留 #78（#78 优先于节流提示）
+  throttledRecovery = true;
+  fromInput.value = '2026-12-21';
+  toInput.value = '2026-12-20';
+  page.doc.getElementById('btn-range-activity-apply').dispatch('click');
+  await page.flush(10);
+  assert.equal(page.fetchCalls.length, fetchBefore + 2);
+  assert.deepEqual(JSON.parse(page.fetchCalls.at(-1).init.body), { ranges: { activity: { preset: 'last7' } } });
+  assert.equal(page.text('range-activity-hint'), '日期范围无效，已恢复默认范围'); // 不被节流提示覆盖
+  assert.match(page.text('activity-h'), /活跃度（自选日期）/); // 被节流：生效档不变
+  assert.equal(segOf(page, 'activity', 'custom').getAttribute('aria-checked'), 'true');
+  throttledRecovery = false;
+
+  // 非法四类（默认档下）均页面拦截：未来 / 91 天 / 不存在日历日 / 空 → 零出站 + #78
+  const badPage = loadPage();
+  badPage.setResponder(rangedResponder());
+  await badPage.handshake();
+  const badFetch = badPage.fetchCalls.length;
+  const badCases = [
+    [todayKey(badPage.now() - 86_400_000), todayKey(badPage.now() + 86_400_000)], // 明天（未来，超 maxDate）
+    [`${todayKey(badPage.now() - 90 * 86_400_000)}`, todayKey(badPage.now())], // 91 天
+    ['2026-02-30', '2026-12-22'], // 不存在日期
+    ['', ''], // 空
+  ];
+  for (const [from, to] of badCases) {
+    clickSeg(badPage, 'activity', 'custom');
+    badPage.doc.getElementById('range-activity-from').value = from;
+    badPage.doc.getElementById('range-activity-to').value = to;
+    badPage.doc.getElementById('btn-range-activity-apply').dispatch('click');
+    await badPage.flush();
+    assert.equal(badFetch, badPage.fetchCalls.length, `非法 ${from}~${to} 不应出站`);
+    assert.equal(badPage.text('range-activity-hint'), '日期范围无效，已恢复默认范围');
+    assert.equal(badPage.visible('custom-activity'), false);
+    assert.match(badPage.text('activity-h'), /活跃度（近 7 天）/);
+  }
+
+  // 后端钳制回退（ranges.fallback:true）→ 显示 #78 并按回显默认档选中
+  const fbPage = loadPage();
+  fbPage.setResponder(async (url, init) => {
+    const payload = init?.body ? JSON.parse(init.body) : null;
+    const next = okSummary();
+    if (payload?.ranges?.activity) {
+      next.summary.ranges.activity = { ...next.summary.ranges.activity, preset: 'last7', fallback: true };
+    }
+    return next;
+  });
+  await fbPage.handshake();
+  clickSeg(fbPage, 'activity', 'custom');
+  fbPage.doc.getElementById('range-activity-from').value = '2026-12-01';
+  fbPage.doc.getElementById('range-activity-to').value = '2026-12-05';
+  fbPage.doc.getElementById('btn-range-activity-apply').dispatch('click');
+  await fbPage.flush(10);
+  assert.equal(fbPage.text('range-activity-hint'), '日期范围无效，已恢复默认范围');
+  assert.equal(segOf(fbPage, 'activity', 'last7').getAttribute('aria-checked'), 'true');
+  assert.match(fbPage.text('activity-h'), /活跃度（近 7 天）/);
+});
+
+test('页面运行时（0.3.0 / AC-29）：合并图——1 个 SVG、Tokens 柱 + MCP 点线独立归一、峰值 1 处、图例两项、每槽 title、合并表 caption/行', async () => {
+  const body = okSummary();
+  const now = Date.now();
+  const tokens = [100, 200, 400, 0, 50, 300, 0];
+  const mcp = [1, 2, 4, 0, 10, 5, 5];
+  const dates = Array.from({ length: 7 }, (_, i) => todayKey(now - (6 - i) * 86_400_000));
+  body.summary.blocks.activity.series = dates.map((date, i) => ({ date, tokens: tokens[i], mcpCalls: mcp[i] }));
+  const page = await loadWithSummary(body);
+  const root = page.doc.getElementById('activity-body');
+  const svgs = root.queryAll((el) => el.tagName === 'SVG');
+  assert.equal(svgs.length, 1);
+  const svg = svgs[0];
+  const byClass = (cls) => svg.queryAll((el) => clsOf(el).includes(cls));
+  const bars = byClass('bar');
+  const dots = byClass('mcp-dot');
+  const lines = byClass('mcp-line');
+  assert.equal(bars.length, 7);
+  assert.equal(dots.length, 7);
+  assert.equal(lines.length, 6);
+  // 图头 / 图例（恰两项，线点图例为 line-2）
+  const h3 = root.queryAll((el) => el.tagName === 'H3')[0];
+  assert.equal(h3.innerText, '每日用量');
+  const legend = root.queryAll((el) => clsOf(el).includes('legend') && el.tagName === 'DIV')[0];
+  assert.equal(legend.children.length, 2);
+  assert.match(legend.innerText, /每日 Tokens/);
+  assert.match(legend.innerText, /MCP 调用/);
+  const swatches = legend.queryAll((el) => clsOf(el).includes('swatch'));
+  assert.equal(clsOf(swatches[0]).includes('solid-1'), true);
+  assert.equal(clsOf(swatches[1]).includes('line-2'), true);
+  // 每槽 title：date · 每日 Tokens n · MCP 调用 m（挂在该槽 rect.bar 上）
+  const titles = bars.map((bar) => bar.queryAll((el) => el.tagName === 'TITLE')[0]?.textContent);
+  assert.equal(titles[2], `${dates[2]} · 每日 Tokens 400 · MCP 调用 4`);
+  assert.equal(titles[4], `${dates[4]} · 每日 Tokens 50 · MCP 调用 10`);
+  // 独立归一：bar 按 maxTokens=400、dot 按 maxMcp=10（绘图区顶 y=19，基线 y=127）
+  assert.equal(Number(bars[2].getAttribute('y')), 19); // maxTokens 顶到绘图区上沿
+  assert.equal(Number(bars[0].getAttribute('y')), 100); // 100/400 → 柱高 27 → y=127-27
+  assert.equal(Number(dots[4].getAttribute('cy')), 19); // maxMcp 顶到同一上沿（不按 tokens 比例）
+  assert.equal(Number(dots[2].getAttribute('cy')), 83.8); // 4/10 → 柱高 43.2 → cy=127-43.2
+  assert.equal(Number(dots[0].getAttribute('cy')), 116.2); // 1/10 → 柱高 10.8
+  // 柱高为 0 的槽仍有柱与 title；圆点 0 值落基线
+  assert.equal(Number(bars[3].getAttribute('height')), 0);
+  assert.equal(Number(dots[3].getAttribute('cy')), 127); // 0 → 基线上沿（127 = topBand+plotHeight-1）
+  // 峰值标注恰 1 处（Tokens 峰值 400，槽位居中）
+  const peak = byClass('bar-label');
+  assert.equal(peak.length, 1);
+  assert.equal(peak[0].textContent, '400');
+  assert.equal(root.queryAll((el) => clsOf(el).includes('chart-peak'))[0].innerText, '最高 400');
+  // 滚动容器 aria-label + 合并表 caption / 表头 / 7 行
+  const region = root.queryAll((el) => clsOf(el).includes('chart-scroll'))[0];
+  assert.equal(region.getAttribute('aria-label'), '近 7 天每日用量与 MCP 调用图');
+  const caption = root.queryAll((el) => el.tagName === 'CAPTION')[0];
+  assert.equal(caption.innerText, '近 7 天每日用量数据');
+  const table = page.doc.getElementById('activity-data-table');
+  const headers = table.queryAll((el) => el.tagName === 'TH').map((th) => th.innerText);
+  assert.deepEqual(headers, ['日期', '每日 Tokens', 'MCP 调用']);
+  assert.equal(table.queryAll((el) => el.tagName === 'TR').length, 8); // 表头 + 7 行
+  assert.equal(page.text('btn-activity-data'), '查看数据（7）');
+  // 无 NaN / Infinity / undefined
+  const attrText = svg.queryAll(() => true).map((el) => Object.values(el.attrs || {}).join(',')).join(',');
+  assert.doesNotMatch(attrText, /NaN|Infinity|undefined/);
+});
+
+test('页面运行时（0.3.0 / AC-29 边界）：maxMcp=0 无点线；maxTokens=0 柱高 0 无峰值标注；单槽 1 柱 1 点无折线；值缺失按 0', async () => {
+  const mk = async (series) => {
+    const body = okSummary();
+    body.summary.blocks.activity.series = series;
+    return loadWithSummary(body);
+  };
+  // a) maxMcp = 0：不绘制任何 line / circle
+  const dates = (n) => Array.from({ length: n }, (_, i) => todayKey(Date.now() - (n - 1 - i) * 86_400_000));
+  const noMcp = await mk(dates(7).map((date, i) => ({ date, tokens: 10 * (i + 1), mcpCalls: 0 })));
+  const svgA = noMcp.doc.getElementById('activity-body').queryAll((el) => el.tagName === 'SVG')[0];
+  assert.equal(svgA.queryAll((el) => clsOf(el).includes('bar')).length, 7);
+  assert.equal(svgA.queryAll((el) => clsOf(el).includes('mcp-dot')).length, 0);
+  assert.equal(svgA.queryAll((el) => clsOf(el).includes('mcp-line')).length, 0);
+  // b) maxTokens = 0、有 MCP：柱高全 0、无峰值标注；点线照常
+  const noTokens = await mk(dates(7).map((date, i) => ({ date, tokens: 0, mcpCalls: i + 1 })));
+  const svgB = noTokens.doc.getElementById('activity-body').queryAll((el) => el.tagName === 'SVG')[0];
+  const barsB = svgB.queryAll((el) => clsOf(el).includes('bar'));
+  assert.equal(barsB.length, 7);
+  assert.equal(barsB.every((bar) => bar.getAttribute('height') === '0'), true);
+  assert.equal(svgB.queryAll((el) => clsOf(el).includes('bar-label')).length, 0);
+  assert.equal(svgB.queryAll((el) => clsOf(el).includes('mcp-dot')).length, 7);
+  assert.equal(svgB.queryAll((el) => clsOf(el).includes('mcp-line')).length, 6);
+  assert.equal(noTokens.doc.getElementById('activity-body').queryAll((el) => clsOf(el).includes('chart-peak')).length, 0);
+  // c) 单槽：1 柱 + 1 点、无折线；轴标签居中；minWidth 8px；峰值标注 1 处
+  const single = await mk([{ date: todayKey(Date.now()), tokens: 10, mcpCalls: 3 }]);
+  const svgC = single.doc.getElementById('activity-body').queryAll((el) => el.tagName === 'SVG')[0];
+  assert.equal(svgC.queryAll((el) => clsOf(el).includes('bar')).length, 1);
+  assert.equal(svgC.queryAll((el) => clsOf(el).includes('mcp-dot')).length, 1);
+  assert.equal(svgC.queryAll((el) => clsOf(el).includes('mcp-line')).length, 0);
+  assert.equal(svgC.queryAll((el) => clsOf(el).includes('chart-baseline')).length, 1);
+  const axis = svgC.queryAll((el) => clsOf(el).includes('axis'));
+  assert.equal(axis.length, 1);
+  assert.equal(axis[0].getAttribute('text-anchor'), 'middle');
+  assert.equal(axis[0].getAttribute('x'), '30%');
+  assert.equal(svgC.queryAll((el) => clsOf(el).includes('bar-label')).length, 1);
+  assert.equal(svgC.style.minWidth, '8px');
+  // d) 值缺失 / 非法按 0（不崩溃、无 NaN）
+  const missing = await mk([{ date: dates(2)[0] }, { date: dates(2)[1], tokens: null, mcpCalls: 'x' }]);
+  const svgD = missing.doc.getElementById('activity-body').queryAll((el) => el.tagName === 'SVG')[0];
+  const barsD = svgD.queryAll((el) => clsOf(el).includes('bar'));
+  assert.equal(barsD.length, 2);
+  assert.equal(barsD.every((bar) => bar.getAttribute('height') === '0'), true);
+  assert.equal(svgD.queryAll((el) => clsOf(el).includes('mcp-dot')).length, 0); // maxMcp = 0
+  assert.doesNotMatch(svgD.queryAll(() => true).map((el) => Object.values(el.attrs || {}).join(',')).join(','), /NaN|Infinity|undefined/);
+});
+
+test('页面运行时（0.3.0 / AC-30）：活跃度当日档——4 井 + 说明条（无 SVG）+ 1 行表 caption 当日用量数据；空态 当日暂无用量；series 缺失优先 图表数据暂不可用；明细当日正常渲染', async () => {
+  const body = okSummary();
+  const now = Date.now();
+  body.summary.ranges.activity = { ...body.summary.ranges.activity, preset: 'day', from: todayKey(now), to: todayKey(now) };
+  body.summary.ranges.detail = { ...body.summary.ranges.detail, preset: 'day', from: todayKey(now), to: todayKey(now) };
+  body.summary.blocks.activity.series = [{ date: todayKey(now), tokens: 123, mcpCalls: 4 }];
+  const page = await loadWithSummary(body);
+  assert.match(page.text('activity-h'), /活跃度（当日）/);
+  assert.equal(segOf(page, 'activity', 'day').getAttribute('aria-checked'), 'true');
+  // 4 张统计井照常
+  assert.equal(page.doc.getElementById('activity-body').queryAll((el) => clsOf(el).includes('stat-well')).length, 4);
+  // 不渲染合并图 SVG / 图例，改为说明条
+  assert.equal(page.doc.getElementById('activity-body').queryAll((el) => el.tagName === 'SVG').length, 0);
+  const note = page.doc.getElementById('activity-body').queryAll((el) => clsOf(el).includes('range-note'))[0];
+  assert.ok(note);
+  assert.equal(note.innerText, '当日仅显示单日摘要，不绘制趋势图');
+  assert.equal(clsOf(note).includes('notice'), true);
+  assert.equal(page.text('activity-body').includes('每日 Tokens'), false); // 图例不渲染（表默认 hidden）
+  // 1 行表：caption 当日用量数据，表头 3 列
+  assert.equal(page.text('btn-activity-data'), '查看数据（1）');
+  page.doc.getElementById('btn-activity-data').dispatch('click');
+  const table = page.doc.getElementById('activity-data-table');
+  assert.equal(table.hidden, false);
+  assert.equal(table.queryAll((el) => el.tagName === 'CAPTION')[0].innerText, '当日用量数据');
+  assert.equal(table.queryAll((el) => el.tagName === 'TR').length, 2);
+  assert.equal(table.queryAll((el) => el.tagName === 'TD').length, 3);
+  // 明细当日：正常渲染（带分桶趋势），标题与 aria / caption 随 label
+  assert.match(page.text('detail-h'), /用量明细（当日）/);
+  assert.equal(segOf(page, 'detail', 'day').getAttribute('aria-checked'), 'true');
+  assert.equal(page.doc.getElementById('detail-trend').queryAll((el) => el.tagName === 'SVG').length, 1);
+  assert.equal(page.doc.getElementById('detail-trend').queryAll((el) => clsOf(el).includes('chart-scroll'))[0].getAttribute('aria-label'), '当日分桶趋势图');
+  assert.equal(page.doc.getElementById('detail-trend').queryAll((el) => el.tagName === 'CAPTION')[0].innerText, '当日分桶趋势数据');
+
+  // 空态：无 summary 且无 series → 当日暂无用量；明细空态随 label
+  const emptyBody = okSummary();
+  emptyBody.summary.ranges.activity = { ...emptyBody.summary.ranges.activity, preset: 'day', from: todayKey(Date.now()), to: todayKey(Date.now()) };
+  emptyBody.summary.ranges.detail = { ...emptyBody.summary.ranges.detail, preset: 'day', from: todayKey(Date.now()), to: todayKey(Date.now()) };
+  emptyBody.summary.blocks.activity = { state: 'ok', updatedAt: Date.now(), summary: null, series: null };
+  emptyBody.summary.blocks.detailModel = { state: 'ok', updatedAt: Date.now(), granularity: 'HOUR', metrics: [], models: [], buckets: null };
+  emptyBody.summary.blocks.detailMcp = { state: 'ok', updatedAt: Date.now(), totalCalls: 0, items: [] };
+  const emptyPage = await loadWithSummary(emptyBody);
+  assert.equal(emptyPage.visible('activity-empty'), true);
+  assert.equal(emptyPage.text('activity-empty'), '当日暂无用量');
+  assert.match(emptyPage.text('detail-body'), /当日暂无模型用量/);
+  assert.match(emptyPage.text('detail-body'), /当日暂无 MCP 调用/);
+
+  // summary 存在但 series 缺失 → 「图表数据暂不可用」优先（不显示当日说明条）
+  const noSeriesBody = okSummary();
+  noSeriesBody.summary.ranges.activity = { ...noSeriesBody.summary.ranges.activity, preset: 'day', from: todayKey(Date.now()), to: todayKey(Date.now()) };
+  noSeriesBody.summary.blocks.activity = {
+    state: 'ok', updatedAt: Date.now(),
+    summary: { totalTokens: 7, peakDailyTokens: 7, peakDailyTokensDate: todayKey(Date.now()), totalUsageDurationMs: 1, currentStreakDays: 1, longestStreakDays: 1 },
+    series: null,
+  };
+  const noSeries = await loadWithSummary(noSeriesBody);
+  assert.match(noSeries.text('activity-body'), /图表数据暂不可用/);
+  assert.doesNotMatch(noSeries.text('activity-body'), /当日仅显示单日摘要，不绘制趋势图/);
+  assert.equal(noSeries.visible('activity-empty'), false);
+  assert.equal(noSeries.doc.getElementById('activity-body').queryAll((el) => el.tagName === 'SVG').length, 0);
+});
+
+test('页面运行时（0.3.0 / AC-27 / AC-30）：明细档位联动——切明细到当日 / 自选只带 detail 入参；标题 / 空态 / 趋势 aria 与 caption 随 label；活跃度不受影响', async () => {
+  const page = loadPage();
+  page.setResponder(rangedResponder({ onRefresh: (payload, next) => {
+    if (payload?.ranges?.detail) {
+      next.summary.blocks.detailModel = { state: 'ok', updatedAt: next.summary.updatedAt, granularity: 'HOUR', metrics: [], models: [], buckets: null };
+      next.summary.blocks.detailMcp = { state: 'ok', updatedAt: next.summary.updatedAt, totalCalls: 0, items: [] };
+    }
+  } }));
+  await page.handshake();
+  const fetchBefore = page.fetchCalls.length;
+  clickSeg(page, 'detail', 'day');
+  await page.flush(10);
+  assert.equal(page.fetchCalls.length, fetchBefore + 1);
+  assert.deepEqual(JSON.parse(page.fetchCalls.at(-1).init.body), { ranges: { detail: { preset: 'day' } } });
+  assert.match(page.text('detail-h'), /用量明细（当日）/);
+  assert.equal(segOf(page, 'detail', 'day').getAttribute('aria-checked'), 'true');
+  assert.equal(segOf(page, 'activity', 'last7').getAttribute('aria-checked'), 'true'); // 活跃度未被切档
+  assert.match(page.text('activity-h'), /活跃度（近 7 天）/);
+  assert.match(page.text('detail-model-list'), /当日暂无模型用量/);
+  assert.match(page.text('detail-mcp-body'), /当日暂无 MCP 调用/);
+
+  // 明细自选：点「自选日期」展开预填（默认档窗口）零请求；合法应用 → custom detail；标题 / 趋势随 label
+  const beforeCustom = page.fetchCalls.length;
+  clickSeg(page, 'detail', 'custom');
+  await page.flush();
+  assert.equal(page.fetchCalls.length, beforeCustom);
+  assert.equal(page.visible('custom-detail'), true);
+  const now = page.now();
+  assert.equal(page.doc.getElementById('range-detail-from').value, todayKey(now - 2 * 86_400_000)); // defaultFrom
+  assert.equal(page.doc.getElementById('range-detail-to').value, todayKey(now));
+  assert.equal(page.doc.activeElement?.id, 'range-detail-from');
+  page.doc.getElementById('range-detail-from').value = todayKey(now - 5 * 86_400_000);
+  page.doc.getElementById('range-detail-to').value = todayKey(now - 1 * 86_400_000);
+  page.doc.getElementById('btn-range-detail-apply').dispatch('click');
+  await page.flush(10);
+  assert.equal(page.fetchCalls.length, beforeCustom + 1);
+  assert.deepEqual(JSON.parse(page.fetchCalls.at(-1).init.body), {
+    ranges: { detail: { preset: 'custom', from: todayKey(now - 5 * 86_400_000), to: todayKey(now - 1 * 86_400_000) } },
+  });
+  assert.match(page.text('detail-h'), /用量明细（自选日期）/);
+  assert.equal(segOf(page, 'detail', 'custom').getAttribute('aria-checked'), 'true');
+  assert.match(page.text('activity-h'), /活跃度（近 7 天）/);
+  assert.equal(page.visible('range-detail-hint'), false);
+});
+
+test('页面运行时（0.3.0 / AC-33）：段控键盘——方向键循环 / Home / End 移动焦点并切档；自选日期聚焦开始日期；弹窗打开时守卫拦下（零出站）', async () => {
+  const page = loadPage();
+  page.setResponder(rangedResponder());
+  await page.handshake();
+  const fetchCount = () => page.fetchCalls.length;
+  // ArrowRight：last7 → last30（切档 + 焦点跟随）
+  let start = fetchCount();
+  const r1 = pressKeyOn(page, 'activity', 'last7', 'ArrowRight');
+  assert.equal(r1.prevented, true);
+  await page.flush(10);
+  assert.equal(fetchCount(), start + 1);
+  assert.deepEqual(JSON.parse(page.fetchCalls.at(-1).init.body), { ranges: { activity: { preset: 'last30' } } });
+  assert.equal(page.doc.activeElement, segOf(page, 'activity', 'last30'));
+  assert.equal(segOf(page, 'activity', 'last30').getAttribute('aria-checked'), 'true');
+  // ArrowLeft：last30 → last7
+  start = fetchCount();
+  pressKeyOn(page, 'activity', 'last30', 'ArrowLeft');
+  await page.flush(10);
+  assert.equal(fetchCount(), start + 1);
+  assert.deepEqual(JSON.parse(page.fetchCalls.at(-1).init.body), { ranges: { activity: { preset: 'last7' } } });
+  assert.equal(page.doc.activeElement, segOf(page, 'activity', 'last7'));
+  // ArrowDown：last7 → last30
+  start = fetchCount();
+  pressKeyOn(page, 'activity', 'last7', 'ArrowDown');
+  await page.flush(10);
+  assert.equal(fetchCount(), start + 1);
+  assert.deepEqual(JSON.parse(page.fetchCalls.at(-1).init.body), { ranges: { activity: { preset: 'last30' } } });
+  assert.equal(page.doc.activeElement, segOf(page, 'activity', 'last30'));
+  // ArrowUp：last30 → last7
+  start = fetchCount();
+  pressKeyOn(page, 'activity', 'last30', 'ArrowUp');
+  await page.flush(10);
+  assert.equal(fetchCount(), start + 1);
+  assert.deepEqual(JSON.parse(page.fetchCalls.at(-1).init.body), { ranges: { activity: { preset: 'last7' } } });
+  assert.equal(page.doc.activeElement, segOf(page, 'activity', 'last7'));
+  // End：last7 → 最后一档（自选日期）→ 不请求、展开表单并聚焦开始日期
+  start = fetchCount();
+  pressKeyOn(page, 'activity', 'last7', 'End');
+  await page.flush();
+  assert.equal(fetchCount(), start);
+  assert.equal(page.visible('custom-activity'), true);
+  assert.equal(page.doc.activeElement?.id, 'range-activity-from');
+  assert.equal(segOf(page, 'activity', 'last7').getAttribute('aria-checked'), 'true');
+  // Home：last7 → 第一档（当日）→ 切档 + 焦点跟随
+  start = fetchCount();
+  pressKeyOn(page, 'activity', 'last7', 'Home');
+  await page.flush(10);
+  assert.equal(fetchCount(), start + 1);
+  assert.deepEqual(JSON.parse(page.fetchCalls.at(-1).init.body), { ranges: { activity: { preset: 'day' } } });
+  assert.equal(page.doc.activeElement, segOf(page, 'activity', 'day'));
+  assert.equal(segOf(page, 'activity', 'day').getAttribute('aria-checked'), 'true');
+  // 弹窗打开时守卫：点击 / 方向键均被拦下（零出站）
+  page.doc.getElementById('btn-use-5h').dispatch('click');
+  await page.flush();
+  assert.equal(page.doc.getElementById('use-dialog').open, true);
+  start = fetchCount();
+  clickSeg(page, 'activity', 'last30');
+  pressKeyOn(page, 'activity', 'day', 'ArrowRight');
+  await page.flush();
+  assert.equal(fetchCount(), start);
+  assert.equal(segOf(page, 'activity', 'day').getAttribute('aria-checked'), 'true'); // 保持原生效档
+  page.doc.getElementById('btn-use-cancel').dispatch('click');
+  await page.flush();
+  assert.equal(page.doc.getElementById('use-dialog').open, false);
+});
+
+test('页面运行时（0.3.0 / T-34 / T-38 信任边界）：畸形 cards / ranges 字段防御——非法卡项跳过并去重、卡数 ≤50；ranges 非法字段不写入 min/max/预填，未知档位回退默认（aria-checked 恰一个 true）', async () => {
+  // ① 畸形卡列表：recordId 形态非法 / 缺键 / 非对象 / 重复 → 跳过；HTML 文本按纯文本渲染
+  const body = okSummary();
+  const five = body.summary.blocks.reset.groups[0];
+  const valid = [
+    { recordId: 990001, grantType: 'GLOBAL', expireText: '12-23 12:00', expiringSoon: false },
+    { recordId: '990002', grantType: 'GLOBAL', expireText: '12-24 12:00', expiringSoon: false },
+    { recordId: 990001, grantType: 'GLOBAL', expireText: '12-25 12:00', expiringSoon: false }, // 重复（String 键）→ 跳过
+    { recordId: 990004, grantType: 'GLOBAL', expireText: '<img src=x onerror=alert(1)>', expiringSoon: false }, // 文本按纯文本
+  ];
+  five.cards = [
+    null,
+    'string-item',
+    [],
+    { recordId: -1, grantType: 'GLOBAL', expireText: '12-23 12:00' },
+    { recordId: 1.5, grantType: 'GLOBAL', expireText: '12-23 12:00' },
+    { recordId: '1234567890123456789', grantType: 'GLOBAL', expireText: '12-23 12:00' },
+    { recordId: 'abc', grantType: 'GLOBAL', expireText: '12-23 12:00' },
+    { recordId: 990003, grantType: 'GLOBAL' }, // 缺 expireText
+    { recordId: 990005, expireText: '12-23 12:00' }, // 缺 grantType
+    ...valid,
+  ];
+  five.available = 4;
+  five.card = valid[0];
+  const page = await loadWithSummary(body);
+  const resetGrid = page.doc.getElementById('reset-grid');
+  const radios = resetGrid.queryAll((el) => el.tagName === 'INPUT' && el.getAttribute('type') === 'radio');
+  assert.deepEqual(radios.map((el) => el.getAttribute('value')), ['990001', '990002', '990004']); // 非法/重复/缺键跳过
+  assert.equal(resetGrid.queryAll((el) => el.tagName === 'IMG' || el.tagName === 'SCRIPT' || el.tagName === 'A').length, 0);
+  assert.match(resetGrid.innerText, /<img src=x onerror=alert\(1\)>/); // 纯文本呈现，不是节点
+
+  // 上限 50：60 张合法卡只渲染前 50 张
+  const manyBody = okSummary();
+  const manyFive = manyBody.summary.blocks.reset.groups[0];
+  manyFive.cards = Array.from({ length: 60 }, (_, i) => ({
+    recordId: 991000 + i, grantType: 'GLOBAL', expireText: `12-23 12:${String(i % 60).padStart(2, '0')}`, expiringSoon: false,
+  }));
+  manyFive.available = 60;
+  manyFive.card = { recordId: 991000, grantType: 'GLOBAL', expireText: '12-23 12:00' };
+  const manyPage = await loadWithSummary(manyBody);
+  const manyRadios = manyPage.doc.getElementById('reset-grid').queryAll((el) => el.tagName === 'INPUT' && el.getAttribute('type') === 'radio');
+  assert.equal(manyRadios.length, 50);
+
+  // ② 畸形 ranges：非法 min/max 不写入，非法 defaultFrom/defaultTo 不预填，未知 preset 回退默认档
+  const bad = okSummary();
+  bad.summary.ranges.activity = {
+    preset: 'bogus',
+    from: '"><script>alert(1)</script>',
+    to: 'x',
+    defaultFrom: '<img src=x onerror=alert(1)>',
+    defaultTo: '2026-02-30',
+    minDate: '"><script>',
+    maxDate: '2026-02-30',
+  };
+  const badPage = await loadWithSummary(bad);
+  const segs = segsOf(badPage, 'activity');
+  assert.equal(segs.filter((el) => el.getAttribute('aria-checked') === 'true').length, 1); // 恰一个 true
+  assert.equal(segOf(badPage, 'activity', 'last7').getAttribute('aria-checked'), 'true'); // 未知档回退默认
+  assert.match(badPage.text('activity-h'), /活跃度（近 7 天）/);
+  const fromInput = badPage.doc.getElementById('range-activity-from');
+  const toInput = badPage.doc.getElementById('range-activity-to');
+  assert.equal(fromInput.getAttribute('min'), null); // 非法形状不写入
+  assert.equal(toInput.getAttribute('max'), null);
+  clickSeg(badPage, 'activity', 'custom');
+  await badPage.flush();
+  assert.equal(fromInput.value, ''); // 非法 defaultFrom 不预填
+  assert.equal(toInput.value, '');
+  assert.equal(badPage.fetchCalls.length, 1); // 仅握手首轮，展开草稿零出站
+  const activityPanel = badPage.doc.getElementById('panel-activity');
+  assert.equal(activityPanel.queryAll((el) => el.tagName === 'SCRIPT' || el.tagName === 'IMG').length, 0);
+});
+
+/* ==================== 返工 R-031（0.3.0 / AC-31-3）：真实 DAY 形态趋势图端到端 ==================== */
+
+/** 真实 DAY 形态夹具（04 实测近 7 天：modelUsage 顶层仅 modelDataList / modelSummaryList / totalUsage / xTime，无 periodTypes）；数值合成。 */
+function r031DayRaw(startMs) {
+  const pad = (value) => String(value).padStart(2, '0');
+  const shDate = (ms) => {
+    const d = new Date(ms + 8 * 3600_000);
+    return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`;
+  };
+  const series = [
+    [1_170_000_000, 60_200_000, 0, 1_234_567, 9_876_543, 12, 345_678],
+    [16_000, 0, 5_000, 0, 1, 0, 2],
+    [10, 20, 30, 40, 50, 60, 70],
+  ];
+  return {
+    code: 200,
+    data: {
+      granularity: 'DAY', timezone: 'Asia/Shanghai',
+      summary: { totalTokens: { value: '1000', trend: '0.1' }, averageDailyTokens: { value: '100', trend: '0.2' }, cacheHitRate: { value: '0.9', trend: '0.001' }, offPeakUsageRate: { value: '0.8', trend: '-0.001' } },
+      modelUsage: {
+        xTime: Array.from({ length: 7 }, (_, i) => shDate(startMs + i * 86_400_000)),
+        totalUsage: { totalTokens: 999 },
+        modelSummaryList: [{ modelCode: 'glm-a', totalTokens: 1, summaryProbe: 'R031-PROBE-SUMMARY-LIST' }],
+        modelDataList: [
+          { modelCode: 'glm-a', modelName: 'GLM-A', sortOrder: 1, cachedInputTokensUsage: series[0], uncachedInputTokensUsage: series[1], outputTokensUsage: series[2], totalTokensUsage: series[0] },
+          { modelCode: 'glm-b', modelName: '', sortOrder: 2, cachedInputTokensUsage: [10_000], uncachedInputTokensUsage: [5_000], outputTokensUsage: [1_000], totalTokensUsage: series[1] },
+          { modelCode: 'glm-c', modelName: 'GLM-C', sortOrder: 3, cachedInputTokensUsage: [1], uncachedInputTokensUsage: [1], outputTokensUsage: [1], totalTokensUsage: series[2] },
+        ],
+      },
+    },
+  };
+}
+
+test('页面运行时（R-031 / AC-31-3）：真实 DAY 形态（近 7 天，无 periodTypes）→ 趋势图照常渲染（7 柱、无高峰条纹、数据表 7 行全「非高峰」）；当日 HOUR 带 periodTypes → 条纹仍在', async () => {
+  // ① 近 7 天（DAY、无 periodTypes）：归一化后 buckets 非 null、7 桶、peak 全 false
+  const page = loadPage();
+  const now = page.now();
+  const start7 = now - 6 * 86_400_000;
+  const rawDay = r031DayRaw(start7);
+  assert.equal(Object.hasOwn(rawDay.data.modelUsage, 'periodTypes'), false); // 真实形状前提
+  const dayBlock = normalizeUsageDetailResponse(rawDay, { usageType: 'MODEL', region: 'cn', startMs: start7 });
+  assert.equal(dayBlock.granularity, 'DAY');
+  assert.equal(dayBlock.buckets.items.length, 7);
+  assert.equal(dayBlock.buckets.items.some((bucket) => bucket.peak), false);
+  const body = okSummary();
+  body.summary.ranges.detail = { ...body.summary.ranges.detail, preset: 'last7', from: todayKey(start7), to: todayKey(now), defaultFrom: todayKey(start7) };
+  body.summary.blocks.detailModel = {
+    state: 'ok', updatedAt: now, granularity: dayBlock.granularity, metrics: dayBlock.metrics, models: dayBlock.models, buckets: dayBlock.buckets,
+  };
+  page.setResponder(async () => body);
+  await page.handshake();
+  clickTab(page, 'stats');
+  assert.match(page.text('detail-h'), /用量明细（近 7 天）/);
+  assert.equal(segOf(page, 'detail', 'last7').getAttribute('aria-checked'), 'true');
+  // 趋势图块渲染（旧实现 buckets=null → 整块静默消失）
+  const trendRoot = page.doc.getElementById('detail-trend');
+  const svgs = trendRoot.queryAll((el) => el.tagName === 'SVG');
+  assert.equal(svgs.length, 1);
+  assert.equal(svgs[0].queryAll((el) => el.tagName === 'RECT' && clsOf(el).includes('bar')).length, 7); // 每桶一柱
+  assert.equal(svgs[0].queryAll((el) => clsOf(el).includes('bar-peak-pattern')).length, 0); // 接口未给高峰标记 → 无条纹（不臆造）
+  assert.equal(docPatterns(page).length, 1); // pattern 仍由趋势图定义一次（T1b 约束保持）；DAY 形态无覆盖层引用它
+  assert.equal(trendRoot.queryAll((el) => clsOf(el).includes('chart-scroll'))[0].getAttribute('aria-label'), '近 7 天分桶趋势图');
+  assert.match(page.text('detail-trend'), /分桶趋势/);
+  assert.match(page.text('detail-trend'), /查看数据（7）/);
+  assert.doesNotMatch(page.doc.getElementById('detail-body').innerText, /NaN|undefined|Infinity|R031-PROBE/);
+  // 数据表：caption 随档位、7 行、「类型」列全部「非高峰」
+  page.doc.getElementById('btn-detail-trend-data').dispatch('click');
+  const table = page.doc.getElementById('detail-trend-data-table');
+  assert.equal(table.hidden, false);
+  assert.equal(table.queryAll((el) => el.tagName === 'CAPTION')[0].innerText, '近 7 天分桶趋势数据');
+  assert.equal(table.queryAll((el) => el.tagName === 'TR').length, 8); // 表头 + 7 行
+  const typeCells = table.queryAll((el) => el.tagName === 'TD').filter((cell) => cell.textContent === '高峰' || cell.textContent === '非高峰');
+  assert.deepEqual(typeCells.map((cell) => cell.textContent), Array.from({ length: 7 }, () => '非高峰'));
+  // x 轴标签：DAY 每桶一个（hour12 = 1）→ 7 个；首槽 start 贴左、末两桶 end 贴右（T1b 锚点规则）
+  const axis = svgs[0].queryAll((el) => clsOf(el).includes('axis'));
+  assert.equal(axis.length, 7);
+  assert.equal(axis[0].getAttribute('text-anchor'), 'start');
+  assert.equal(axis[0].getAttribute('x'), '0%');
+  assert.equal(axis[5].getAttribute('text-anchor'), 'end');
+  assert.equal(axis[6].getAttribute('text-anchor'), 'end');
+  assert.equal(axis[6].getAttribute('x'), '100%');
+
+  // ② 当日（HOUR、periodTypes 10 = xTime 10）：条纹仍在（PEAK 个数 = 覆盖层数）
+  const hourPeriodTypes = ['OFF_PEAK', 'PEAK', 'PEAK', 'OFF_PEAK', 'OFF_PEAK', 'OFF_PEAK', 'OFF_PEAK', 'OFF_PEAK', 'WEIRD', 'OFF_PEAK'];
+  const hourSeries = hourPeriodTypes.map((_, i) => 100 + i);
+  const todayStart = now - (now % 86_400_000); // 仅用于 at 推算的任意窗口起点（页面不显示 at 原值）
+  const hourBlock = normalizeUsageDetailResponse({
+    code: 200,
+    data: {
+      granularity: 'HOUR', timezone: 'Asia/Shanghai',
+      summary: { totalTokens: { value: '1000', trend: '0.1' } },
+      modelUsage: {
+        periodTypes: hourPeriodTypes,
+        xTime: hourPeriodTypes.map((_, i) => `2026-12-22 ${String(i).padStart(2, '0')}:00`),
+        totalUsage: { totalTokens: 999 },
+        modelSummaryList: [{ modelCode: 'glm-a', summaryProbe: 'R031-PROBE-HOUR' }],
+        modelDataList: [{ modelCode: 'glm-a', modelName: 'GLM-A', totalTokensUsage: hourSeries, cachedInputTokensUsage: hourSeries }],
+      },
+    },
+  }, { usageType: 'MODEL', region: 'cn', startMs: todayStart });
+  assert.equal(hourBlock.buckets.items.filter((bucket) => bucket.peak).length, 2);
+  const bodyHour = okSummary();
+  bodyHour.summary.ranges.detail = { ...bodyHour.summary.ranges.detail, preset: 'day', from: todayKey(now), to: todayKey(now) };
+  bodyHour.summary.blocks.detailModel = {
+    state: 'ok', updatedAt: now, granularity: hourBlock.granularity, metrics: hourBlock.metrics, models: hourBlock.models, buckets: hourBlock.buckets,
+  };
+  const hourPage = await loadWithSummary(bodyHour);
+  clickTab(hourPage, 'stats');
+  assert.match(hourPage.text('detail-h'), /用量明细（当日）/);
+  const hourSvg = hourPage.doc.getElementById('detail-trend').queryAll((el) => el.tagName === 'SVG')[0];
+  assert.equal(hourSvg.queryAll((el) => el.tagName === 'RECT' && clsOf(el).includes('bar')).length, 10);
+  assert.equal(hourSvg.queryAll((el) => clsOf(el).includes('bar-peak-pattern')).length, 2); // PEAK ×2 → 条纹 ×2（WEIRD 不算）
+  assert.equal(docPatterns(hourPage).length, 1); // pattern 同样只定义一次（与 DAY 形态一致）
+  assert.equal(hourSvg.queryAll((el) => clsOf(el).includes('axis')).length, 1); // HOUR 每 12 桶一个标签 → 10 桶仅首槽
+  assert.equal(hourPage.doc.getElementById('detail-trend').queryAll((el) => clsOf(el).includes('chart-scroll'))[0].getAttribute('aria-label'), '当日分桶趋势图');
+  hourPage.doc.getElementById('btn-detail-trend-data').dispatch('click');
+  const hourTable = hourPage.doc.getElementById('detail-trend-data-table');
+  assert.equal(hourTable.queryAll((el) => el.tagName === 'CAPTION')[0].innerText, '当日分桶趋势数据');
+  const hourTypes = hourTable.queryAll((el) => el.tagName === 'TD').filter((cell) => cell.textContent === '高峰' || cell.textContent === '非高峰').map((cell) => cell.textContent);
+  assert.deepEqual(hourTypes, ['非高峰', '高峰', '高峰', '非高峰', '非高峰', '非高峰', '非高峰', '非高峰', '非高峰', '非高峰']);
+});
+
+/** 文档内 <pattern> 元素（仅趋势图 PEAK 覆盖层定义一次）。 */
+function docPatterns(page) {
+  return page.doc.body.queryAll((el) => el.tagName === 'PATTERN');
+}

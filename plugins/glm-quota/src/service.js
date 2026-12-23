@@ -24,8 +24,8 @@ import {
   RESET_USE_MESSAGES,
   RESET_USE_REASONS,
   RESET_USE_REFRESH_DELAY_MS,
-  ACTIVITY_WINDOW_DAYS,
-  DETAIL_WINDOW_DAYS,
+  MAX_RANGE_DAYS,
+  RANGE_DEFAULTS,
 } from './constants.js';
 import { UpstreamError } from './errors.js';
 import { createLogger } from './logger.js';
@@ -36,9 +36,10 @@ import {
   normalizeResetListResponse,
   normalizeUsageDetailResponse,
 } from './normalize.js';
-import { classifyUseOutcome, expireDisplayText, useMessageOf } from './reset.js';
+import { applyRangeInput, rangeSummaryOf, windowOfRange } from './ranges.js';
+import { classifyUseOutcome, expireDisplayText, useMessageOf, validRecordId } from './reset.js';
 import { createThrottle } from './throttle.js';
-import { createUpstreamClient, shanghaiDayStart } from './upstream.js';
+import { createUpstreamClient } from './upstream.js';
 import { hasDangerousKey, isPlainObject, normalizeApiKey } from './validate.js';
 
 /** 配置归一化（T-10）：region / autoRefresh 查表，非法回落默认；Key 不合规 → null（不出站）。 */
@@ -99,8 +100,17 @@ export function createService(options = {}) {
   //（按 summary 对象关联；在途合并的多个调用方拿到同一 summary，即同一轮次）。使用前已在途的轮次晚到完成也不解除门禁。
   let resetGateNotBefore = 0;
   const roundStartedAt = new WeakMap();
+  // 0.3.0（T-32-1）：与 summary 同一轮的全量可用卡索引（含 expireAt；只存服务闭包、不下发页面；
+  // 页面可见 cards[] 仍受 T-34 最小集约束）。确认时的 recordId 归属与过期复查都以此为唯一数据源。
+  const cardIndexBySummary = new WeakMap();
   // T-17-1：进程内单一在途锁（两组共用一把），第一个 await 之前置位、finally 清除。
   let useInFlight = false;
+  // 0.3.0 统计维度（A-25）：两区块各自的生效档位状态（仅内存；默认 活跃度 last7 / 明细 last3）。
+  // 只在刷新轮次真正执行（非节流、非在途合并）时应用页面提交的维度入参（AC-27-2/3）；配置变更保留当前档位。
+  let rangeState = {
+    activity: { preset: RANGE_DEFAULTS.activity },
+    detail: { preset: RANGE_DEFAULTS.detail },
+  };
 
   async function readConfig() {
     try {
@@ -129,6 +139,10 @@ export function createService(options = {}) {
   function deactivate() {
     throttle.bumpGeneration();
     throttle.reset();
+    rangeState = {
+      activity: { preset: RANGE_DEFAULTS.activity },
+      detail: { preset: RANGE_DEFAULTS.detail },
+    };
   }
 
   /**
@@ -170,6 +184,14 @@ export function createService(options = {}) {
     };
   }
 
+  /** 当前生效维度的回显对象（summary.ranges；空态 / idle 也给出默认档，页面据此回显选中态）。 */
+  function rangesSnapshot(atMs, fallback = {}) {
+    return {
+      activity: rangeSummaryOf('activity', rangeState.activity, atMs, { fallback: Boolean(fallback.activity) }),
+      detail: rangeSummaryOf('detail', rangeState.detail, atMs, { fallback: Boolean(fallback.detail) }),
+    };
+  }
+
   /** 未配置 / Key 不合规：零出站的空态 summary。 */
   function unconfiguredSummary(current) {
     return {
@@ -180,6 +202,7 @@ export function createService(options = {}) {
       level: null,
       expiry: { available: false, message: EXPIRY_MISSING_MESSAGE },
       windows: null,
+      ranges: rangesSnapshot(now()),
       updatedAt: 0,
       blocks: {
         quota: { state: 'empty' },
@@ -231,15 +254,26 @@ export function createService(options = {}) {
     const data = outcome.data;
     const groups = RESET_GROUPS.map((groupDef) => {
       const normalized = data.groups.find((group) => group.resetType === groupDef.resetType) || null;
-      const selected = normalized && normalized.selected ? normalized.selected : null;
-      const expireText = selected ? expireDisplayText(selected.expireTime) : null;
-      const nextExpire = selected && expireText
-        ? {
-            text: expireText,
-            raw: selected.expireTime,
-            // 「即将过期」= 距过期 ≤ 24 小时（01 §3.2；expireAt 按 +08:00 解析，可用卡必未过期）。
-            expiringSoon: Number.isFinite(selected.expireAt) && selected.expireAt - nowMs <= EXPIRING_SOON_MS,
-          }
+      const normalizedCards = normalized && Array.isArray(normalized.cards) ? normalized.cards : [];
+      // 0.3.0（A-26）：每组下发按到期升序的可用卡列表 cards[]（最小集 { recordId, grantType, expireText, expiringSoon }，
+      // 已按 A-15 过滤；recordId 低敏可下发（T-27-2），页面不回显为文本、只作 radio value 与内存态）；
+      // 保留 card = cards[0]（0.2.x 兼容字段）。
+      const cards = [];
+      for (const card of normalizedCards) {
+        const expireText = expireDisplayText(card.expireTime);
+        if (!expireText) continue;
+        cards.push({
+          recordId: card.recordId,
+          grantType: card.grantType,
+          expireText,
+          // 「即将过期」= 距过期 ≤ 24 小时（01 §3.2 / 裁决 1：后端按 +08:00 解析的 expireAt 与当前时刻比较，页面不做时区换算）。
+          expiringSoon: Number.isFinite(card.expireAt) && card.expireAt - nowMs <= EXPIRING_SOON_MS,
+        });
+      }
+      const firstCard = cards.length > 0 ? cards[0] : null;
+      const firstRaw = normalizedCards.length > 0 ? normalizedCards[0] : null;
+      const nextExpire = firstCard && firstRaw
+        ? { text: firstCard.expireText, raw: firstRaw.expireTime, expiringSoon: firstCard.expiringSoon }
         : null;
       const lastUsedText = groupDef.resetType === 'FIVE_HOUR' ? data.lastFiveHourResetTime : data.lastWeekResetTime;
       return {
@@ -249,11 +283,11 @@ export function createService(options = {}) {
         available: normalized ? normalized.available : 0,
         nextExpire,
         lastUsedText: typeof lastUsedText === 'string' ? lastUsedText : null,
-        // 将被消耗的卡（AC-18-2 最小集：recordId / grantType / 有效期文本；recordId 低敏可下发（T-27-2），
-        // 页面只渲染 expireText、不回显卡记录标识（02 §17）；提交所需值由后端复核时从本缓存直接取用）。
-        card: selected && expireText
-          ? { recordId: selected.recordId, grantType: selected.grantType, expireText }
+        // 默认将被消耗的卡（= cards[0]；AC-18-2 最小集：recordId / grantType / 有效期文本）。
+        card: firstCard
+          ? { recordId: firstCard.recordId, grantType: firstCard.grantType, expireText: firstCard.expireText }
           : null,
+        cards,
         ...(normalized && normalized.truncated ? { truncated: true } : {}),
       };
     });
@@ -302,14 +336,32 @@ export function createService(options = {}) {
    * 一轮 = quota/limit + reset/list + activity + usage-detail MODEL + usage-detail MCP（同路径两种 query）。
    * 返回 summary（已归一化、白名单字段、不含 Key）；失败区块保留上一份缓存里的旧数据（T-04-1）。
    */
-  async function refreshOnce() {
+  async function refreshOnce(fallback = {}) {
     const roundStarted = now(); // 本轮真实刷新的开始时刻（R2 / A3：门禁解除以此为准）
     const current = config.apiKeyValid ? config : await readConfig();
     if (!current.apiKey) return unconfiguredSummary(current);
     const startedAt = now();
-    // A-13 / 裁决 2：窗口为「含今天」的自然日窗口，日界按 Asia/Shanghai（+08:00）显式推算；终点恒为当前时刻。
-    const activityStart = shanghaiDayStart(startedAt, ACTIVITY_WINDOW_DAYS - 1);
-    const detailStart = shanghaiDayStart(startedAt, DETAIL_WINDOW_DAYS - 1);
+    // A-25（0.3.0）：两区块各自的生效档位窗口，日界按 Asia/Shanghai（+08:00）显式推算；终点恒不晚于当前时刻。
+    // T-36-4 纵深防御：出站前断言窗口不变量（有限、start ≤ end ≤ now、跨度 ≤ 90 天），任一不成立则按默认窗口出站。
+    const usableWindow = (win) => Boolean(win)
+      && Number.isFinite(win.startMs) && Number.isFinite(win.endMs)
+      && win.startMs <= win.endMs && win.endMs <= startedAt
+      && (win.endMs - win.startMs) <= MAX_RANGE_DAYS * 86_400_000;
+    const effectiveFallback = { ...fallback };
+    let activityWindow = windowOfRange('activity', rangeState.activity, startedAt);
+    if (!usableWindow(activityWindow)) {
+      activityWindow = windowOfRange('activity', { preset: RANGE_DEFAULTS.activity }, startedAt);
+      effectiveFallback.activity = true;
+    }
+    let detailWindow = windowOfRange('detail', rangeState.detail, startedAt);
+    if (!usableWindow(detailWindow)) {
+      detailWindow = windowOfRange('detail', { preset: RANGE_DEFAULTS.detail }, startedAt);
+      effectiveFallback.detail = true;
+    }
+    const activityStart = activityWindow.startMs;
+    const activityEnd = activityWindow.endMs;
+    const detailStart = detailWindow.startMs;
+    const detailEnd = detailWindow.endMs;
     const { region } = current;
     const { apiKey } = current;
     const previous = throttle.cache;
@@ -327,17 +379,17 @@ export function createService(options = {}) {
       ),
       runBlock(
         ENDPOINT_NAMES.activity,
-        () => upstream.fetchActivity(region, apiKey, activityStart, startedAt),
-        (data) => normalizeActivityResponse(data, { startMs: activityStart, endMs: startedAt, offsetMs: CN_TIME_OFFSET_MS }),
+        () => upstream.fetchActivity(region, apiKey, activityStart, activityEnd),
+        (data) => normalizeActivityResponse(data, { startMs: activityStart, endMs: activityEnd, offsetMs: CN_TIME_OFFSET_MS }),
       ),
       runBlock(
         ENDPOINT_NAMES.detailModel,
-        () => upstream.fetchUsageDetail(region, apiKey, 'MODEL', detailStart, startedAt),
+        () => upstream.fetchUsageDetail(region, apiKey, 'MODEL', detailStart, detailEnd),
         (data) => normalizeUsageDetailResponse(data, { usageType: 'MODEL', region, startMs: detailStart }),
       ),
       runBlock(
         ENDPOINT_NAMES.detailMcp,
-        () => upstream.fetchUsageDetail(region, apiKey, 'MCP', detailStart, startedAt),
+        () => upstream.fetchUsageDetail(region, apiKey, 'MCP', detailStart, detailEnd),
         (data) => normalizeUsageDetailResponse(data, { usageType: 'MCP', region, startMs: detailStart }),
       ),
     ]);
@@ -350,6 +402,22 @@ export function createService(options = {}) {
           return found ? { available: true, ...found } : { available: false, message: EXPIRY_MISSING_MESSAGE };
         })()
       : previous?.expiry || { available: false, message: EXPIRY_MISSING_MESSAGE };
+    // 0.3.0（T-32-1 / T-33-3）：本轮 reset/list 成功时记录全量已校验可用卡（去重后、含 expireAt），
+    // 与即将下发的 summary 绑定；失败轮不发索引（确认复核 fail-closed → card_unavailable）。
+    const resetCardIndex = resetList.state === 'ok'
+      ? (() => {
+          const index = { FIVE_HOUR: [], WEEK: [] };
+          for (const group of resetList.data.groups || []) {
+            if (!Object.hasOwn(index, group.resetType)) continue;
+            index[group.resetType] = (Array.isArray(group.cards) ? group.cards : []).map((card) => ({
+              recordId: card.recordId,
+              grantType: card.grantType,
+              expireAt: card.expireAt,
+            }));
+          }
+          return index;
+        })()
+      : null;
     const quotaView = blockView(quota, prevBlocks.quota);
     const resetView = resetList.state === 'ok'
       ? resetBlockView(resetList, quotaView, updatedAt, region)
@@ -364,9 +432,11 @@ export function createService(options = {}) {
       level: quota.state === 'ok' ? quota.data.level : previous?.level ?? null,
       expiry,
       windows: {
-        activity: { start: activityStart, end: startedAt },
-        detail: { start: detailStart, end: startedAt },
+        activity: { start: activityStart, end: activityEnd },
+        detail: { start: detailStart, end: detailEnd },
       },
+      // 0.3.0（01 附裁决 2）：生效档位回显（页面唯一事实源；选中态 = 生效档；fallback 仅本轮回退时出现）。
+      ranges: rangesSnapshot(startedAt, effectiveFallback),
       updatedAt,
       blocks: {
         quota: quotaView,
@@ -377,6 +447,7 @@ export function createService(options = {}) {
       },
     };
     roundStartedAt.set(summary, roundStarted); // 不进返回体：仅服务闭包内用于门禁解除判定
+    if (resetCardIndex) cardIndexBySummary.set(summary, resetCardIndex); // 不进返回体：仅服务闭包内复核用
     return summary;
   }
 
@@ -384,10 +455,16 @@ export function createService(options = {}) {
    * 节流 + 在途合并入口（T-11-1/2）。不读取任何页面入参（T-05-2）。
    * bypassCooldown 只能来自插件内部一次性标记（使用成功后的追加刷新，T-28-2）；/refresh 不接受任何参数。
    */
-  async function refresh() {
+  async function refresh(options = {}) {
     const bypass = bypassCooldownUntil > now();
     if (bypass) bypassCooldownUntil = 0; // 一次性：消费即作废（不可叠加）
-    const result = await throttle.run(refreshOnce, { bypassCooldown: bypass });
+    const result = await throttle.run(() => {
+      // 0.3.0（AC-27-2/3）：只有本轮真正执行（非节流、非在途合并）时才应用页面提交的维度入参；
+      // 被节流 / 在途合并时选择不生效，summary.ranges 仍为旧生效档。
+      const applied = applyRangeInput(rangeState, options.rangesInput || null, now());
+      rangeState = applied.state;
+      return refreshOnce(applied.fallback);
+    }, { bypassCooldown: bypass });
     if (result.staleGeneration) {
       return { ok: false, error: { code: 'stale_generation', message: '配置已变更，请重新刷新' } };
     }
@@ -419,39 +496,67 @@ export function createService(options = {}) {
   // ---------- 使用重置卡（唯一写操作；01 §3.2 / T-17～T-20 / T-24 / T-26 / T-28 / T-29） ----------
 
   /**
-   * 写路由入参解析（T-29；裁决 1：页面仅传 { resetType }，recordId / grantType / requestId / targetType
-   * 由插件后端提供或生成，任何多余键 400 而不是静默忽略）。
-   * 返回 { resetType } | null（非法 → 400 固定错误体）。
+   * 页面 body 通用信封解析（T-29 / T-35-3 共用；两条页面路由各自再套键白名单）：
+   *   - { kind: 'none' }    ：未携带请求体（空串 / 非字符串）或非 JSON content-type 下的 "[object Object]"
+   *                           → 视为无入参（0.2.x 语义）；
+   *   - { kind: 'invalid' } ：超长（> MAX_PAGE_BODY_BYTES，先判长度再解析）/ JSON 解析失败 / 非扁平普通对象 /
+   *                           含 __proto__ / constructor / prototype 危险键 → 调用方回 400 固定错误体（零出站、不回显入参）；
+   *   - { kind: 'object', value }：解析成功的普通对象（已过危险键检查）。
+   * query / headers 不读取。
    */
-  function parseUseRequestBody(request) {
+  function parsePageBodyEnvelope(request) {
     const raw = request?.body;
     const contentType = String(request?.contentType || '').toLowerCase();
-    if (typeof raw !== 'string' || raw === '') return null; // 缺少入参
-    // 宿主对无请求体请求在非 JSON content-type 下可能转发字符串 "[object Object]"：视为缺少入参。
-    if (raw === '[object Object]' && contentType !== 'application/json') return null;
-    if (raw.length > MAX_PAGE_BODY_BYTES) return null; // 先判长度再解析（T-29-2）
+    if (typeof raw !== 'string' || raw === '') return { kind: 'none' };
+    if (raw === '[object Object]' && contentType !== 'application/json') return { kind: 'none' };
+    if (raw.length > MAX_PAGE_BODY_BYTES) return { kind: 'invalid' };
     let parsed;
     try {
       parsed = JSON.parse(raw);
     } catch {
-      return null;
+      return { kind: 'invalid' };
     }
-    if (!isPlainObject(parsed)) return null; // 扁平普通对象；嵌套 / 数组 / 标量拒绝
-    for (const key of Object.keys(parsed)) {
-      if (key === '__proto__' || key === 'constructor' || key === 'prototype') return null;
-    }
-    const keys = Object.keys(parsed);
-    if (keys.length !== 1 || !Object.hasOwn(parsed, 'resetType')) return null; // 多余键 400
-    if (parsed.resetType !== 'FIVE_HOUR' && parsed.resetType !== 'WEEK') return null;
-    return { resetType: parsed.resetType };
+    if (!isPlainObject(parsed)) return { kind: 'invalid' };
+    if (hasDangerousKey(parsed)) return { kind: 'invalid' };
+    return { kind: 'object', value: parsed };
   }
 
   /**
-   * 确认时复核（T-17-2，同步执行、无 await，依据当前缓存）：
-   * reset 区块成功且未标过期、该组存在可用卡（最早过期者优先，recordId / grantType 取自缓存中已校验记录）、
-   * quota 区块成功且对应窗口 used > 0。返回 { card, window } | null（任一不满足）。
+   * 写路由入参解析（T-29；0.3.0：允许键恰 resetType（必填枚举）与 recordId（可选）；grantType / requestId /
+   * targetType 仍由插件后端补齐，任何其他键 / 嵌套 / 危险键 → 400）。
+   * recordId 合法形态 = 非负安全整数或 ^\d{1,18}$ 字符串（validRecordId）；格式非法 → 400 固定错误体。
+   * 返回 { resetType, recordId? } | null。
    */
-  function reviewUseRequest(resetType, cache) {
+  function parseUseRequestBody(request) {
+    const env = parsePageBodyEnvelope(request);
+    if (env.kind === 'invalid') return null;
+    if (env.kind !== 'object') return null; // 缺省 / "[object Object]" → 缺少入参 → 400
+    const { value: parsed } = env;
+    const keys = Object.keys(parsed);
+    for (const key of keys) {
+      if (key !== 'resetType' && key !== 'recordId') return null; // 多余键 400（recordId 是唯一新增允许键）
+    }
+    if (!Object.hasOwn(parsed, 'resetType')) return null;
+    if (parsed.resetType !== 'FIVE_HOUR' && parsed.resetType !== 'WEEK') return null;
+    const input = { resetType: parsed.resetType };
+    if (Object.hasOwn(parsed, 'recordId')) {
+      const recordId = validRecordId(parsed.recordId);
+      if (recordId === null) return null; // 格式非法（非整数 / 负数 / 超长 / 非数字串 / 非标量 / null）→ 400
+      input.recordId = recordId;
+    }
+    return input;
+  }
+
+  /**
+   * 确认时复核（T-17-2 / T-32，同步执行、无 await，依据当前缓存）：
+   * reset 区块成功且未标过期、该组存在可用卡、quota 区块成功且对应窗口 used > 0。
+   * recordId 缺省 → 取最早过期的可用卡（cards[0]，0.2.x 语义）；传值 → 必须命中当次缓存同一轮的全量可用卡索引
+   * （cardIndexBySummary，已去重、含 expireAt；不存在 / 属另一组 / 已不可用 / 缓存 stale 或无索引 → null →
+   * card_unavailable，零出站）。匹配用规范键 String（与 selectAvailableCards 去重键同一口径，T-33-2）。
+   * 确认时按 now() 复查所选卡 expireAt > now（T-32-5）。所选卡的 recordId / grantType 只取出站缓存记录。
+   * 返回 { card, window } | null（任一不满足）。
+   */
+  function reviewUseRequest(resetType, cache, recordId) {
     if (!isPlainObject(cache) || cache.configured !== true) return null;
     const resetBlock = cache.blocks?.reset;
     const quotaBlock = cache.blocks?.quota;
@@ -462,14 +567,29 @@ export function createService(options = {}) {
     const group = Array.isArray(resetBlock.groups)
       ? resetBlock.groups.find((item) => item.resetType === resetType)
       : null;
-    if (!group || group.available <= 0 || !isPlainObject(group.card)) return null;
-    if (typeof group.card.recordId === 'undefined' || group.card.recordId === null) return null;
-    if (typeof group.card.grantType !== 'string' || !group.card.grantType) return null;
+    if (!group || group.available <= 0) return null;
+    // T-32-1：比较基准 = 与本缓存 summary 同一轮的全量已校验可用卡（去重后，含 expireAt；不用页面回传的 cards[]）
+    const index = cardIndexBySummary.get(cache);
+    const cards = index && Array.isArray(index[resetType]) ? index[resetType] : null;
+    if (!cards || cards.length === 0) return null;
+    let card = null;
+    if (recordId === undefined) {
+      card = cards[0]; // 缺省：最早过期可用卡（0.2.x 行为兼容）
+    } else {
+      // T-33-2：按规范键 String 匹配（与 selectAvailableCards 去重键同一口径）；出站仍取缓存卡原值
+      card = cards.find((item) => String(item.recordId) === String(recordId)) || null;
+      if (!card) return null;
+    }
+    if (!card || !isPlainObject(card)) return null;
+    if (typeof card.recordId === 'undefined' || card.recordId === null) return null;
+    if (typeof card.grantType !== 'string' || !card.grantType) return null;
+    // T-32-5：确认时按当前时刻复查过期（缓存可任意旧；expireAt 为归一化时按 +08:00 解析的毫秒值）
+    if (!Number.isFinite(card.expireAt) || card.expireAt <= now()) return null;
     const limit = Array.isArray(quotaBlock.limits)
       ? quotaBlock.limits.find((item) => item.id === groupDef.window)
       : null;
     if (!limit || !Number.isFinite(limit.used) || limit.used <= 0) return null;
-    return { card: group.card, window: groupDef.window };
+    return { card, window: groupDef.window };
   }
 
   /** 追加刷新后该窗口已用仍 > 0 → 成功文案追加「额度尚未更新」（AC-11-8）。 */
@@ -533,8 +653,8 @@ export function createService(options = {}) {
       }
 
       const generationAtCheck = throttle.generation;
-      // 确认时复核（T-17-2，同步、无 await；依据当前缓存）。取卡直接用缓存的最早过期可用卡（裁决 1）。
-      const review = reviewUseRequest(input.resetType, throttle.cache);
+      // 确认时复核（T-17-2，同步、无 await；依据当前缓存）。recordId 缺省取最早过期可用卡，传值须命中缓存该组可用卡。
+      const review = reviewUseRequest(input.resetType, throttle.cache, input.recordId);
       if (!review) {
         return respond({ ok: false, result: 'card_unavailable', message: RESET_USE_MESSAGES.card_unavailable });
       }
@@ -630,9 +750,59 @@ export function createService(options = {}) {
     );
   }
 
-  /** POST /refresh：节流刷新；query / body / headers 一律忽略（T-05 / T-28-2：不接受 force 等参数）。 */
-  async function handleRefresh() {
-    const result = await refresh();
+  /**
+   * POST /refresh 的可选 body（T-35 两级分类，结构白名单严格）：
+   *   - 结构非法 → { kind: 'invalid' }（HTTP 400 固定错误体、零出站、不改变生效档）：信封非法（非 JSON / 超长 / 非对象 /
+   *     危险键）；顶层键含 ranges 以外的任何键（force / bypassCooldown / apiKey / …）；ranges 非普通对象或含危险键；
+   *     ranges 键不属于 { activity, detail }；区块入参非普通对象或含危险键；区块键不属于 { preset, from, to }；
+   *     preset 缺失 / 非字符串；from / to 存在但非字符串；非 custom 档携带 from / to。
+   *   - 未携带维度入参 → { kind: 'none' }（空 body / "[object Object]" 非 JSON content-type / 无 ranges / ranges 为空对象 /
+   *     顶层无键）→ 行为同 0.2.x（沿用当前生效档）。
+   *   - { kind: 'ok', rangesInput }：结构合法；语义非法（preset 不在该区块档位表、custom 缺 from/to、日期格式 / 日历 /
+   *     起止 / 未来 / 90 天规则）交给 ranges 模块按区块回退默认档并带 fallback（不 400）。
+   * query / headers 仍不读取；冷却绕过不可由页面设置。
+   */
+  function parseRefreshBody(request) {
+    const env = parsePageBodyEnvelope(request);
+    if (env.kind !== 'object') return env; // none / invalid
+    const parsed = env.value;
+    for (const key of Object.keys(parsed)) {
+      if (key !== 'ranges') return { kind: 'invalid' }; // 任何未登记顶层键（force / bypassCooldown / apiKey / …）→ 400
+    }
+    if (!Object.hasOwn(parsed, 'ranges')) return { kind: 'none' }; // {} → 无入参
+    const ranges = parsed.ranges;
+    if (!isPlainObject(ranges) || hasDangerousKey(ranges)) return { kind: 'invalid' };
+    for (const block of Object.keys(ranges)) {
+      if (block !== 'activity' && block !== 'detail') return { kind: 'invalid' };
+    }
+    const out = {};
+    for (const block of ['activity', 'detail']) {
+      if (!Object.hasOwn(ranges, block)) continue;
+      const input = ranges[block];
+      if (!isPlainObject(input) || hasDangerousKey(input)) return { kind: 'invalid' };
+      for (const key of Object.keys(input)) {
+        if (key !== 'preset' && key !== 'from' && key !== 'to') return { kind: 'invalid' };
+      }
+      if (typeof input.preset !== 'string') return { kind: 'invalid' };
+      const hasFrom = Object.hasOwn(input, 'from');
+      const hasTo = Object.hasOwn(input, 'to');
+      if (hasFrom && typeof input.from !== 'string') return { kind: 'invalid' };
+      if (hasTo && typeof input.to !== 'string') return { kind: 'invalid' };
+      if (input.preset !== 'custom' && (hasFrom || hasTo)) return { kind: 'invalid' }; // 非 custom 携带 from/to → 400
+      const clean = { preset: input.preset };
+      if (hasFrom) clean.from = input.from;
+      if (hasTo) clean.to = input.to;
+      out[block] = clean;
+    }
+    return Object.keys(out).length > 0 ? { kind: 'ok', rangesInput: out } : { kind: 'none' };
+  }
+
+  /** POST /refresh：节流刷新；可选维度入参（ranges）；query / headers 一律忽略（T-05 / T-28-2：不接受 force 等参数）。 */
+  async function handleRefresh(request) {
+    const parsed = parseRefreshBody(request);
+    if (parsed.kind === 'invalid') return errorBody(400, 'bad_request', '请求参数无效'); // T-35：结构非法零出站
+    const rangesInput = parsed.kind === 'ok' ? parsed.rangesInput : null;
+    const result = await refresh({ rangesInput });
     if (!result.ok) {
       return errorBody(409, result.error.code, result.error.message);
     }
@@ -642,12 +812,12 @@ export function createService(options = {}) {
     );
   }
 
-  function route(method, path) {
+  function route(method, path, request) {
     if (path === API_ROUTES.status.path) {
       return method === API_ROUTES.status.method ? handleStatus() : errorBody(405, 'method_not_allowed', '方法不允许');
     }
     if (path === API_ROUTES.refresh.path) {
-      return method === API_ROUTES.refresh.method ? handleRefresh() : errorBody(405, 'method_not_allowed', '方法不允许');
+      return method === API_ROUTES.refresh.method ? handleRefresh(request) : errorBody(405, 'method_not_allowed', '方法不允许');
     }
     return errorBody(404, 'not_found', '接口不存在');
   }
@@ -660,15 +830,15 @@ export function createService(options = {}) {
       if (rawPath.includes('\\') || rawPath.includes('?') || rawPath.includes('#') || /[\u0000-\u001f\u007f]/.test(rawPath)) {
         return errorBody(400, 'bad_request', '请求路径无效');
       }
-      // T-05-2：/status 与 /refresh 只认 method 与 path（body/query/headers 不读取）；
-      // 仅写路由 /reset-use 解析 request.body（T-29-1）。
+      // T-05-2：/status 不读 body/query/headers；/refresh 只额外读取可选的维度入参 body（0.3.0，A-28）；
+      // 写路由 /reset-use 解析 request.body（T-29-1）。query / headers 在任何路由都不读取。
       if (rawPath === API_ROUTES.resetUse.path) {
         if (method !== API_ROUTES.resetUse.method) {
           return errorBody(405, 'method_not_allowed', '方法不允许');
         }
         return await handleResetUse(request);
       }
-      return await route(method, rawPath);
+      return await route(method, rawPath, request);
     } catch {
       // T-02-4：顶层兜底，一切异常映射为固定错误体（不携带堆栈 / 上游原文）。
       return errorBody(500, 'internal', '插件处理失败');

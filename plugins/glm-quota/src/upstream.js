@@ -32,7 +32,8 @@ export function hostOfRegion(region) {
 
 /**
  * 时间参数（裁决 2）：YYYY-MM-DD HH:mm:ss 按 Asia/Shanghai（UTC+8）显式生成——
- * 用 UTC 分量 + 固定偏移换算，不读进程本地时区。endTime 恒为当前时刻，不构造 23:59:59 结尾。
+ * 用 UTC 分量 + 固定偏移换算，不读进程本地时区。时间串只由后端窗口函数给出的毫秒值格式化（0.3.0：预设档 endTime = 当前时刻；
+ * 自选且止日早于今天时 endTime = 止日 23:59:59，由 src/ranges.js 生成毫秒值，此处只格式化）。
  */
 export function formatWindowParam(ms, offsetMs = CN_TIME_OFFSET_MS) {
   const time = Number(ms);
@@ -46,7 +47,7 @@ export function formatWindowParam(ms, offsetMs = CN_TIME_OFFSET_MS) {
   );
 }
 
-/** 上海（+08:00）时区的「今天」00:00:00 起点毫秒；daysBack = 今天往回的天数（含今天：30 天窗口 → 29）。 */
+/** 上海（+08:00）时区的「今天」00:00:00 起点毫秒；daysBack = 今天往回的天数（含今天：近 7 天窗口 → 6）。 */
 export function shanghaiDayStart(nowMs, daysBack, offsetMs = CN_TIME_OFFSET_MS) {
   const time = Number(nowMs);
   if (!Number.isFinite(time) || !Number.isInteger(daysBack) || daysBack < 0) return null;

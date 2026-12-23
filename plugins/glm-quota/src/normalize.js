@@ -10,9 +10,7 @@
  * 两者不一致处兼容两种形态，并以测试 fixture 标注；最终以真实 Key 验证为准（AC-08）。
  */
 import {
-  ACTIVITY_WINDOW_DAYS,
   CN_TIME_OFFSET_MS,
-  DETAIL_WINDOW_DAYS,
   FIVE_HOUR_WINDOW_MAX_MS,
   LIMIT_TYPE_FIVE_HOUR,
   LIMIT_TYPE_MCP,
@@ -398,6 +396,7 @@ function dateKeyOf(value) {
  *   totalUsageDurationMs / currentStreakDays / longestStreakDays；任一缺失 / 非法 → null（页面该卡显示「—」）。
  * - summary 整体不可识别（非对象 / 原型污染）→ null。
  * - series：窗口内日期集合由插件按窗口生成（T-22），上游未给出的日期按 0 显示；升序；每槽 { date, tokens, mcpCalls }。
+ *   序列槽上限 MAX_ACTIVITY_DAYS（0.3.0 起 90，覆盖自选日期 90 天窗口；超上限丢弃多余并标记 truncated）。
  *   series 缺失 / 非数组 → null（页面「图表数据暂不可用」）。
  */
 export function normalizeActivityResponse(data, { startMs, endMs, offsetMs = CN_TIME_OFFSET_MS } = {}) {
@@ -431,9 +430,16 @@ export function normalizeActivityResponse(data, { startMs, endMs, offsetMs = CN_
     }
     if (rawSeries.length > MAX_ACTIVITY_DAYS) dropped = true;
     // 窗口内日期槽（含窗口起点日与今天）：按上海日历日生成，升序补 0。
+    // T-36-7 / T-39-2：槽生成循环以 MAX_ACTIVITY_DAYS 为独立上界（窗口钳制若有缺陷也不会生成超大数组），
+    // 超出上限即截断并标 truncated。
     series = [];
     const pad = (value) => String(value).padStart(2, '0');
-    for (let at = startMs; at <= endMs; at += 86_400_000) {
+    const windowDays = Number.isFinite(startMs) && Number.isFinite(endMs) && endMs >= startMs
+      ? Math.floor((endMs - startMs) / 86_400_000) + 1
+      : 0;
+    const slotCount = Math.min(Math.max(0, windowDays), MAX_ACTIVITY_DAYS);
+    for (let i = 0; i < slotCount; i += 1) {
+      const at = startMs + i * 86_400_000;
       const shifted = new Date(at + offsetMs);
       const date = `${shifted.getUTCFullYear()}-${pad(shifted.getUTCMonth() + 1)}-${pad(shifted.getUTCDate())}`;
       const found = byDate.get(date) || null;
@@ -443,7 +449,7 @@ export function normalizeActivityResponse(data, { startMs, endMs, offsetMs = CN_
         mcpCalls: found ? found.mcpCalls : 0,
       });
     }
-    truncated = dropped || series.length > MAX_ACTIVITY_DAYS;
+    truncated = dropped || windowDays > MAX_ACTIVITY_DAYS || series.length > MAX_ACTIVITY_DAYS;
   }
   return { summary, series, ...(truncated ? { truncated: true } : {}) };
 }
@@ -571,9 +577,11 @@ function modelNameOf(item) {
  * - MODEL：granularity（只认 HOUR/DAY，其余 null 不画分桶图）、metrics 4 项直取（不自算；比率 value 与 trend
  *   按整响应证据从真实 0–1 量纲归一到 0–100，见 isFractionRatioDomain）、
  *   models（三段数组求和 + totalTokensUsage 求和、按 total 降序、名称 modelName→modelCode）、
- *   buckets（A-23，0.2.1：合计 = 各模型 totalTokensUsage 同下标求和、桶数以 periodTypes 长度为准，模型数组
- *   短 / 缺按 0 补齐；仅当没有任何模型带分列数组时回退顶层 totalTokensUsage 键（按最短取值的兼容形态）；
- *   periodTypes 只认 PEAK/OFF_PEAK（未知按非高峰）；at = 窗口起点 + granularity × 桶序号，A-21）。
+ *   buckets（A-23，0.2.1：合计 = 各模型 totalTokensUsage 同下标求和，模型数组短 / 缺按 0 补齐；仅当没有任何
+ *   模型带分列数组时回退顶层 totalTokensUsage 键（按最短取值的兼容形态）；at = 窗口起点 + granularity × 桶序号，A-21）。
+ *   桶数（0.3.0 R-031）：periodTypes 为数组时以其长度为准（HOUR 真实形态不变）；真实 DAY 形态（近 7 天 / 自选长窗口）
+ *   顶层无 periodTypes → 依次回退 xTime 长度 → 各模型序列最大长度 → 顶层 totalTokensUsage 长度，不再整图消失。
+ *   peak：periodTypes 为数组且长度与 xTime（存在且非空时）一致时才采信，只认 PEAK（未知按非高峰）；缺失 / 不匹配 → 一律 false。
  * - MCP：totalCalls（totalUsage.totalMcpCalls 直取）、items（mcpCallCount 求和 + 占比分母 totalMcpCalls、降序、
  *   名称回退链按区服）。
  * - 超上限截断并标记 truncated（页面提示「数据较多，仅显示前 N 项」）。
@@ -654,22 +662,33 @@ export function normalizeUsageDetailResponse(data, { usageType, region = 'cn', s
     modelSeriesList.push(sumCountArraySeries(item.totalTokensUsage));
   }
   models.sort((a, b) => (b.total ?? -1) - (a.total ?? -1) || a.name.localeCompare(b.name));
-  // 分桶趋势（P1 / AC-14 / A-23，0.2.1 修复）：
-  // 合计 = 各模型 totalTokensUsage[bucket] 按同下标求和（与「按模型」图同源、两图总数自洽）；桶数以
-  // periodTypes 长度为准（上限 MAX_BUCKETS，超出截断并标记）：某模型数组较短 / 为空 / 缺失时缺位按 0，
-  // 不因此截断或整图消失，模型数组超出桶数的部分丢弃。仅当没有任何模型带可用 totalTokensUsage 序列时
-  // 才回退顶层 totalTokensUsage 键（0.2.0 的按最短取值，兼容形态）；两者皆无 → buckets=null。
-  // periodTypes 只认 PEAK/OFF_PEAK（未知值按非高峰）。脏值沿用桶级规则：tokens=0、valid=false，不产生 NaN。
+  // 分桶趋势（P1 / AC-14 / A-23，0.2.1 修复；0.3.0 R-031 periodTypes 缺省容错）：
+  // 合计 = 各模型 totalTokensUsage[bucket] 按同下标求和（与「按模型」图同源、两图总数自洽）。
+  // 桶数 axisLength（上限 MAX_BUCKETS，超出截断并标记）：periodTypes 为数组时以其长度为准（HOUR 真实形态不变）；
+  // 真实 DAY 形态（近 7 天 / 自选长窗口）顶层无 periodTypes（04 实测仅 modelDataList / modelSummaryList / totalUsage /
+  // xTime）→ 依次回退 xTime 长度（只读长度、不解析字符串）→ 各模型序列最大长度 → 顶层 totalTokensUsage 长度，
+  // 不再因缺键整图消失。某模型数组较短 / 为空 / 缺失时缺位按 0，不因此截断或整图消失，模型数组超出桶数的部分丢弃。
+  // 仅当没有任何模型带可用 totalTokensUsage 序列时才回退顶层 totalTokensUsage 键（0.2.0 的按最短取值，兼容形态）；
+  // 两者皆无且无桶数来源 → buckets=null。
+  // peak（高峰标记）：periodTypes 为数组且长度与 xTime（存在且非空时）一致时才采信，只认 PEAK（未知值按非高峰）；
+  // periodTypes 缺失或长度不匹配 → 一律 false（接口未给高峰标记时不臆造；页面无条纹但不缺图）。
+  // 脏值沿用桶级规则：tokens=0、valid=false，不产生 NaN。modelSummaryList 等未知键不读取、不投影。
   const periodTypes = Array.isArray(section.periodTypes) ? section.periodTypes : null;
+  const xTimeLength = Array.isArray(section.xTime) && section.xTime.length > 0 ? section.xTime.length : null;
   const bucketSource = Array.isArray(section.totalTokensUsage) ? section.totalTokensUsage : null;
   const modelSeries = modelSeriesList.filter((series) => series !== null); // 序列非法 / 空的模型不参与求和（与其「按模型」合计 = — 一致）
+  const seriesMaxLength = modelSeries.length > 0 ? Math.max(...modelSeries.map((series) => series.length)) : 0;
+  const axisLength = periodTypes
+    ? periodTypes.length
+    : (xTimeLength !== null ? xTimeLength : (seriesMaxLength > 0 ? seriesMaxLength : (bucketSource ? bucketSource.length : 0)));
+  const peakTrusted = Boolean(periodTypes) && (xTimeLength === null || periodTypes.length === xTimeLength);
   let buckets = null;
-  if (periodTypes && granularity && granularityHint !== false && (modelSeries.length > 0 || bucketSource)) {
-    const length = Math.min(periodTypes.length, MAX_BUCKETS);
-    const topLength = bucketSource ? Math.min(periodTypes.length, bucketSource.length, MAX_BUCKETS) : 0;
+  if (axisLength > 0 && granularity && granularityHint !== false && (modelSeries.length > 0 || bucketSource)) {
+    const length = Math.min(axisLength, MAX_BUCKETS);
+    const topLength = bucketSource ? Math.min(axisLength, bucketSource.length, MAX_BUCKETS) : 0;
     const itemCount = modelSeries.length > 0 ? length : topLength;
-    // 截断标记：按模型求和时桶数以 periodTypes 为准；顶层键兼容形态沿用「按最短取值」的判定
-    const totalLength = modelSeries.length > 0 ? periodTypes.length : Math.min(periodTypes.length, bucketSource ? bucketSource.length : 0);
+    // 截断标记：按模型求和时桶数以 axisLength 为准；顶层键兼容形态沿用「按最短取值」的判定
+    const totalLength = modelSeries.length > 0 ? axisLength : Math.min(axisLength, bucketSource ? bucketSource.length : 0);
     if (itemCount > 0) {
       const stepMs = granularity === 'DAY' ? 86_400_000 : 3_600_000;
       const items = [];
@@ -702,7 +721,7 @@ export function normalizeUsageDetailResponse(data, { usageType, region = 'cn', s
           at: startMs !== undefined && Number.isFinite(startMs) ? startMs + index * stepMs : null,
           tokens: tokens ?? 0,
           valid,
-          peak: periodTypes[index] === 'PEAK',
+          peak: peakTrusted && periodTypes[index] === 'PEAK', // 无 periodTypes / 长度不匹配 → false（不臆造高峰）
         });
       }
       buckets = { items, ...(totalLength > MAX_BUCKETS ? { truncated: true } : {}) };

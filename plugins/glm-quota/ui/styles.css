@@ -509,6 +509,122 @@ body {
   overflow-wrap: anywhere;
 }
 
+/* 统计维度（0.3.0，02 §20）：区块头标题 + 窗口同行（窄屏自动折两行）。 */
+.section-head-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px 12px;
+  min-width: 0;
+  width: 100%;
+}
+
+/* 分段切换（radiogroup；零依赖 button 组，轨道 + 选中块；不设 overflow，焦点环不裁切）。 */
+.segmented {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  padding: 3px;
+  max-width: 100%;
+  min-width: 0;
+  background: var(--color-surface-sunken);
+  border: 1px solid var(--sd-border-soft);
+  border-radius: var(--radius-sm);
+}
+
+.seg {
+  appearance: none;
+  min-height: var(--tap-min);
+  padding: 0 10px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--color-text-soft);
+  font: inherit;
+  font-size: var(--text-meta);
+  line-height: var(--text-meta-line);
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.seg:hover:not([aria-checked='true']) {
+  color: var(--color-text);
+  background: var(--color-surface-hover);
+}
+
+/* 选中态 = aria-checked + 文字色 + 底色 + 1px 边框 + 字重 600（不只靠颜色）。 */
+.seg[aria-checked='true'] {
+  color: var(--color-accent);
+  background: var(--color-surface-raised);
+  border-color: var(--color-accent);
+  font-weight: 600;
+}
+
+/* 自选日期表单（隐藏时由 [hidden] 规则收起；原生 date 输入随 color-scheme 适配两主题）。 */
+.range-custom {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+}
+
+.range-field {
+  display: grid;
+  gap: 4px;
+  flex: 1 1 150px;
+  min-width: 0;
+}
+
+.range-label {
+  font-size: var(--text-meta);
+  line-height: var(--text-meta-line);
+  color: var(--color-muted);
+}
+
+.range-input {
+  width: 100%;
+  min-width: 0;
+  min-height: var(--tap-min);
+  padding: 0 8px;
+  border: 1px solid var(--color-border-control);
+  border-radius: var(--radius-xs);
+  background: var(--color-surface-sunken);
+  color: var(--color-text);
+  font: inherit;
+  font-size: var(--text-meta);
+  font-family: var(--font-mono);
+}
+
+/* 窄屏「应用」通栏（基础样式覆盖 <720），≥720 内改回自适应宽。 */
+.range-custom .btn {
+  flex: 1 1 100%;
+}
+
+.range-hint {
+  margin: 0;
+  font-size: var(--text-meta);
+  line-height: var(--text-meta-line);
+  color: var(--color-warn);
+  overflow-wrap: anywhere;
+}
+
+.range-hint.info {
+  color: var(--color-muted);
+}
+
+/* 当日摘要说明条（复用 .notice 形态；活跃度当日档显示，不渲染合并图）。 */
+.range-note {
+  margin: 0;
+  color: var(--color-text-soft);
+  font-size: var(--text-meta);
+  line-height: var(--text-meta-line);
+}
+
 .state {
   margin: 0;
   padding: 16px;
@@ -803,6 +919,74 @@ body {
   overflow-wrap: anywhere;
 }
 
+/* 重置卡自选列表（0.3.0，AC-24）：原生 radio + 整块可点 label；选中态 = 原生圆点 + 边框 + 软底 + 标题字重。 */
+.reset-choices {
+  border: 0;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+  display: grid;
+  gap: 8px;
+}
+
+.choice {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+}
+
+.choice input[type='radio'] {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin: 12px 0 0;
+  accent-color: var(--color-accent);
+}
+
+.choice-body {
+  flex: 1;
+  min-width: 0;
+  min-height: var(--tap-min);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  padding: 8px 12px;
+  border: 1px solid var(--sd-border-card);
+  border-radius: var(--radius-sm);
+  background: var(--color-surface);
+  font-size: var(--text-meta);
+  line-height: var(--text-meta-line);
+  color: var(--color-text-soft);
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.choice-title {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text);
+}
+
+.choice-tag {
+  padding: 0 6px;
+  border-radius: var(--radius-xs);
+  background: var(--color-surface-sunken);
+  color: var(--color-muted);
+  font-size: var(--text-hint);
+}
+
+.choice input:checked + .choice-body {
+  border-color: var(--color-accent);
+  background: var(--color-accent-soft);
+  color: var(--color-text);
+}
+
+.choice input:checked + .choice-body .choice-title {
+  font-weight: 600;
+}
+
 /* ---------- 统计井与图表（02 §5 / §7.2） ---------- */
 
 .panel {
@@ -970,6 +1154,13 @@ body {
     var(--color-chart-2);
 }
 
+/* 合并图图例的「MCP 调用」：点线图标（形状 + 颜色，不只靠颜色；0.3.0）。 */
+.swatch.line-2 {
+  background:
+    radial-gradient(circle, var(--color-chart-2) 2.5px, transparent 3px) center / 7px 7px no-repeat,
+    linear-gradient(var(--color-chart-2), var(--color-chart-2)) center / 12px 2px no-repeat;
+}
+
 .chart-scroll {
   overflow-x: auto;
   min-width: 0;
@@ -980,15 +1171,18 @@ body {
   height: 144px;
 }
 
-svg.svg-mini {
-  height: 40px;
-}
-
 .chart-scroll svg .bar {
   fill: var(--color-chart-1);
 }
 
-.chart-scroll svg .bar-mcp {
+/* 活跃度合并图（0.3.0，AC-29）：MCP 调用为圆点 + 折线（次轴独立归一）；0.2.x 的迷你图样式已删除。 */
+.chart-scroll svg .mcp-line {
+  stroke: var(--color-chart-2);
+  stroke-width: 1.5;
+  fill: none;
+}
+
+.chart-scroll svg .mcp-dot {
   fill: var(--color-chart-2);
 }
 
@@ -1334,6 +1528,11 @@ dialog.dialog p {
 
   .dialog-foot {
     gap: 8px;
+  }
+
+  .range-custom .btn {
+    flex: 0 0 auto;
+    min-width: 88px;
   }
 }
 
