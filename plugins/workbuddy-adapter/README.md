@@ -1,6 +1,6 @@
 # WorkBuddy 适配器（`workbuddy-adapter`）
 
-Subdeck L2 插件（`type: ai-adapter`，`apiVersion: host.v1`，当前 `0.2.7`）：把若干 WorkBuddy 账号池化成一个 **OpenAI 兼容网关**（`/plugin-http/workbuddy-adapter/v1`），包含账号池、登录态加密存储、OAuth/导入、Token 刷新、积分/模型同步、调度/冷却/会话绑定、对外 API Key、OpenAI Chat/Models 数据面（流式与非流式）、**每日自动签到（v0.2.4 起）**与 UI。
+Subdeck L2 插件（`type: ai-adapter`，`apiVersion: host.v1`，当前 `0.2.8`）：把若干 WorkBuddy 账号池化成一个 **OpenAI 兼容网关**（`/plugin-http/workbuddy-adapter/v1`），包含账号池、登录态加密存储、OAuth/导入、Token 刷新、积分/模型同步、调度/冷却/会话绑定、对外 API Key、OpenAI Chat/Models 数据面（流式与非流式）、**每日自动签到（v0.2.4 起）**与 UI。
 
 ## 对外使用（OpenAI 兼容网关）
 
@@ -209,7 +209,8 @@ npm run check
 
 ## 版本与回滚
 
-- `version: 0.2.7`，兼容 `subdeck >=4.25.0`（宿主公共路由自 4.25.0 提供；4.25.0 起的公共路由加固在后续 4.26.x 未变更，故维持 4.25.0），`dataVersion: 1`（无数据迁移；新字段带默认值读取）。
+- `version: 0.2.8`，兼容 `subdeck >=4.25.0`（宿主公共路由自 4.25.0 提供；4.25.0 起的公共路由加固在后续 4.26.x 未变更，故维持 4.25.0），`dataVersion: 1`（无数据迁移；新字段带默认值读取）。
+- **升级提示（0.2.8）**：修复上游文本回复末尾空壳 `tool_calls`（`{index:0,type:"function",function:{name:""}}`，无 id/函数名/参数）被透传为幽灵工具调用的缺陷——流式下转发为 `delta.tool_calls`，Anthropic 客户端会收到 `name:""` 的 `tool_use` 块并反复调用不存在的工具，下一轮历史带上空名工具调用后上游又会返回 400（`invalid_request_error`）。现于工具调用累积器忽略空壳项，流式帧过滤后保留 `finish_reason` / `usage`；非流式同样不聚合幽灵调用。权限集合、`hostApi`、网络白名单、`configSchema`、依赖与数据文件均不变。
 - **升级提示（0.2.7）**：修复客户端系统提示词指纹剥离对多块 system 失效——Claude Code 2.1.346 sdk-cli 的 system 依次为 `x-anthropic-billing-header: ...; cc_entrypoint=sdk-cli;`、`You are a Claude agent, built on Anthropic's Claude Agent SDK.` 与行为指引三段，Anthropic→OpenAI 转换后拼接为一条字符串，首段不再是 `You are Claude Code`，旧规则未命中导致整条发往上游并触发业务码 `11128`（渠道校验，对外 400 `content_policy_violation`）。现改为按 `\n\n` 分块匹配已知指纹前缀，任一块命中即整条移除并回退默认系统提示词。仅影响 system/developer 消息处理，不碰 user 内容；权限集合、`hostApi`、网络白名单、`configSchema`、依赖与数据文件均不变。
 - **升级提示（0.2.6）**：UI 账号池表格排版收敛——7 列并为 5 列（区服/域并入首列「账号 / 今日签到」，状态与统计合并为「状态 / 统计」），表格最小宽度 1197→968px，宿主内容框典型宽度（约 1000–1200px）不再横向滚动、行内操作按钮始终可见；数据面、权限集合、`hostApi`、网络白名单、`configSchema`、依赖与数据文件均不变。
 - **升级提示（0.2.5）**：网关请求校验放宽——assistant 消息带 `tool_calls` 时 `content: null` 合法（OpenAI 标准形态），并向上游透传 `assistant.tool_calls` / `tool.tool_call_id`（白名单重建）；此前这类工具调用会话在网关层被判 400、聚合层按终态失败不再换号。权限集合、`hostApi`、网络白名单、`configSchema`、依赖与数据文件均不变。

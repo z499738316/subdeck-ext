@@ -110,6 +110,23 @@ test('GSSE-03/04 工具调用累积器：纯增量直通；累计快照补差；
   assert.equal(noId.toList()[0].type, 'function');
 });
 
+test('GSSE-04b 工具调用累积器：空壳 tool_calls（空名/空参/无 id）忽略，不产生幽灵调用', () => {
+  const acc = createToolCallAccumulator();
+  assert.deepEqual(acc.ingest([{ index: 0, type: 'function', function: { name: '' } }]), [], '空名占位帧不输出');
+  assert.deepEqual(acc.ingest([{ index: 0, type: 'function', function: { name: '', arguments: '' } }]), []);
+  assert.equal(acc.hasAny(), false, '不建槽');
+  assert.deepEqual(acc.toList(), []);
+
+  // 正常工具调用序列不受影响；已存在槽位收到空名空参噪声不报冲突、不输出
+  const first = acc.ingest([{ index: 0, id: 'call_1', type: 'function', function: { name: 'f', arguments: '{"a":' } }]);
+  assert.equal(first.length, 1);
+  assert.equal(first[0].function.name, 'f');
+  assert.deepEqual(acc.ingest([{ index: 0, function: { name: '', arguments: '' } }]), []);
+  assert.deepEqual(acc.ingest([{ index: 0, function: { arguments: '1}' } }]), [{ index: 0, function: { arguments: '1}' } }]);
+  assert.equal(acc.toList()[0].function.name, 'f');
+  assert.deepEqual(JSON.parse(acc.toList()[0].function.arguments), { a: 1 });
+});
+
 test('GSSE-08 保守处理：注释/心跳/无法解析帧忽略；SSE 解析缓冲有界', () => {
   assert.equal(interpretSseFrame(': keep-alive').kind, 'empty');
   assert.equal(interpretSseFrame('').kind, 'empty');

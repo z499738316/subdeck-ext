@@ -175,12 +175,20 @@ export function createToolCallAccumulator() {
       for (const call of list) {
         if (!call || typeof call !== 'object') continue;
         const index = Number.isInteger(call.index) ? call.index : 0;
+        const incoming = { id: call.id, type: call.type, name: call.function?.name, args: call.function?.arguments };
+        // 空壳 tool_call（无 id、无函数名、无参数，如上游文本回复末尾的占位帧）不建槽、不输出
+        if (
+          !(typeof incoming.id === 'string' && incoming.id)
+          && !(typeof incoming.name === 'string' && incoming.name)
+          && !(typeof incoming.args === 'string' && incoming.args)
+        ) {
+          continue;
+        }
         const slot = slotOf(index);
         // 下游统一发 OpenAI 形状：{index, id?, type?, function?: {name?, arguments?}}（只发纯增量）
         const emit = { index };
         const fn = {};
         let changed = false;
-        const incoming = { id: call.id, type: call.type, name: call.function?.name, args: call.function?.arguments };
         if (typeof incoming.id === 'string' && incoming.id && incoming.id !== slot.id) {
           if (slot.id && slot.id !== incoming.id) return null; // 冲突：按错误帧处理
           slot.id = incoming.id;
@@ -192,7 +200,7 @@ export function createToolCallAccumulator() {
           emit.type = incoming.type;
           changed = true;
         }
-        if (typeof incoming.name === 'string') {
+        if (typeof incoming.name === 'string' && incoming.name) {
           if (slot.name && incoming.name === slot.name) {
             // 快照模式：同名重复 = 未变化，跳过
           } else if (!slot.name) {

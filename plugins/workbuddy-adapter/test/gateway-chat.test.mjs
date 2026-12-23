@@ -230,6 +230,37 @@ test('GSSE-02/03/04/05 流式工具调用增量（含快照模式）；推理/re
   assert.equal(chunks.at(-1).choices[0].finish_reason, 'tool_calls');
 });
 
+test('GSSE-04c 上游文本回复末尾空壳 tool_calls 帧：流式/非流式均不下发幽灵工具调用且保留 finish_reason', async (t) => {
+  const script = sseScript([
+    { t: 'frame', delta: { role: 'assistant', content: 'OK' } },
+    {
+      t: 'frame',
+      delta: { tool_calls: [{ index: 0, type: 'function', function: { name: '' } }] },
+      finish_reason: 'stop',
+      usage: { prompt_tokens: 34, completion_tokens: 3, total_tokens: 37 },
+    },
+    { t: 'done' },
+  ]);
+  const ctx = await setupGateway(t, { accountCount: 1, scripts: { 0: script } });
+
+  const streamed = await ctx.call({ method: 'POST', path: '/v1/chat/completions', bodyText: JSON.stringify(ctx.chatBody({ stream: true })) });
+  assert.equal(streamed.status, 200, streamed.raw);
+  const frames = parseSseFrames(streamed.raw);
+  const chunks = frames.filter((frame) => frame !== '[DONE]');
+  assert.equal(chunks.some((chunk) => Array.isArray(chunk.choices[0].delta.tool_calls)), false, '不下发幽灵 tool_calls');
+  assert.equal(chunks.map((chunk) => chunk.choices[0].delta.content || '').join(''), 'OK');
+  const last = chunks.at(-1);
+  assert.equal(last.choices[0].finish_reason, 'stop', '保留上游终态帧');
+  assert.equal(last.usage.total_tokens, 37, '保留 usage');
+
+  const nonstreamed = await ctx.call({ method: 'POST', path: '/v1/chat/completions', bodyText: JSON.stringify(ctx.chatBody({ stream: false })) });
+  assert.equal(nonstreamed.status, 200, nonstreamed.raw);
+  const body = JSON.parse(nonstreamed.raw);
+  assert.equal(body.choices[0].message.content, 'OK');
+  assert.equal(body.choices[0].message.tool_calls, undefined, '非流式不聚合幽灵 tool_calls');
+  assert.equal(body.choices[0].finish_reason, 'stop');
+});
+
 test('GSSE-06 上游无 finish_reason 直接收尾 → 转换层合成终态帧再发 [DONE]', async (t) => {
   const ctx = await setupGateway(t, {
     accountCount: 1,

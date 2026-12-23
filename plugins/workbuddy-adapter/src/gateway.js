@@ -795,10 +795,15 @@ async function consumeStream(ctx) {
               upstreamError = { kind: 'tool_conflict', codeText: '', message: '' };
               return;
             }
-            if (increment.length === 0) continue;
-            delta.tool_calls = increment;
+            if (increment.length === 0) {
+              // 空壳 tool_calls（如上游文本回复末尾的空名占位帧）过滤后不转发该字段；
+              // 若本帧同时带 finish_reason / usage，仍按普通帧下发，避免丢失终态。
+              delete delta.tool_calls;
+            } else {
+              delta.tool_calls = increment;
+            }
           }
-          if (!built.emitted && !built.finishReason) continue; // 空增量噪声不转发
+          if (Object.keys(delta).length === 0 && !built.finishReason) continue; // 空增量噪声不转发
           await writeDownstream(built.chunk);
           if (built.finishReason) downstream.finishSent = true;
           aggregate.ingestChunk(event.chunk);
