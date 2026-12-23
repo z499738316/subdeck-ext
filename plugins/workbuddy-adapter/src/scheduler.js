@@ -1,8 +1,9 @@
-/* 账号池调度：健康过滤、会话亲和、优先级/余额/LRU、防撞号、错误分类与冷却。 */
+/* 账号池调度：健康过滤、会话亲和、优先级/临期积分(FEFO)/余额/LRU、防撞号、错误分类与冷却。 */
 import {
   ACTIVE_BINDING_WINDOW_MS,
   ANTI_COLLISION_MS,
   BINDING_TTL_MS,
+  EXPIRY_FEFO_WINDOW_MS,
   ERROR_THRESHOLD,
   ERROR_WINDOW_MS,
   MAX_SESSION_SWITCHES,
@@ -354,9 +355,25 @@ export function selectAccount({
     const remain = account.quota?.remain;
     return typeof remain === 'number' && Number.isFinite(remain) ? remain : -1;
   };
+  // FEFO（先到期先用，v0.3.5）：临近到期仍可消耗的积分（默认 7 天内）越多越优先；
+  // 无临期积分的账号该值为 0，自然排在有临期积分的账号之后。
+  const expiringSoon = (account, windowMs = EXPIRY_FEFO_WINDOW_MS) => {
+    const packages = Array.isArray(account.quota?.packages) ? account.quota.packages : [];
+    let total = 0;
+    for (const pkg of packages) {
+      const expiresAt = Date.parse(pkg?.expiresAt);
+      if (!Number.isFinite(expiresAt) || expiresAt <= nowMs) continue;
+      if (expiresAt - nowMs > windowMs) continue;
+      const remain = Number(pkg?.remain);
+      if (Number.isFinite(remain) && remain > 0) total += remain;
+    }
+    return total;
+  };
   const ranked = [...pool].sort((a, b) => {
     const priorityDiff = (Number(b.priority) || 0) - (Number(a.priority) || 0);
     if (priorityDiff !== 0) return priorityDiff;
+    const fefoDiff = expiringSoon(b) - expiringSoon(a);
+    if (fefoDiff !== 0) return fefoDiff;
     const quotaDiff = quotaValue(b) - quotaValue(a);
     if (quotaDiff !== 0) return quotaDiff;
     const lastUsedDiff = (Number(a.lastUsedAt) || 0) - (Number(b.lastUsedAt) || 0);

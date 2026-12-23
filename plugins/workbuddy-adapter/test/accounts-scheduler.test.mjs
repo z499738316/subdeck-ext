@@ -312,3 +312,51 @@ test('selectAccount：健康过滤、优先级/额度/LRU、防撞号、会话�
   const pruned = pruneBindingState(first.bindingState, nowMs + 31 * 24 * 3600 * 1000);
   assert.equal(Object.keys(pruned.bindings).length, 0);
 });
+
+test('selectAccount：FEFO 临期积分优先（v0.3.5）', () => {
+  const nowMs = 1_700_000_000_000;
+  const day = 24 * 3600 * 1000;
+
+  // 临期积分多的账号优先于余额更高的账号（同优先级）
+  const fefo = [
+    makeAccount('acc_0000000000000001', { quota: { remain: 4000, packages: [] } }),
+    makeAccount('acc_0000000000000002', {
+      quota: {
+        remain: 2200,
+        packages: [
+          { name: 'p1', total: 500, remain: 500, expiresAt: new Date(nowMs + 2 * day).toISOString() },
+          { name: 'p2', total: 1500, remain: 1500, expiresAt: new Date(nowMs + 20 * day).toISOString() },
+        ],
+      },
+    }),
+  ];
+  assert.equal(selectAccount({ accounts: fefo, model: 'deepseek-v4-pro', realm: 'cn', nowMs }).account.id, 'acc_0000000000000002');
+
+  // 临期窗口（7 天）外的积分不计入
+  const outsideWindow = [
+    makeAccount('acc_0000000000000001', { quota: { remain: 4000, packages: [{ name: 'far', total: 900, remain: 900, expiresAt: new Date(nowMs + 8 * day).toISOString() }] } }),
+    makeAccount('acc_0000000000000002', { quota: { remain: 2200, packages: [{ name: 'near', total: 100, remain: 100, expiresAt: new Date(nowMs + 6 * day).toISOString() }] } }),
+  ];
+  assert.equal(selectAccount({ accounts: outsideWindow, model: 'deepseek-v4-pro', realm: 'cn', nowMs }).account.id, 'acc_0000000000000002');
+
+  // 已过期积分包不参与
+  const expired = [
+    makeAccount('acc_0000000000000001', { quota: { remain: 4000, packages: [{ name: 'old', total: 500, remain: 500, expiresAt: new Date(nowMs - day).toISOString() }] } }),
+    makeAccount('acc_0000000000000002', { quota: { remain: 100, packages: [{ name: 'near', total: 10, remain: 10, expiresAt: new Date(nowMs + day).toISOString() }] } }),
+  ];
+  assert.equal(selectAccount({ accounts: expired, model: 'deepseek-v4-pro', realm: 'cn', nowMs }).account.id, 'acc_0000000000000002');
+
+  // 无临期积分时回落到余额排序（两号都无临期）
+  const fallback = [
+    makeAccount('acc_0000000000000001', { quota: { remain: 4000, packages: [] } }),
+    makeAccount('acc_0000000000000002', { quota: { remain: 100, packages: [] } }),
+  ];
+  assert.equal(selectAccount({ accounts: fallback, model: 'deepseek-v4-pro', realm: 'cn', nowMs }).account.id, 'acc_0000000000000001');
+
+  // 优先级仍高于 FEFO
+  const priorityFirst = [
+    makeAccount('acc_0000000000000001', { priority: 10, quota: { remain: 100, packages: [] } }),
+    makeAccount('acc_0000000000000002', { priority: 0, quota: { remain: 100, packages: [{ name: 'near', total: 900, remain: 900, expiresAt: new Date(nowMs + day).toISOString() }] } }),
+  ];
+  assert.equal(selectAccount({ accounts: priorityFirst, model: 'deepseek-v4-pro', realm: 'cn', nowMs }).account.id, 'acc_0000000000000001');
+});

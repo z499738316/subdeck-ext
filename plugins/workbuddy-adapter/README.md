@@ -1,6 +1,6 @@
 # WorkBuddy 适配器（`workbuddy-adapter`）
 
-Subdeck L2 插件（`type: ai-adapter`，`apiVersion: host.v1`，当前 `0.3.4`）：把若干 WorkBuddy 账号池化成一个 **OpenAI 兼容网关**（`/plugin-http/workbuddy-adapter/v1`），包含账号池、登录态加密存储、OAuth/导入、Token 刷新、积分/模型同步（后台自动刷新与积分到期明细）、调度/冷却/会话绑定、对外 API Key、OpenAI Chat/Models 数据面（流式与非流式，**v0.3.0 起支持图片输入**）、**每日自动签到（v0.2.4 起）**与 UI。
+Subdeck L2 插件（`type: ai-adapter`，`apiVersion: host.v1`，当前 `0.3.5`）：把若干 WorkBuddy 账号池化成一个 **OpenAI 兼容网关**（`/plugin-http/workbuddy-adapter/v1`），包含账号池、登录态加密存储、OAuth/导入、Token 刷新、积分/模型同步（后台自动刷新与积分到期明细）、调度/冷却/会话绑定、对外 API Key、OpenAI Chat/Models 数据面（流式与非流式，**v0.3.0 起支持图片输入**）、**每日自动签到（v0.2.4 起）**与 UI。
 
 ## 对外使用（OpenAI 兼容网关）
 
@@ -50,7 +50,7 @@ Subdeck L2 插件（`type: ai-adapter`，`apiVersion: host.v1`，当前 `0.3.4`�
 - **上游请求头**：对齐桌面端/CLI 身份画像（`User-Agent`、`X-Product: SaaS`、`X-Client-Version/Platform/Product`、`X-Request-ID`、`X-Requested-With`、`X-User-Id`/`X-Enterprise-Id`/`X-Tenant-Id`/`X-Department-Info`/`X-Domain` 等）；不发送 `X-Machine-ID`/`X-Session-ID`；对话接口另带桌面端 IDE/agent 头与环境追踪头（均由插件派生，不读取任何客户端入站头）。
 - **账号池调度**：
   - 健康过滤：启用、未冷却、未 `auth_expired`、余额 >0、区服/模型白名单/已同步模型匹配、排除已尝试；
-  - 排序：优先级 → 剩余额度 → LRU → 实时压力（在途请求/近期 429）→ 绑定负载；防撞号（`lastPickedAt`）；账号级 `maxConcurrency`/`rpm` 字段当前**未强制**（见已知限制）；
+  - 排序（**v0.3.5 起 FEFO 先到期先用**）：优先级 → 临期积分（7 天内到期的剩余积分合计，多的优先；无临期为 0）→ 剩余额度 → LRU → 实时压力（在途请求/近期 429）→ 绑定负载；临期积分依据账号 `quota.packages[]`（后台刷新写入），过期包不计入；防撞号（`lastPickedAt`）；账号级 `maxConcurrency`/`rpm` 字段当前**未强制**（见已知限制）；
   - 会话亲和：`租户（Key 记录 id）+ 会话哈希 + model` 绑定账号，持久化在 `bindings.json`，TTL 30 天；绑定账号不可用则解绑重绑；60 秒内同会话同模型最多切换 3 次（超过 429）；
   - 错误分类与冷却：WorkBuddy 业务码 `11128`（内容审核/渠道校验，不换号/不冷却）、`6004`（quota_window，限流窗口，解析重置墙钟做冷却）、`14018`/HTTP 402（quota）、`11140`（restricted，换号 + 长冷却）、HTTP 401（auth，置 `authExpired` + 冷却）、429/5xx、网络层、未知码（不猜测）；支持 `Retry-After`；换号耗尽按末次类别映射（14018→402、6004→429、11140→402、裸 429→429、auth→502）；
   - 状态计算与脱敏视图。
@@ -228,7 +228,8 @@ npm run check
 
 ## 版本与回滚
 
-- `version: 0.3.4`，兼容 `subdeck >=4.25.0`（宿主公共路由自 4.25.0 提供；4.25.0 起的公共路由加固在后续 4.26.x 未变更，故维持 4.25.0），`dataVersion: 1`（无数据迁移；新字段带默认值读取）。
+- `version: 0.3.5`，兼容 `subdeck >=4.25.0`（宿主公共路由自 4.25.0 提供；4.25.0 起的公共路由加固在后续 4.26.x 未变更，故维持 4.25.0），`dataVersion: 1`（无数据迁移；新字段带默认值读取）。
+- **升级提示（0.3.5）**：账号调度排序新增 FEFO（先到期先用）——同优先级下「7 天内到期的剩余积分」多的账号优先，无临期积分再按原「剩余额度 → LRU → 压力」排序；临期数据来自后台刷新已写入的 `quota.packages[]`（0.3.2 起），过期包不计入。会话亲和、冷却、错误分类、权限集合、`hostApi`、网络白名单、配置项、依赖与 `dataVersion` 均不变。
 - **升级提示（0.3.4）**：积分到期展示收敛——顶部统计新增第 5 张卡片「最近到期积分」（显示全池最早到期日的剩余积分合计与到期日期，悬停显示各到期日汇总 + 各账号积分包明细）；账号行积分列不再平铺所有到期日，只显示「最近到期 YYYY-MM-DD · X 积分」，悬停提示保留全部积分包名称/余量/到期时间。仅 UI 展示变化，API/落盘结构、权限集合、`hostApi`、网络白名单、配置项、依赖、数据文件与 `dataVersion` 均不变。
 - **升级提示（0.3.3）**：账号列表显示名内联备注——有备注时显示「名称（备注）」（如 `忙碌的咸鱼（陶洪）`），无备注只显示名称、不显示括号，原备注独立行移除；搜索仍可按备注匹配；签到按钮 `aria-label`、删除确认、页头批量刷新失败列表同步使用该显示名。仅 UI 展示变化，权限集合、`hostApi`、网络白名单、配置项、依赖、数据文件与 `dataVersion` 均不变。
 - **升级提示（0.3.2）**：账号积分新增到期明细——余额查询解析各 credits 积分包的剩余量与到期时间（优先 `ExpiredTime`，其次 `CycleEndTime` 按北京时间，回退 `DeductionEndTime`），落盘/账号视图 `quota` 新增 `expiresAt` 与 `packages`；UI 积分列新增「到期 YYYY-MM-DD（剩余）」一行（同到期日合并，按到期日升序），悬停显示各积分包名称/余量/到期时间；签到后余额同步同样保留到期明细。**存量账号升级后需刷新一次模型与积分（或等后台自动刷新，默认 5 分钟）才有到期数据**；权限集合、`hostApi`、网络白名单、配置项、依赖与 `dataVersion` 均不变。

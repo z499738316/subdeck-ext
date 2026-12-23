@@ -1,6 +1,6 @@
 /* WorkBuddy 适配器常量与平台能力占位。 */
 export const PLUGIN_ID = 'workbuddy-adapter';
-export const PLUGIN_VERSION = '0.3.4';
+export const PLUGIN_VERSION = '0.3.5';
 
 export const REALMS = Object.freeze(['cn', 'global']);
 export const REALM_LABELS = Object.freeze({ cn: '国内版', global: '国际版' });
@@ -70,6 +70,8 @@ export const MAX_SESSION_SWITCHES = 3;
 export const ERROR_WINDOW_MS = 5 * 60 * 1000;
 export const ERROR_THRESHOLD = 5;
 export const ANTI_COLLISION_MS = 100;
+/** FEFO 调度（v0.3.5）：临近到期积分纳入排序权重的窗口（7 天）。 */
+export const EXPIRY_FEFO_WINDOW_MS = 7 * 24 * 3600 * 1000;
 
 export const UPSTREAM = Object.freeze({
   chatCompletionsPath: '/v2/chat/completions',
