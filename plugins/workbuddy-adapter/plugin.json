@@ -2,7 +2,7 @@
   "apiVersion": "host.v1",
   "id": "workbuddy-adapter",
   "name": "WorkBuddy 适配器",
-  "version": "0.3.6",
+  "version": "0.3.7",
   "type": "ai-adapter",
   "description": "WorkBuddy 账号池与 OpenAI 兼容网关：/v1/chat/completions 与 /v1/models，流式与非流式，账号池自动调度",
   "entry": "src/index.js",
@@ -89,13 +89,15 @@
       "key": "autoRefresh",
       "label": "自动刷新间隔",
       "type": "select",
-      "default": "300",
-      "help": "插件后台定时刷新账号模型与积分的间隔（页面关闭也生效；off 关闭）",
+      "default": "900",
+      "help": "插件后台定时刷新账号模型与积分的间隔（页面关闭也生效；实际间隔含 ±20% 抖动以降低上游风控风险；off 关闭）",
       "options": [
         { "value": "off", "label": "关闭" },
         { "value": "60", "label": "每 1 分钟" },
         { "value": "300", "label": "每 5 分钟" },
-        { "value": "900", "label": "每 15 分钟" }
+        { "value": "900", "label": "每 15 分钟（推荐）" },
+        { "value": "1800", "label": "每 30 分钟" },
+        { "value": "3600", "label": "每 1 小时" }
       ]
     },
     {

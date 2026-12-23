@@ -31,7 +31,8 @@ const PERMISSIONS_0_2_3 = {
   allowPrivateNetwork: false,
   hostApi: ['config.read', 'http.request', 'log.write'],
 };
-const LOCK_SHA256_0_2_3 = '16ab47d7ceb7e723a9a7e150daad553e9bda74fca2803f785c46ff055fae168c';
+// v0.3.7：修正 lock 文件 root version 与 package.json 长期不同步的历史欠账（0.2.1/0.1.0 → 0.3.7），此后钉死。
+const LOCK_SHA256_0_2_3 = 'a03a084b8778a3d77092910edabc59527d714717bf9667e3bb1282804a2a7aa2';
 
 test('CK04-01 账号行签到信息：12 态 chip 文案固定且拼写一致；不出现「今日未签到」', () => {
   const js = read('ui/app.js');
@@ -170,16 +171,16 @@ test('CK04-07 过时文案清除：UI 与 README 不再出现「自动签到：�
   assert.doesNotMatch(read('ui/app.js'), /待接入/, 'CK04-07 既有禁用字样');
 });
 
-test('CK07-01 版本与 manifest：四处 0.3.6；dataVersion 1；权限逐键等于 0.2.3；锁文件不变；无依赖', () => {
+test('CK07-01 版本与 manifest：四处 0.3.7；dataVersion 1；权限逐键等于 0.2.3；锁文件不变；无依赖', () => {
   const manifest = json('plugin.json');
   const pkg = json('package.json');
   const constantsSrc = read('src/constants.js');
   const readme = read('README.md');
-  assert.equal(manifest.version, '0.3.6', 'CK07-01 plugin.json 版本');
-  assert.equal(pkg.version, '0.3.6', 'CK07-01 package.json 版本');
-  assert.match(constantsSrc, /PLUGIN_VERSION = '0\.3\.6';/, 'CK07-01 constants 版本');
-  need(readme, '当前 `0.3.6`', 'CK07-01 README 头部版本');
-  need(readme, '`version: 0.3.6`', 'CK07-01 README 版本与回滚');
+  assert.equal(manifest.version, '0.3.7', 'CK07-01 plugin.json 版本');
+  assert.equal(pkg.version, '0.3.7', 'CK07-01 package.json 版本');
+  assert.match(constantsSrc, /PLUGIN_VERSION = '0\.3\.7';/, 'CK07-01 constants 版本');
+  need(readme, '当前 `0.3.7`', 'CK07-01 README 头部版本');
+  need(readme, '`version: 0.3.7`', 'CK07-01 README 版本与回滚');
   assert.equal(manifest.dataVersion, 1, 'CK07-01 dataVersion 保持 1');
   assert.deepEqual(manifest.compatibility, { subdeck: '>=4.25.0' }, 'CK07-01 compatibility 不变');
   assert.deepEqual(manifest.permissions, PERMISSIONS_0_2_3, 'CK07-01 permissions 与 0.2.3 逐键相等');
@@ -187,7 +188,7 @@ test('CK07-01 版本与 manifest：四处 0.3.6；dataVersion 1；权限逐键�
   assert.equal(manifest.entry, 'src/index.js', 'CK07-01 入口不变');
   assert.equal(JSON.stringify(manifest.configSchema).includes('autoCheckinEnabled'), false, 'CK07-01 configSchema 不登记开关（D-2）');
   const lockHash = crypto.createHash('sha256').update(fs.readFileSync(path.join(pluginRoot, 'package-lock.json'))).digest('hex');
-  assert.equal(lockHash, LOCK_SHA256_0_2_3, 'CK07-01 package-lock.json 与 0.2.3 逐字节一致');
+  assert.equal(lockHash, LOCK_SHA256_0_2_3, 'CK07-01 package-lock.json 与 0.3.7 逐字节一致（仅 root version 修正）');
   assert.deepEqual(Object.keys(pkg).filter((key) => /dependenc/i.test(key)), [], 'CK07-01 package.json 无任何 dependencies');
   assert.deepEqual(pkg.scripts, { test: 'node --test test/*.test.mjs' }, 'CK07-01 scripts 仅 test');
   assert.equal(pkg.type, 'module', 'CK07-01 ESM');

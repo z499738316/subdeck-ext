@@ -5,7 +5,19 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { createService } from '../src/service.js';
+import { AUTO_REFRESH_JITTER_RATIO, AUTO_REFRESH_MS, DEFAULT_CONFIG } from '../src/constants.js';
+import { jitteredIntervalMs, shuffledIds } from '../src/scheduler.js';
 import { apiCall, createFakeHost, createFakeWorkbuddyBackend, makeAuthJson } from './helpers.mjs';
+
+/** v0.3.7：轮间隔含 ±20% 抖动，间隔断言改为范围断言。 */
+function assertJitteredDelay(actual, baseSec, message = '') {
+  const base = baseSec * 1000;
+  const tolerance = base * AUTO_REFRESH_JITTER_RATIO;
+  assert.ok(
+    actual >= base - tolerance && actual <= base + tolerance,
+    `${message}轮间隔应在 ${base - tolerance}~${base + tolerance}ms（±${AUTO_REFRESH_JITTER_RATIO * 100}% 抖动），实际 ${actual}ms`,
+  );
+}
 
 function createFakeAutoTimers() {
   let seq = 0;
@@ -95,7 +107,7 @@ async function setup(t, { config = {}, failMode = null, delayMs = 0 } = {}) {
 test('AUTO-01 激活即按 autoRefresh 排期；到点由插件进程后台刷新全部启用且未登录失效账号（无需页面）', async (t) => {
   const ctx = await setup(t, { config: { autoRefresh: '60' } });
   assert.equal(ctx.timers.count(), 1, '激活后立即排期');
-  assert.equal(ctx.timers.pending()[0].delayMs, 60_000);
+  assertJitteredDelay(ctx.timers.pending()[0].delayMs, 60);
   assert.deepEqual(ctx.upstreamCounts(), { models: 0, balance: 0 }, '未到点前零出站');
 
   const a = await ctx.importAccount('uid-auto-1', '账号A');
@@ -114,7 +126,7 @@ test('AUTO-01 激活即按 autoRefresh 排期；到点由插件进程后台刷�
     assert.ok(acc.quota.updatedAt);
   }
   await waitFor(() => ctx.timers.count() === 1);
-  assert.equal(ctx.timers.pending()[0].delayMs, 60_000, '批次结束后链式续排下一轮');
+  assertJitteredDelay(ctx.timers.pending()[0].delayMs, 60, '批次结束后链式续排下一轮（含抖动）');
   await waitFor(() => ctx.fake.state.logs.some((entry) => entry.message === 'auto refresh batch finished'));
   const batchLog = ctx.fake.state.logs.find((entry) => entry.message === 'auto refresh batch finished');
   assert.deepEqual(batchLog.meta, { accounts: 2, refreshed: 2, failed: 0 });
@@ -153,7 +165,7 @@ test('AUTO-02 停用 / 需重新授权账号跳过；单账号失败只告警不
   const failedLogs = ctx.fake.state.logs.filter((entry) => entry.message === 'auto refresh account failed');
   assert.equal(failedLogs.length, 1, '仅正常号会尝试并失败');
   assert.equal(failedLogs[0].meta.accountId, c.id);
-  assert.equal(ctx.timers.pending()[0].delayMs, 60_000, '失败后仍按间隔续排');
+  assertJitteredDelay(ctx.timers.pending()[0].delayMs, 60, '失败后仍按间隔续排');
 });
 
 test('AUTO-03 配置切换：off 不再排期；重新开启按新间隔排期；停用插件后清理计时器且不再出站', async (t) => {
@@ -168,12 +180,12 @@ test('AUTO-03 配置切换：off 不再排期；重新开启按新间隔排期�
   ctx.fake.state.config.autoRefresh = '900';
   await ctx.service.configChanged(ctx.fake.host);
   assert.equal(ctx.timers.count(), 1);
-  assert.equal(ctx.timers.pending()[0].delayMs, 900_000);
+  assertJitteredDelay(ctx.timers.pending()[0].delayMs, 900);
 
   ctx.fake.state.config.autoRefresh = '60';
   await ctx.service.configChanged(ctx.fake.host);
   assert.equal(ctx.timers.count(), 1);
-  assert.equal(ctx.timers.pending()[0].delayMs, 60_000);
+  assertJitteredDelay(ctx.timers.pending()[0].delayMs, 60);
 
   ctx.service.deactivate();
   assert.equal(ctx.timers.count(), 0, '停用插件清理计时器');
@@ -210,4 +222,42 @@ test('AUTO-05 同账号并发刷新（后台/手动）single-flight 合并，只
   assert.equal(r2.status, 200, JSON.stringify(r2.data));
   assert.equal(ctx.upstreamCounts().models, 1, '并发刷新合并为一次模型查询');
   assert.equal(ctx.upstreamCounts().balance, 1, '并发刷新合并为一次积分查询');
+});
+
+// ---------- v0.3.7 降频 + 抖动 + 洗牌（2026-12-24 上游集中作废登录态的风控规避） ----------
+
+test('AUTO-07 jitteredIntervalMs：±20% 抖动边界、off 原样、1 秒下限', () => {
+  const base = 900_000;
+  assert.equal(jitteredIntervalMs(base, () => 0.5), base, 'rng=0.5 → 零抖动');
+  assert.equal(jitteredIntervalMs(base, () => 0), Math.round(base * (1 - AUTO_REFRESH_JITTER_RATIO)), 'rng=0 → 下边界');
+  assert.equal(jitteredIntervalMs(base, () => 1), Math.round(base * (1 + AUTO_REFRESH_JITTER_RATIO)), 'rng=1 → 上边界');
+  assert.equal(jitteredIntervalMs(0, () => 0.5), 0, 'off（0）原样返回');
+  assert.equal(jitteredIntervalMs(-5_000, () => 0.5), -5_000, '非法负值原样返回');
+  assert.equal(jitteredIntervalMs(1_000, () => 0), 1000, '抖动结果不小于 1 秒下限');
+  for (let i = 0; i < 50; i += 1) {
+    const value = jitteredIntervalMs(60_000);
+    assert.ok(value >= 48_000 && value <= 72_000, `随机抖动落在 ±20% 内: ${value}`);
+  }
+});
+
+test('AUTO-08 shuffledIds：集合不变、确定性、空/单元素', () => {
+  const ids = ['a', 'b', 'c', 'd', 'e'];
+  const once = shuffledIds(ids, () => 0.3);
+  assert.equal(once.length, ids.length);
+  assert.deepEqual([...once].sort(), [...ids].sort(), '洗牌不增不减元素');
+  assert.deepEqual(shuffledIds(ids, () => 0.3), once, '同 rng 序列结果确定');
+  assert.notEqual(shuffledIds(ids, Math.random), ids, '默认随机源返回新数组');
+  assert.deepEqual(shuffledIds([], Math.random), []);
+  assert.deepEqual(shuffledIds(['x'], Math.random), ['x']);
+});
+
+test('AUTO-09 新档位 1800/3600 生效；默认配置 900（15 分钟）', async (t) => {
+  assert.equal(AUTO_REFRESH_MS[1800], 1_800_000);
+  assert.equal(AUTO_REFRESH_MS[3600], 3_600_000);
+  assert.equal(DEFAULT_CONFIG.autoRefresh, '900', '新装默认 15 分钟');
+  const ctx = await setup(t, { config: { autoRefresh: '1800' } });
+  assertJitteredDelay(ctx.timers.pending()[0].delayMs, 1800);
+  ctx.fake.state.config.autoRefresh = '3600';
+  await ctx.service.configChanged(ctx.fake.host);
+  assertJitteredDelay(ctx.timers.pending()[0].delayMs, 3600, '1 小时档位生效');
 });

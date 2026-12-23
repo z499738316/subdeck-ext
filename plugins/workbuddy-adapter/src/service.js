@@ -44,9 +44,11 @@ import {
   applyOutcome,
   classifyError,
   cooldownSecondsFor,
+  jitteredIntervalMs,
   listBindings,
   pruneBindingState,
   selectAccount,
+  shuffledIds,
 } from './scheduler.js';
 import {
   backendForRealm,
@@ -170,6 +172,7 @@ export function createService({
   rng,
   timers,
   autoRefreshTimers,
+  autoRefreshRng,
 }) {
   if (!host) throw new Error('host is required');
   if (!dataDir) throw new Error('dataDir is required');
@@ -199,6 +202,8 @@ export function createService({
       clearTimeout(handle);
     },
   };
+  // v0.3.7：刷新抖动/洗牌随机源；独立注入（签到 rng 是 rng(min,max) 整数签名，不能混用），缺省 Math.random
+  const autoRefreshRandom = typeof autoRefreshRng === 'function' ? autoRefreshRng : Math.random;
   let autoRefreshTimer = null;
   let autoRefreshActivated = false;
   let autoRefreshStopped = true;
@@ -303,6 +308,7 @@ export function createService({
     if (autoRefreshStopped || !autoRefreshActivated) return;
     const intervalMs = autoRefreshIntervalMsOf();
     if (!intervalMs) return;
+    // v0.3.7：轮间隔加 ±20% 抖动，打散「整点 × 固定间隔」的批量心跳节律（上游风控特征）
     autoRefreshTimer = autoRefreshTimerApi.set(() => {
       autoRefreshTimer = null;
       if (autoRefreshStopped || !autoRefreshActivated) return;
@@ -311,7 +317,7 @@ export function createService({
         return;
       }
       void runAutoRefreshBatch();
-    }, intervalMs);
+    }, jitteredIntervalMs(intervalMs, autoRefreshRandom));
   }
 
   /** 配置变更：清旧计时器；无批次在跑则按新间隔重新排期（运行中的批次结束后按新配置续排）。 */
@@ -332,7 +338,8 @@ export function createService({
     if (!autoRefreshIntervalMsOf()) return;
     autoRefreshRunning = true;
     try {
-      const ids = autoRefreshAccountIds();
+      // v0.3.7：账号顺序洗牌，避免每轮以固定顺序对同一批账号齐发出站请求
+      const ids = shuffledIds(autoRefreshAccountIds(), autoRefreshRandom);
       let cursor = 0;
       let refreshed = 0;
       let failed = 0;

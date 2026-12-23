@@ -129,22 +129,24 @@ test('RU-03 页面周期同步（v0.3.1）：按配置间隔只回读状态不�
   assert.ok(visibleBlock.includes('else scheduleAutoRefresh();'));
 });
 
-test('RU-04 配置与文档：autoRefresh 后台定时刷新（off/60/300/900，默认 300）、meta 暴露 autoRefreshSec、README 登记', () => {
+test('RU-04 配置与文档：autoRefresh 后台定时刷新（off/60/300/900/1800/3600，默认 900）、meta 暴露 autoRefreshSec、README 登记', () => {
   const manifest = json('plugin.json');
-  assert.equal(manifest.version, '0.3.6');
+  assert.equal(manifest.version, '0.3.7');
   const field = manifest.configSchema.find((item) => item.key === 'autoRefresh');
   assert.ok(field, 'configSchema 登记 autoRefresh');
   assert.equal(field.type, 'select');
-  assert.equal(field.default, '300');
+  assert.equal(field.default, '900');
   assert.ok(String(field.help || '').includes('后台'), 'config help 说明后台刷新');
-  assert.deepEqual(field.options.map((item) => item.value), ['off', '60', '300', '900']);
+  assert.ok(String(field.help || '').includes('抖动'), 'config help 说明抖动（v0.3.7 风控规避）');
+  assert.deepEqual(field.options.map((item) => item.value), ['off', '60', '300', '900', '1800', '3600']);
   assert.equal(JSON.stringify(manifest.configSchema).includes('autoCheckinEnabled'), false);
 
   const constantsSrc = read('src/constants.js');
-  assert.ok(constantsSrc.includes("PLUGIN_VERSION = '0.3.6'"));
-  assert.ok(constantsSrc.includes("autoRefresh: '300'"));
+  assert.ok(constantsSrc.includes("PLUGIN_VERSION = '0.3.7'"));
+  assert.ok(constantsSrc.includes("autoRefresh: '900'"));
   assert.ok(constantsSrc.includes('export const AUTO_REFRESH_MS = Object.freeze({'));
   assert.ok(constantsSrc.includes('off: 0,'));
+  assert.ok(constantsSrc.includes('AUTO_REFRESH_JITTER_RATIO = 0.2'), '抖动比例常量');
 
   const serviceSrc = read('src/service.js');
   assert.ok(serviceSrc.includes('const autoRefreshKey = String(config.autoRefresh);'));
@@ -157,9 +159,11 @@ test('RU-04 配置与文档：autoRefresh 后台定时刷新（off/60/300/900，
   assert.ok(serviceSrc.includes('autoRefreshAccountIds()'), '只刷新启用且未登录失效账号');
   assert.ok(serviceSrc.includes("'auto refresh batch finished'"), '批次汇总日志');
   assert.ok(serviceSrc.includes('refreshAccountInFlight'), '同账号并发刷新 single-flight');
+  assert.ok(serviceSrc.includes('jitteredIntervalMs'), '轮间隔抖动（v0.3.7）');
+  assert.ok(serviceSrc.includes('shuffledIds'), '账号洗牌（v0.3.7）');
 
   const readme = read('README.md');
-  assert.ok(readme.includes('| `autoRefresh` | select | `300` |'), 'README 配置项表登记 autoRefresh');
+  assert.ok(readme.includes('| `autoRefresh` | select | `900` |'), 'README 配置项表登记 autoRefresh');
   assert.ok(readme.includes('插件后台自动刷新间隔'), 'README 说明后台自动刷新');
   assert.ok(readme.includes('页面关闭/未打开也生效'), 'README 说明页面关闭也生效');
   assert.ok(readme.includes('升级提示（0.3.1）'), 'README 0.3.1 升级提示');

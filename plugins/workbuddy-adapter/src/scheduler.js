@@ -2,6 +2,7 @@
 import {
   ACTIVE_BINDING_WINDOW_MS,
   ANTI_COLLISION_MS,
+  AUTO_REFRESH_JITTER_RATIO,
   BINDING_TTL_MS,
   EXPIRY_FEFO_WINDOW_MS,
   ERROR_THRESHOLD,
@@ -426,4 +427,27 @@ export function listBindings(bindingState, nowMs = Date.now()) {
   }
   entries.sort((a, b) => (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0));
   return entries;
+}
+
+/**
+ * 自动刷新轮间隔抖动（v0.3.7）：interval ± interval × AUTO_REFRESH_JITTER_RATIO，打散固定节律
+ * （2026-12-24 上游集中作废登录态的教训：整点等间隔 × 全账号齐发的批量心跳是可识别的机器模式）。
+ * interval ≤ 0（off）原样返回；结果下限 1 秒，防止极短间隔被抖成 0/negative。
+ */
+export function jitteredIntervalMs(intervalMs, random = Math.random) {
+  const base = Number(intervalMs) || 0;
+  if (base <= 0) return base;
+  const delta = base * AUTO_REFRESH_JITTER_RATIO;
+  const jittered = Math.round(base + (random() * 2 - 1) * delta);
+  return Math.max(1000, jittered);
+}
+
+/** 账号洗牌（v0.3.7，Fisher–Yates）：后台刷新批次的账号顺序随机化，避免固定顺序齐发。 */
+export function shuffledIds(ids, random = Math.random) {
+  const arr = Array.isArray(ids) ? ids.slice() : [];
+  for (let i = arr.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(random() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
 }

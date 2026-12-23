@@ -70,7 +70,7 @@ test('meta 与配置：网关规格（v0.2.1 可用）、公共路径与凭据�
   const meta = await apiCall(ctx.service, 'GET', '/meta');
   assert.equal(meta.status, 200);
   assert.equal(meta.data.plugin.id, 'workbuddy-adapter');
-  assert.equal(meta.data.plugin.version, '0.3.6');
+  assert.equal(meta.data.plugin.version, '0.3.7');
   assert.equal(meta.data.gateway.available, true);
   assert.equal(meta.data.gateway.reason, '');
   assert.equal(meta.data.gateway.routePath, '/plugin-http/workbuddy-adapter');
@@ -85,8 +85,8 @@ test('meta 与配置：网关规格（v0.2.1 可用）、公共路径与凭据�
   const meta2 = await apiCall(ctx.service, 'GET', '/meta');
   assert.equal(meta2.data.config.defaultRealm, 'global');
   assert.equal(meta2.data.config.maxAccountsPerRequest, 5);
-  assert.equal(meta.data.config.autoRefresh, '300', '默认每 5 分钟自动刷新');
-  assert.equal(meta.data.config.autoRefreshSec, 300);
+  assert.equal(meta.data.config.autoRefresh, '900', '默认每 15 分钟自动刷新（v0.3.7 降频）');
+  assert.equal(meta.data.config.autoRefreshSec, 900);
 
   ctx.fake.state.config.autoRefresh = 'off';
   await ctx.service.configChanged(ctx.fake.host);
@@ -99,8 +99,8 @@ test('meta 与配置：网关规格（v0.2.1 可用）、公共路径与凭据�
   ctx.fake.state.config.autoRefresh = '5';
   await ctx.service.configChanged(ctx.fake.host);
   const fallbackMeta = await apiCall(ctx.service, 'GET', '/meta');
-  assert.equal(fallbackMeta.data.config.autoRefresh, '300', '非法间隔回落默认');
-  assert.equal(fallbackMeta.data.config.autoRefreshSec, 300);
+  assert.equal(fallbackMeta.data.config.autoRefresh, '900', '非法间隔回落默认');
+  assert.equal(fallbackMeta.data.config.autoRefreshSec, 900);
 
   ctx.fake.state.config.credentialKey = '';
   await ctx.service.configChanged(ctx.fake.host);

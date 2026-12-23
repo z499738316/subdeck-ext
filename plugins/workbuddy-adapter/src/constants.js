@@ -1,6 +1,6 @@
 /* WorkBuddy 适配器常量与平台能力占位。 */
 export const PLUGIN_ID = 'workbuddy-adapter';
-export const PLUGIN_VERSION = '0.3.6';
+export const PLUGIN_VERSION = '0.3.7';
 
 export const REALMS = Object.freeze(['cn', 'global']);
 export const REALM_LABELS = Object.freeze({ cn: '国内版', global: '国际版' });
@@ -46,17 +46,26 @@ export const DEFAULT_CONFIG = Object.freeze({
   autoSwitchOn429: true,
   maxAccountsPerRequest: 3,
   defaultCooldownSeconds: 300,
-  autoRefresh: '300',
+  autoRefresh: '900',
   publicBaseUrlOverride: '',
 });
 
-/** 自动刷新间隔（秒）→ 毫秒；off 不调度（v0.2.9，页面内自动刷新积分/模型）。 */
+/**
+ * 自动刷新间隔（秒）→ 毫秒；off 不调度（v0.2.9，页面内自动刷新积分/模型）。
+ * v0.3.7：默认 300 → 900（5 分钟 × 全账号 × models+balance 的整点心跳是上游风控特征，
+ * 2026-12-24 全池登录态被上游集中作废，降频 + 抖动 + 洗牌降低再犯概率），并新增 30 分钟 / 1 小时档位。
+ */
 export const AUTO_REFRESH_MS = Object.freeze({
   off: 0,
   60: 60_000,
   300: 300_000,
   900: 900_000,
+  1800: 1_800_000,
+  3600: 3_600_000,
 });
+
+/** 自动刷新间隔抖动比例（v0.3.7）：下一轮间隔 = interval ± interval × 该比例，打散固定节律。 */
+export const AUTO_REFRESH_JITTER_RATIO = 0.2;
 
 export const MAX_AUTH_JSON_BYTES = 64 * 1024;
 export const MAX_ACCOUNTS = 200;
