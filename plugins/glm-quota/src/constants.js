@@ -82,7 +82,7 @@ export const REQUEST_HEADERS = Object.freeze({
 });
 
 export const PLUGIN_ID = 'glm-quota';
-export const PLUGIN_VERSION = '0.3.0';
+export const PLUGIN_VERSION = '0.3.1';
 
 /** 默认配置（region 查表未命中回落 cn；autoRefresh 未命中回落 '300'）。 */
 export const DEFAULT_CONFIG = Object.freeze({
@@ -100,6 +100,13 @@ export const AUTO_REFRESH_MS = Object.freeze({
 
 /** 手动/自动/进入页面/归零统一的最小刷新间隔（安全红线 T-11：≥10 秒，取 15 秒）。 */
 export const MIN_REFRESH_INTERVAL_MS = 15_000;
+
+/**
+ * 0.3.1（A-29）：维度切换 / 自选应用声明的冷却间隔——取红线 T-11 下限 10 秒。
+ * 上游上界核算：最短间隔触发源 × 每 15s 一轮 5 GET → 任何 60s 窗口 ≤ 30 请求，远低于宿主 120 次/分钟；
+ * 手动刷新等其余触发源仍按 MIN_REFRESH_INTERVAL_MS（15 秒）。
+ */
+export const RANGE_REFRESH_INTERVAL_MS = 10_000;
 
 /** 上游响应体插件侧上限（宿主上限 5 MiB，插件自设 1 MiB）。 */
 export const MAX_RESPONSE_BYTES = 1024 * 1024;

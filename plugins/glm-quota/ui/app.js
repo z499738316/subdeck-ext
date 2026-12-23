@@ -55,6 +55,8 @@ const BLOCK_ERROR_MESSAGES = Object.freeze({
 });
 const EXPIRY_MISSING_MESSAGE = '智谱用量接口未提供订阅到期时间，请以智谱控制台为准';
 const THROTTLE_HINT = '刚更新过，请稍后再刷新';
+/** 0.3.1（A-29）：维度切换被节流时的提示（带倒计时，自动重发）。{sec} 由 formatRangeThrottle 替换。 */
+const RANGE_THROTTLE_HINT = '刚更新过，{sec} 秒后自动切换';
 const NO_TOOL_MESSAGE = '近 24 小时暂无 MCP 调用';
 
 /* 写路由固定文案兜底（与后端 RESET_USE_MESSAGES 逐字一致；正常情况下使用后端返回的 message）。 */
@@ -152,6 +154,9 @@ const state = {
   // 0.3.0 统计维度（仅内存）：自选草稿是否展开；每区块的提示条 { text, kind: 'warn' | 'info' } | null。
   rangeDraft: { activity: false, detail: false },
   rangeHint: { activity: null, detail: null },
+  // 0.3.1（A-29）：切档被节流后的自动重发排队（仅内存）：{ block, ranges, attempts, timer } | null。
+  // 倒计时结束自动重发同一切档请求，最多 2 次；用户改选 / 打开弹窗 / 手动刷新成功即取消。
+  rangeRetry: null,
 };
 
 const els = {
@@ -529,15 +534,19 @@ async function doRefresh(options = {}) {
   if (state.refreshing) return; // 刷新中按钮已禁用；这里兜底防重复提交
   // T-24-2 / 02 §8-2：确认弹窗打开或提交中，手动 / 自动 / 归零刷新一律直接返回（防止缓存被中途替换）。
   if (state.dialog || state.submitting) return;
-  const { ranges, rangeBlock = null, preserveHint = false } = options || {};
+  const { ranges, rangeBlock = null, preserveHint = false, rangeRetryAttempt = 0 } = options || {};
   setRefreshing(true);
   try {
     const data = await api('POST', '/refresh', ranges ? { ranges } : undefined);
     state.pageError = null;
     clearResetStatus(); // 行内状态保留到下一次使用或手动刷新（02 §4.2）
+    cancelRangeRetry(); // 任何成功响应（含节流缓存回显）都终止旧排队——下方按需重新排队
     if (rangeBlock && !preserveHint) {
-      if (data.throttled) setRangeHint(rangeBlock, THROTTLE_HINT, 'info');
-      else if (data.summary?.ranges?.[rangeBlock]?.fallback === true) setRangeHint(rangeBlock, RANGE_INVALID_HINT, 'warn');
+      if (data.throttled) {
+        // 0.3.1（A-29）：切档被节流 → 倒计时提示并自动重发同一切档请求。
+        if (ranges?.[rangeBlock]) scheduleRangeRetry(rangeBlock, ranges, data.retryAfterSec || 10, rangeRetryAttempt);
+        else setRangeHint(rangeBlock, THROTTLE_HINT, 'info'); // 普通刷新被节流仍只提示
+      } else if (data.summary?.ranges?.[rangeBlock]?.fallback === true) setRangeHint(rangeBlock, RANGE_INVALID_HINT, 'warn');
       else setRangeHint(rangeBlock, null);
     }
     applySummary(data);
@@ -546,6 +555,7 @@ async function doRefresh(options = {}) {
     else if (blockFailure) announce(`刷新失败：${blockFailure}`);
     else announce(`已更新 · ${formatLocalTime(data.summary.updatedAt, Date.now()) || ''}`);
   } catch (error) {
+    cancelRangeRetry(); // 网络失败不排队（避免失败风暴），保留手动路径
     announce(`刷新失败：${error.message || firstBlockError(state.summary) || PAGE_ERRORS.api}`);
     if (!state.summary) {
       // 只接收后端固定错误体的文案（带 code）；其余一律按「无法连接插件 API」。
@@ -1287,9 +1297,50 @@ function handleInvalidRange(block) {
 }
 
 /**
+ * 0.3.1（A-29）：切档被节流后的倒计时提示与自动重发。
+ * 提示文案随剩余秒数每秒更新；倒计时结束自动重发同一切档请求（最多 2 次）。
+ * 用户改选其他档位 / 打开弹窗 / 手动刷新成功 / 页面级错误 → cancelRangeRetry 取消排队。
+ */
+function cancelRangeRetry() {
+  if (!state.rangeRetry) return;
+  if (state.rangeRetry.timer) clearTimeout(state.rangeRetry.timer);
+  if (state.rangeRetry.tick) clearInterval(state.rangeRetry.tick);
+  state.rangeRetry = null;
+}
+
+function formatRangeThrottle(sec) {
+  return RANGE_THROTTLE_HINT.replace('{sec}', String(Math.max(1, sec)));
+}
+
+function scheduleRangeRetry(block, ranges, retryAfterSec, attempts = 0) {
+  cancelRangeRetry();
+  if (attempts >= 2) {
+    setRangeHint(block, THROTTLE_HINT, 'info'); // 自动重发用尽：退回手动提示，不留不兑现的倒计时
+    return;
+  }
+  const delayMs = Math.max(1, retryAfterSec) * 1000 + 150; // 提前量避开服务端边界
+  let remain = Math.ceil(delayMs / 1000);
+  setRangeHint(block, formatRangeThrottle(remain), 'info');
+  const fire = () => {
+    const queued = state.rangeRetry;
+    cancelRangeRetry();
+    if (state.dialog || state.submitting) return; // 弹窗期间排队作废（T-24-2 口径）
+    void doRefresh({ ranges: queued.ranges, rangeBlock: queued.block, rangeRetryAttempt: queued.attempts + 1 });
+  };
+  const timer = setTimeout(fire, delayMs);
+  const tick = setInterval(() => {
+    remain -= 1;
+    if (state.rangeRetry) setRangeHint(state.rangeRetry.block, formatRangeThrottle(Math.max(1, remain)), 'info');
+  }, 1000);
+  state.rangeRetry = { block, ranges, attempts, timer, tick };
+}
+
+/**
  * 维度请求入口：始终走 refresh（POST /refresh 可选 body `{ ranges: { [block]: { preset, from?, to? } } }`）。
- * 刷新在途（或服务端 15s 节流命中）：选择不生效、不新增出站（合并在途轮次）；在途时先示节流提示，响应后由
+ * 刷新在途（或服务端节流命中）：选择不生效、不新增出站（合并在途轮次）；在途时先示节流提示，响应后由
  * doRefresh 按服务端生效视图回显（summary.ranges 为唯一事实源），被节流时保留 info 提示。
+ * 0.3.1（A-29）：被节流时不再只提示——排队倒计时并自动重发（服务端 0.3.1 起切档冷却已降为 10 秒，
+ * 与手动 15 秒冷却解耦，多数情况一次排队内即可生效）。
  */
 function requestRange(block, payload, options = {}) {
   if (state.dialog || state.submitting) return;
@@ -1298,6 +1349,7 @@ function requestRange(block, payload, options = {}) {
     render();
     return;
   }
+  cancelRangeRetry(); // 新切档请求取代旧排队
   void doRefresh({ ranges: { [block]: payload }, rangeBlock: block, preserveHint: Boolean(options.preserveHint) });
 }
 
@@ -1648,6 +1700,7 @@ function openUseDialog(resetType) {
   const def = RESET_GROUP_DEFS[resetType];
   const group = currentResetGroup(resetType);
   if (!def || !group || !group.use?.enabled || !selectedCardOf(group)) return; // 只在按钮启用且有卡时打开；未确认零出站
+  cancelRangeRetry(); // 弹窗期间作废切档排队（T-24-2：弹窗期间不换缓存）
   state.dialog = { resetType };
   state.submitting = false;
   fillUseDialog(def, group);

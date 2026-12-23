@@ -163,3 +163,66 @@ test('T-11-1 最小刷新间隔不低于 10 秒（安全红线）', () => {
   assert.ok(MIN_REFRESH_INTERVAL_MS >= 10_000, `MIN_REFRESH_INTERVAL_MS=${MIN_REFRESH_INTERVAL_MS}`);
   assert.equal(INTERVAL, 15_000); // README 声明值
 });
+
+// ---------- 0.3.1（A-29）：触发源声明冷却间隔 ----------
+
+test('A-29 短冷却：intervalMs 声明 10s 时，完成 10s 后即可再次执行（同刻 15s 判定仍节流）', async () => {
+  const clock = createClock();
+  const throttle = createThrottle({ now: clock.now });
+  let runs = 0;
+  const run = async () => ({ id: ++runs });
+  await throttle.run(run);
+  clock.advance(10_000);
+  // 默认 15s 判定：仍节流
+  assert.equal((await throttle.run(run)).throttled, true);
+  // 声明 10s（切档）：解除，真实执行
+  const short = await throttle.run(run, { intervalMs: 10_000 });
+  assert.equal(short.throttled, false);
+  assert.equal(short.summary.id, 2);
+  assert.equal(runs, 2);
+});
+
+test('A-29 短冷却边界：完成 9.9s 时声明 10s 仍节流；retryAfterSec 按声明间隔计', async () => {
+  const clock = createClock();
+  const throttle = createThrottle({ now: clock.now });
+  let runs = 0;
+  const run = async () => ({ id: ++runs });
+  await throttle.run(run);
+  clock.advance(9_900);
+  const result = await throttle.run(run, { intervalMs: 10_000 });
+  assert.equal(result.throttled, true);
+  assert.equal(result.retryAfterSec, 1);
+  clock.advance(100);
+  assert.equal((await throttle.run(run, { intervalMs: 10_000 })).throttled, false);
+  assert.equal(runs, 2);
+});
+
+test('A-29 短冷却完成后节流起点统一：短冷却轮次完成同样写 lastCompletedAt，下一默认触发源按 15s 判定', async () => {
+  const clock = createClock();
+  const throttle = createThrottle({ now: clock.now });
+  let runs = 0;
+  const run = async () => ({ id: ++runs });
+  await throttle.run(run); // t=0 完成
+  clock.advance(10_000);
+  await throttle.run(run, { intervalMs: 10_000 }); // t=10s 完成（写 lastCompletedAt=10s）
+  clock.advance(5_000); // t=15s：距上一完成 5s
+  assert.equal((await throttle.run(run)).throttled, true); // 默认 15s：节流
+  clock.advance(10_000); // t=25s：距上一完成 15s
+  assert.equal((await throttle.run(run)).throttled, false);
+  assert.equal(runs, 3);
+});
+
+test('A-29 冷却剩余毫秒按声明间隔查询；cooldownRemainingMs 缺省仍为 minIntervalMs', async () => {
+  const clock = createClock();
+  const throttle = createThrottle({ now: clock.now });
+  await throttle.run(async () => ({ id: 1 }));
+  clock.advance(3_000);
+  assert.equal(throttle.cooldownRemainingMs(), 12_000);
+  assert.equal(throttle.cooldownRemainingMs(10_000), 7_000);
+  assert.equal(throttle.cooldownRemainingMs(5_000), 2_000);
+});
+
+test('A-29 声明间隔不得低于红线 10 秒（RANGE_REFRESH_INTERVAL_MS 常量约束）', async () => {
+  const { RANGE_REFRESH_INTERVAL_MS } = await import('../src/constants.js');
+  assert.ok(RANGE_REFRESH_INTERVAL_MS >= 10_000, `RANGE_REFRESH_INTERVAL_MS=${RANGE_REFRESH_INTERVAL_MS}`);
+});

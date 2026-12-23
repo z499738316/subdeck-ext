@@ -26,6 +26,7 @@ import {
   RESET_USE_REFRESH_DELAY_MS,
   MAX_RANGE_DAYS,
   RANGE_DEFAULTS,
+  RANGE_REFRESH_INTERVAL_MS,
 } from './constants.js';
 import { UpstreamError } from './errors.js';
 import { createLogger } from './logger.js';
@@ -36,7 +37,7 @@ import {
   normalizeResetListResponse,
   normalizeUsageDetailResponse,
 } from './normalize.js';
-import { applyRangeInput, rangeSummaryOf, windowOfRange } from './ranges.js';
+import { applyRangeInput, rangeSummaryOf, resolveRangeInput, windowOfRange } from './ranges.js';
 import { classifyUseOutcome, expireDisplayText, useMessageOf, validRecordId } from './reset.js';
 import { createThrottle } from './throttle.js';
 import { createUpstreamClient } from './upstream.js';
@@ -452,19 +453,44 @@ export function createService(options = {}) {
   }
 
   /**
+   * 0.3.1（A-29）：维度切换判定（只读预判，不写状态）。
+   * 本次 rangesInput 是否会把某区块的生效档改为不同档位（含 custom 日期变化）：
+   *   - 与当前生效档相同（重复点同一档）→ false，按普通 15 秒冷却；
+   *   - 任一区块档位将变化 → true，按 RANGE_REFRESH_INTERVAL_MS（10 秒，红线 T-11 下限）。
+   * 判定用与 applyRangeInput 同一套 resolveRangeInput（非法输入 fallback 到默认档也算变化——
+   * 页面会看到 fallback 提示，属真实状态迁移）。rangeState 仍只在 throttle 回调里真正应用（AC-27-2/3 不变）。
+   */
+  function isRangeSwitch(rangesInput) {
+    if (!rangesInput || typeof rangesInput !== 'object') return false;
+    const nowMs = now();
+    for (const block of ['activity', 'detail']) {
+      if (!rangesInput || !Object.hasOwn(rangesInput, block)) continue;
+      const resolved = resolveRangeInput(block, rangesInput[block], nowMs);
+      const current = rangeState?.[block] || { preset: RANGE_DEFAULTS[block] };
+      if (resolved.range.preset !== current.preset) return true;
+      if (resolved.range.preset === 'custom'
+        && (resolved.range.from !== current.from || resolved.range.to !== current.to)) return true;
+    }
+    return false;
+  }
+
+  /**
    * 节流 + 在途合并入口（T-11-1/2）。不读取任何页面入参（T-05-2）。
    * bypassCooldown 只能来自插件内部一次性标记（使用成功后的追加刷新，T-28-2）；/refresh 不接受任何参数。
+   * 0.3.1（A-29）：维度切换（rangesInput 将改变生效档位）声明 10 秒冷却（RANGE_REFRESH_INTERVAL_MS，
+   * 红线 T-11 下限）；其余触发源仍按 15 秒。判定只在服务端做——页面传什么不影响，重复点同一档不加速。
    */
   async function refresh(options = {}) {
     const bypass = bypassCooldownUntil > now();
     if (bypass) bypassCooldownUntil = 0; // 一次性：消费即作废（不可叠加）
+    const intervalMs = isRangeSwitch(options.rangesInput) ? RANGE_REFRESH_INTERVAL_MS : undefined;
     const result = await throttle.run(() => {
       // 0.3.0（AC-27-2/3）：只有本轮真正执行（非节流、非在途合并）时才应用页面提交的维度入参；
       // 被节流 / 在途合并时选择不生效，summary.ranges 仍为旧生效档。
       const applied = applyRangeInput(rangeState, options.rangesInput || null, now());
       rangeState = applied.state;
       return refreshOnce(applied.fallback);
-    }, { bypassCooldown: bypass });
+    }, { bypassCooldown: bypass, ...(intervalMs !== undefined ? { intervalMs } : {}) });
     if (result.staleGeneration) {
       return { ok: false, error: { code: 'stale_generation', message: '配置已变更，请重新刷新' } };
     }

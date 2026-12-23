@@ -271,7 +271,7 @@ test('RS-4 节流命中与在途合并：选择不生效（summary.ranges 保持
   const first = await round(harness, undefined, { advance: false });
   assert.equal(first.calls.length, 5);
   const totalAfterFirst = harness.backend.calls.length;
-  // 冷却内（仅过 1 秒）切活跃度 last30 → 被节流：选择不生效、上游 0 新增出站
+  // 冷却内（仅过 1 秒）切活跃度 last30 → 0.3.1（A-29）切档按 10s 冷却：仍被节流（1s < 10s）、选择不生效、上游 0 新增出站
   harness.clock.advance(1000);
   const throttled = await refresh(harness.service, { body: JSON.stringify({ ranges: { activity: { preset: 'last30' } } }) });
   assert.equal(throttled.status, 200);
@@ -281,20 +281,28 @@ test('RS-4 节流命中与在途合并：选择不生效（summary.ranges 保持
   assert.equal(throttled.data.summary.ranges.activity.preset, 'last7'); // 旧生效档
   assert.equal(throttled.data.summary.windows.activity.start, shanghaiStart(2026, 12, 16));
   assert.equal(throttled.data.summary.blocks.activity.series.length, 7);
-  // 冷却结束后先做一轮不带 ranges 的刷新：被节流时被丢弃的选择不得残留（仍为 last7）
-  harness.clock.advance(INTERVAL);
+  // 0.3.1（A-29）：切档冷却 10s——过 10s（未到 15s）同一请求即生效
+  harness.clock.advance(10_000);
+  const appliedShort = await refresh(harness.service, { body: JSON.stringify({ ranges: { activity: { preset: 'last30' } } }) });
+  assert.equal(appliedShort.data.throttled, false);
+  assert.equal(appliedShort.data.summary.ranges.activity.preset, 'last30');
+  assert.equal(appliedShort.data.summary.blocks.activity.series.length, 30);
+  assert.equal(harness.backend.calls.length, totalAfterFirst + 5);
+  // 0.3.1（A-29）：不带 ranges 的普通刷新仍按 15s 冷却——刚完成 5s 后仍节流
+  harness.clock.advance(5_000);
+  const normalThrottled = await refresh(harness.service);
+  assert.equal(normalThrottled.data.throttled, true);
+  assert.equal(harness.backend.calls.length, totalAfterFirst + 5);
+  harness.clock.advance(INTERVAL - 5_000);
   const kept = await refresh(harness.service);
   assert.equal(kept.data.throttled, false);
-  assert.equal(kept.data.summary.ranges.activity.preset, 'last7');
-  assert.equal(kept.data.summary.blocks.activity.series.length, 7);
-  assert.equal(harness.backend.calls.length, totalAfterFirst + 5);
+  assert.equal(kept.data.summary.ranges.activity.preset, 'last30'); // 已生效的 last30 保持
   // 冷却结束后同一请求生效
   harness.clock.advance(INTERVAL);
   const applied = await refresh(harness.service, { body: JSON.stringify({ ranges: { activity: { preset: 'last30' } } }) });
   assert.equal(applied.data.throttled, false);
   assert.equal(applied.data.summary.ranges.activity.preset, 'last30');
   assert.equal(applied.data.summary.blocks.activity.series.length, 30);
-  assert.equal(harness.backend.calls.length, totalAfterFirst + 10);
 
   // 在途合并：第一轮（last30 → day）在途时，第二轮带 detail 维度选择被并入在途轮次；选择不生效
   harness.clock.advance(INTERVAL);

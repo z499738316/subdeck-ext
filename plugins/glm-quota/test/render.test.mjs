@@ -1750,7 +1750,7 @@ test('页面运行时（0.3.0 / AC-26 / AC-27）：段控默认态与切档—�
   assert.match(emptyPage.text('activity-h'), /活跃度（近 30 天）/);
 });
 
-test('页面运行时（0.3.0 / AC-27）：被节流时选择不生效并回显旧生效档 + 节流提示；刷新在途时点档位零新请求 + 提示；完成后清提示', async () => {
+test('页面运行时（0.3.1 / A-29）：被节流时选择不生效并回显旧生效档 + 倒计时提示并自动重发；刷新在途时点档位零新请求 + 提示；完成后清提示', async () => {
   const page = loadPage();
   page.setResponder(async (url, init) => {
     if (!String(url).endsWith('/refresh')) return okSummary();
@@ -1763,15 +1763,31 @@ test('页面运行时（0.3.0 / AC-27）：被节流时选择不生效并回显�
   clickSeg(page, 'activity', 'last30');
   await page.flush(10);
   assert.equal(page.fetchCalls.length, fetchBefore + 1);
-  // 被节流：选中态回旧生效档（last7），标题不变，提示条为节流轻提示（info）
+  // 被节流：选中态回旧生效档（last7），标题不变，提示条为倒计时轻提示（info）
   assert.equal(segOf(page, 'activity', 'last7').getAttribute('aria-checked'), 'true');
   assert.equal(segOf(page, 'activity', 'last30').getAttribute('aria-checked'), 'false');
   assert.match(page.text('activity-h'), /活跃度（近 7 天）/);
   assert.equal(page.visible('range-activity-hint'), true);
-  assert.equal(page.text('range-activity-hint'), '刚更新过，请稍后再刷新');
+  assert.equal(page.text('range-activity-hint'), '刚更新过，15 秒后自动切换');
   assert.equal(clsOf(page.doc.getElementById('range-activity-hint')).includes('info'), true);
   assert.equal(page.api.state.rangeHint.activity.kind, 'info');
   assert.equal(page.visible('range-detail-hint'), false); // 另一区块不受影响
+
+  // 自动重发（A-29）：倒计时 timer 到点 → 自动重发同一切档请求；仍被节流则再排队（最多 2 次后退回手动提示）
+  for (const timer of [...page.timers.timeouts.values()]) if (timer.ms <= 20_000) timer.fn(); // 触发第 1 次排队重发
+  await page.flush(10);
+  assert.equal(page.fetchCalls.length, fetchBefore + 2); // 自动重发真的发出了
+  const retryInit = JSON.parse(page.fetchCalls[page.fetchCalls.length - 1].init.body);
+  assert.deepEqual(retryInit.ranges, { activity: { preset: 'last30' } }); // 同一切档请求
+  assert.equal(page.text('range-activity-hint'), '刚更新过，15 秒后自动切换'); // 仍节流：再次排队倒计时
+  for (const timer of [...page.timers.timeouts.values()]) if (timer.ms <= 20_000) timer.fn(); // 第 2 次
+  await page.flush(10);
+  assert.equal(page.fetchCalls.length, fetchBefore + 3);
+  for (const timer of [...page.timers.timeouts.values()]) if (timer.ms <= 20_000) timer.fn(); // 第 3 次：attempts 用尽不再排队
+  await page.flush(10);
+  assert.equal(page.fetchCalls.length, fetchBefore + 3); // 无第 4 次请求
+  assert.equal(page.text('range-activity-hint'), '刚更新过，请稍后再刷新'); // 退回手动提示
+  assert.equal(page.api.state.rangeRetry, null);
 
   // 在途：第一轮（last30）尚未返回时点「当日」→ 零新请求 + 节流提示（合并在途轮次）
   let release;
@@ -1792,7 +1808,7 @@ test('页面运行时（0.3.0 / AC-27）：被节流时选择不生效并回显�
   clickSeg(page, 'activity', 'day'); // 在途点击：不发新请求
   await page.flush(2);
   assert.equal(page.fetchCalls.length, beforeInFlightClick);
-  assert.equal(page.text('range-activity-hint'), '刚更新过，请稍后再刷新');
+  assert.equal(page.text('range-activity-hint'), '刚更新过，请稍后再刷新'); // 在途点击（非排队重发）仍为普通节流提示
   assert.equal(clsOf(page.doc.getElementById('range-activity-hint')).includes('info'), true);
   assert.equal(page.api.state.summary.ranges.activity.preset, 'last7'); // 尚未回显
   release();
