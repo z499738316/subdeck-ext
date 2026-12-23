@@ -89,8 +89,8 @@ test('GVAL-01/05/06 本插件 manifest 0.2.1 断言；模板不声明 publicHttp
   const pluginRoot = path.resolve(import.meta.dirname, '..');
   const manifest = JSON.parse(fs.readFileSync(path.join(pluginRoot, 'plugin.json'), 'utf8'));
   const pkg = JSON.parse(fs.readFileSync(path.join(pluginRoot, 'package.json'), 'utf8'));
-  assert.equal(manifest.version, '0.3.0');
-  assert.equal(pkg.version, '0.3.0');
+  assert.equal(manifest.version, '0.3.1');
+  assert.equal(pkg.version, '0.3.1');
   assert.equal(manifest.compatibility.subdeck, '>=4.25.0');
   assert.equal(manifest.permissions.publicHttp, true);
   assert.deepEqual(manifest.permissions.hostApi, ['config.read', 'http.request', 'log.write']);

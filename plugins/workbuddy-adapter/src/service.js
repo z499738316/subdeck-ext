@@ -169,6 +169,7 @@ export function createService({
   now = () => Date.now(),
   rng,
   timers,
+  autoRefreshTimers,
 }) {
   if (!host) throw new Error('host is required');
   if (!dataDir) throw new Error('dataDir is required');
@@ -186,6 +187,22 @@ export function createService({
   // 网关运行态：服务级闭包（非模块级）；每请求只更新自己账号的条目，finally 必释放
   const gatewayRuntime = { inFlight: new Map(), lastPickedAt: new Map() };
   const authRefreshInFlight = new Map(); // accountId -> Promise（single-flight，P0-2/c）
+  const refreshAccountInFlight = new Map(); // accountId -> Promise（后台/手动刷新 single-flight）
+  // 后台自动刷新计时器（v0.3.1）：独立于签到虚拟计时器，默认真实定时器并 unref（不阻止进程退出）
+  const autoRefreshTimerApi = autoRefreshTimers || {
+    set(fn, delayMs) {
+      const handle = setTimeout(fn, delayMs);
+      if (typeof handle?.unref === 'function') handle.unref();
+      return handle;
+    },
+    clear(handle) {
+      clearTimeout(handle);
+    },
+  };
+  let autoRefreshTimer = null;
+  let autoRefreshActivated = false;
+  let autoRefreshStopped = true;
+  let autoRefreshRunning = false;
 
   /** 账号对外视图：既有 publicAccount 投影 + 纯新增的签到字段（v0.2.4；显式白名单投影，见 checkin.viewFor）。 */
   function accountView(account, nowMs = now()) {
@@ -233,22 +250,117 @@ export function createService({
     // 每日签到（v0.2.4）：同步读盘 + 同步排程计算，不 await 网络；窗口内补跑经计时器延后到 activate 返回之后（T-05.5）
     checkin.load();
     checkin.start();
+    // 后台自动刷新（v0.3.1）：页面关闭也按 autoRefresh 间隔刷新启用且未登录失效账号的模型与积分
+    autoRefreshActivated = true;
+    autoRefreshStopped = false;
+    scheduleAutoRefresh();
     log('info', 'workbuddy-adapter activated', { version: PLUGIN_VERSION });
   }
 
   async function configChanged() {
     await reloadConfig();
+    resumeAutoRefreshSchedule();
     log('info', 'workbuddy-adapter config reloaded', { defaultRealm: config.defaultRealm });
   }
 
   function deactivate() {
     // 每日签到（v0.2.4）：置停止标志、清计时器、清互斥与进行中标志；之后零上游调用、零写盘（T-05.2）
     checkin.stop();
+    autoRefreshStopped = true;
+    autoRefreshActivated = false;
+    clearAutoRefreshTimer();
+    refreshAccountInFlight.clear();
     oauthSessions.clear();
     recent429.clear();
     gatewayRuntime.inFlight.clear();
     gatewayRuntime.lastPickedAt.clear();
     authRefreshInFlight.clear();
+  }
+
+  /** 后台自动刷新间隔（毫秒）；off / 非法回落 → 0。 */
+  function autoRefreshIntervalMsOf(current = config) {
+    const ms = AUTO_REFRESH_MS[current.autoRefresh];
+    return ms > 0 ? ms : 0;
+  }
+
+  function autoRefreshAccountIds() {
+    return store
+      .listAccounts()
+      .filter((account) => account.enabled !== false && account.authExpired !== true)
+      .map((account) => account.id);
+  }
+
+  function clearAutoRefreshTimer() {
+    if (autoRefreshTimer !== null) {
+      autoRefreshTimerApi.clear(autoRefreshTimer);
+      autoRefreshTimer = null;
+    }
+  }
+
+  /** 链式调度：本轮批次结束后再排下一轮；关闭/停用/停用插件后不再调度。 */
+  function scheduleAutoRefresh() {
+    clearAutoRefreshTimer();
+    if (autoRefreshStopped || !autoRefreshActivated) return;
+    const intervalMs = autoRefreshIntervalMsOf();
+    if (!intervalMs) return;
+    autoRefreshTimer = autoRefreshTimerApi.set(() => {
+      autoRefreshTimer = null;
+      if (autoRefreshStopped || !autoRefreshActivated) return;
+      if (autoRefreshRunning) {
+        scheduleAutoRefresh();
+        return;
+      }
+      void runAutoRefreshBatch();
+    }, intervalMs);
+  }
+
+  /** 配置变更：清旧计时器；无批次在跑则按新间隔重新排期（运行中的批次结束后按新配置续排）。 */
+  function resumeAutoRefreshSchedule() {
+    clearAutoRefreshTimer();
+    if (!autoRefreshRunning) scheduleAutoRefresh();
+  }
+
+  /**
+   * 后台刷新一批账号（v0.3.1）：启用且未登录失效的账号，账号并发上限 2（每账号 2 个并发出站 → 最多 4 个）；
+   * 单账号失败只记告警不阻断其他账号；完成后按 autoRefresh 间隔链式续排。deactivate / 改为 off 后停止续跑。
+   */
+  async function runAutoRefreshBatch() {
+    if (autoRefreshStopped || !autoRefreshActivated || autoRefreshRunning) {
+      if (!autoRefreshStopped && autoRefreshActivated) scheduleAutoRefresh();
+      return;
+    }
+    if (!autoRefreshIntervalMsOf()) return;
+    autoRefreshRunning = true;
+    try {
+      const ids = autoRefreshAccountIds();
+      let cursor = 0;
+      let refreshed = 0;
+      let failed = 0;
+      const worker = async () => {
+        while (!autoRefreshStopped && autoRefreshActivated && autoRefreshIntervalMsOf() > 0 && cursor < ids.length) {
+          const id = ids[cursor];
+          cursor += 1;
+          const current = store.getAccount(id);
+          if (!current || current.enabled === false || current.authExpired === true) continue;
+          try {
+            await refreshAccount(id);
+            refreshed += 1;
+          } catch (error) {
+            failed += 1;
+            log('warn', 'auto refresh account failed', { accountId: id, category: normalizeError(error).code });
+          }
+        }
+      };
+      if (ids.length > 0) {
+        await Promise.all(Array.from({ length: Math.min(2, ids.length) }, () => worker()));
+        log('info', 'auto refresh batch finished', { accounts: ids.length, refreshed, failed });
+      }
+    } catch (error) {
+      log('warn', 'auto refresh batch failed', { category: normalizeError(error).code });
+    } finally {
+      autoRefreshRunning = false;
+      if (!autoRefreshStopped && autoRefreshActivated) scheduleAutoRefresh();
+    }
   }
 
   function pruneOAuthSessions() {
@@ -429,69 +541,77 @@ export function createService({
     }
   }
 
-  async function refreshAccount(accountId) {
-    const existing = requireAccount(accountId);
-    const initialDoc = decryptAccountDoc(existing);
-    const { account, doc } = await ensureFreshAuth(existing, initialDoc);
-    const auth = doc.auth;
-    const results = await Promise.allSettled([
-      upstream.fetchModels({ account, auth, config }),
-      upstream.fetchBalance({ account, auth, config }),
-    ]);
-    const errors = [];
-    const updated = structuredClone(account);
-    const timestamp = nowIso(now());
-    let modelsUpdated = false;
-    let quotaUpdated = false;
-    if (results[0].status === 'fulfilled') {
-      updated.models = results[0].value;
-      updated.modelsUpdatedAt = timestamp;
-      modelsUpdated = true;
-    } else {
-      const err = normalizeError(results[0].reason);
-      errors.push({ field: 'models', code: err.code, message: err.message });
-      if (err.code === 'auth_failed' || err.status === 401) updated.authExpired = true;
-    }
-    if (results[1].status === 'fulfilled') {
-      const balance = results[1].value;
-      if (balance.known) {
-        updated.quota = { total: balance.total, remain: balance.remain, updatedAt: timestamp };
-        quotaUpdated = true;
+  function refreshAccount(accountId) {
+    const pending = refreshAccountInFlight.get(accountId);
+    if (pending) return pending;
+    const task = (async () => {
+      const existing = requireAccount(accountId);
+      const initialDoc = decryptAccountDoc(existing);
+      const { account, doc } = await ensureFreshAuth(existing, initialDoc);
+      const auth = doc.auth;
+      const results = await Promise.allSettled([
+        upstream.fetchModels({ account, auth, config }),
+        upstream.fetchBalance({ account, auth, config }),
+      ]);
+      const errors = [];
+      const updated = structuredClone(account);
+      const timestamp = nowIso(now());
+      let modelsUpdated = false;
+      let quotaUpdated = false;
+      if (results[0].status === 'fulfilled') {
+        updated.models = results[0].value;
+        updated.modelsUpdatedAt = timestamp;
+        modelsUpdated = true;
       } else {
-        errors.push({ field: 'quota', code: 'quota_unknown', message: '上游未返回可解析的积分额度' });
+        const err = normalizeError(results[0].reason);
+        errors.push({ field: 'models', code: err.code, message: err.message });
+        if (err.code === 'auth_failed' || err.status === 401) updated.authExpired = true;
       }
-    } else {
-      const err = normalizeError(results[1].reason);
-      errors.push({ field: 'quota', code: err.code, message: err.message });
-      if (err.code === 'auth_failed' || err.status === 401) updated.authExpired = true;
-    }
-    if (modelsUpdated || quotaUpdated) {
-      updated.lastError = null;
-      if (!updated.authExpired) updated.authExpired = false;
-    } else if (errors.length > 0) {
-      updated.lastError = {
-        kind: errors[0].code,
-        message: sanitizeErrorMessage(errors[0].message),
-        at: now(),
+      if (results[1].status === 'fulfilled') {
+        const balance = results[1].value;
+        if (balance.known) {
+          updated.quota = { total: balance.total, remain: balance.remain, updatedAt: timestamp };
+          quotaUpdated = true;
+        } else {
+          errors.push({ field: 'quota', code: 'quota_unknown', message: '上游未返回可解析的积分额度' });
+        }
+      } else {
+        const err = normalizeError(results[1].reason);
+        errors.push({ field: 'quota', code: err.code, message: err.message });
+        if (err.code === 'auth_failed' || err.status === 401) updated.authExpired = true;
+      }
+      if (modelsUpdated || quotaUpdated) {
+        updated.lastError = null;
+        if (!updated.authExpired) updated.authExpired = false;
+      } else if (errors.length > 0) {
+        updated.lastError = {
+          kind: errors[0].code,
+          message: sanitizeErrorMessage(errors[0].message),
+          at: now(),
+        };
+      }
+      updated.updatedAt = timestamp;
+      await store.saveAccount(updated);
+      if (!modelsUpdated && !quotaUpdated) {
+        const first = errors[0];
+        throw new ApiError(502, first.code || 'upstream_error', first.message || '刷新账号信息失败');
+      }
+      log('info', 'account refreshed', {
+        accountId: updated.id,
+        models: updated.models.length,
+        quotaUpdated,
+      });
+      return {
+        account: accountView(updated, now()),
+        modelsUpdated,
+        quotaUpdated,
+        warnings: errors,
       };
-    }
-    updated.updatedAt = timestamp;
-    await store.saveAccount(updated);
-    if (!modelsUpdated && !quotaUpdated) {
-      const first = errors[0];
-      throw new ApiError(502, first.code || 'upstream_error', first.message || '刷新账号信息失败');
-    }
-    log('info', 'account refreshed', {
-      accountId: updated.id,
-      models: updated.models.length,
-      quotaUpdated,
+    })();
+    refreshAccountInFlight.set(accountId, task);
+    return task.finally(() => {
+      if (refreshAccountInFlight.get(accountId) === task) refreshAccountInFlight.delete(accountId);
     });
-    return {
-      account: accountView(updated, now()),
-      modelsUpdated,
-      quotaUpdated,
-      warnings: errors,
-    };
   }
 
   // ---------- accounts ----------

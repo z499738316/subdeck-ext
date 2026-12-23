@@ -89,7 +89,7 @@ test('RU-02 添加账号（导入 / OAuth 提交）成功后自动刷新该账�
   assert.ok(js.includes("showToast(`已刷新：${result.account?.models?.length || 0} 个模型，额度已更新`, 'success');"), '行内刷新成功文案保留');
 });
 
-test('RU-03 页面内自动刷新：按配置间隔链式调度、页面可见才执行、进入页面/回到页面按过期判断触发', () => {
+test('RU-03 页面周期同步（v0.3.1）：按配置间隔只回读状态不重复刷新上游；进入页面/回到页面按过期判断触发一次刷新', () => {
   const js = read('ui/app.js');
   const timerBlock = sliceBetween(
     js,
@@ -100,30 +100,28 @@ test('RU-03 页面内自动刷新：按配置间隔链式调度、页面可见�
   assert.ok(timerBlock.includes('const sec = state.meta?.config?.autoRefreshSec;'), '间隔来自后端配置');
   assert.ok(timerBlock.includes('account.enabled !== false && account.authExpired !== true'), '自动刷新跳过停用/登录失效账号');
   assert.ok(timerBlock.includes('account.quota?.updatedAt ? Date.parse(account.quota.updatedAt) : NaN'), '按 quota.updatedAt 判断过期');
-  assert.ok(timerBlock.includes('nowMs - updatedAt >= intervalMs'), '超过间隔才自动刷新');
+  assert.ok(timerBlock.includes('nowMs - updatedAt >= intervalMs'), '超过间隔才触发页面追加刷新');
+  assert.ok(timerBlock.includes('async function syncStateSilently()'), '页面静默同步函数');
+  assert.ok(timerBlock.includes("const [meta, accounts] = await Promise.all([api('GET', '/meta'), api('GET', '/accounts')]);"), '静默同步只回读状态');
+  assert.ok(timerBlock.includes('renderStats();'), '更新顶部统计');
+  assert.ok(timerBlock.includes('if (!state.modal) renderContent();'), '更新内容区且不打断弹窗');
   assert.ok(timerBlock.includes('clearTimeout(autoRefreshTimer);'), '链式调度前清理旧定时器');
-  assert.ok(timerBlock.includes('setTimeout(() => {'), '定时器');
+  assert.ok(timerBlock.includes('setTimeout(async () => {'), '定时器');
   assert.ok(timerBlock.includes('if (!document.hidden && !state.modal && !refreshAllPromise)'), '不可见/弹窗/刷新中跳过');
-  assert.ok(timerBlock.includes("void refreshAllAccounts({ reason: 'auto' });"), '到期触发静默刷新');
-  assert.ok(timerBlock.includes('scheduleAutoRefresh();'), '跳过或结束后重排');
+  assert.ok(timerBlock.includes('await syncStateSilently();'), '到期仅同步后台刷新后的状态');
+  assert.equal(timerBlock.includes("refreshAllAccounts({ reason: 'auto' })"), false, '页面定时器不再重复触发上游刷新（后台插件负责）');
+  assert.ok(timerBlock.includes('scheduleAutoRefresh();'), '同步后重排');
+  assert.equal(timerBlock.includes('loadAll('), false, '同步不重建工具栏（避免搜索框丢焦点）');
 
-  const autoBranch = sliceBetween(
-    js,
-    "const [meta, accounts] = await Promise.all([api('GET', '/meta'), api('GET', '/accounts')]);",
-    '} finally {',
-    'RU-03 auto branch',
-  );
-  assert.ok(autoBranch.includes("const [meta, accounts] = await Promise.all([api('GET', '/meta'), api('GET', '/accounts')]);"), '自动刷新后静默回读');
-  assert.ok(autoBranch.includes('renderStats();'), '更新顶部统计');
-  assert.ok(autoBranch.includes('if (!state.modal) renderContent();'), '更新内容区且不打断弹窗');
-  assert.equal(autoBranch.includes('loadAll('), false, '自动刷新不重建工具栏（避免搜索框丢焦点）');
+  const refreshAll = sliceBetween(js, 'function refreshAllAccounts(', '// ---------- 顶部/统计/标签', 'RU-03 refreshAllAccounts');
+  assert.ok(refreshAll.includes('await syncStateSilently();'), '过期追加刷新后静默同步状态');
 
   // 启动：首次加载后检查过期并可能立即静默刷新
   const bootBlock = sliceBetween(js, 'void (async () => {\n  await loadAll();', '})();\n', 'RU-03 boot');
   assert.ok(bootBlock.includes('scheduleAutoRefresh();'));
   assert.ok(bootBlock.includes('if (state.meta && accountsNeedAutoRefresh()) void refreshAllAccounts({ reason: \'auto\' });'));
 
-  // 可见性切换：隐藏清理自动刷新定时器；可见时按过期判断
+  // 可见性切换：隐藏清理定时器；可见时按过期判断，否则重新排期同步状态
   const visibleBlock = sliceBetween(js, "document.addEventListener('visibilitychange'", 'els.refresh.addEventListener', 'RU-03 visibility');
   assert.ok(visibleBlock.includes('stopCheckinPolling();'));
   assert.ok(visibleBlock.includes('clearAutoRefreshTimer();'));
@@ -131,18 +129,19 @@ test('RU-03 页面内自动刷新：按配置间隔链式调度、页面可见�
   assert.ok(visibleBlock.includes('else scheduleAutoRefresh();'));
 });
 
-test('RU-04 配置与文档：autoRefresh 可选配置（off/60/300/900，默认 300）、meta 暴露 autoRefreshSec、README 登记', () => {
+test('RU-04 配置与文档：autoRefresh 后台定时刷新（off/60/300/900，默认 300）、meta 暴露 autoRefreshSec、README 登记', () => {
   const manifest = json('plugin.json');
-  assert.equal(manifest.version, '0.3.0');
+  assert.equal(manifest.version, '0.3.1');
   const field = manifest.configSchema.find((item) => item.key === 'autoRefresh');
   assert.ok(field, 'configSchema 登记 autoRefresh');
   assert.equal(field.type, 'select');
   assert.equal(field.default, '300');
+  assert.ok(String(field.help || '').includes('后台'), 'config help 说明后台刷新');
   assert.deepEqual(field.options.map((item) => item.value), ['off', '60', '300', '900']);
   assert.equal(JSON.stringify(manifest.configSchema).includes('autoCheckinEnabled'), false);
 
   const constantsSrc = read('src/constants.js');
-  assert.ok(constantsSrc.includes("PLUGIN_VERSION = '0.3.0'"));
+  assert.ok(constantsSrc.includes("PLUGIN_VERSION = '0.3.1'"));
   assert.ok(constantsSrc.includes("autoRefresh: '300'"));
   assert.ok(constantsSrc.includes('export const AUTO_REFRESH_MS = Object.freeze({'));
   assert.ok(constantsSrc.includes('off: 0,'));
@@ -152,10 +151,18 @@ test('RU-04 配置与文档：autoRefresh 可选配置（off/60/300/900，默认
   assert.ok(serviceSrc.includes("Object.hasOwn(AUTO_REFRESH_MS, autoRefreshKey) ? autoRefreshKey : DEFAULT_CONFIG.autoRefresh"));
   assert.ok(serviceSrc.includes('autoRefreshSec: autoRefreshSecondsOf(config),'));
   assert.ok(serviceSrc.includes('function autoRefreshSecondsOf(config)'));
+  assert.ok(serviceSrc.includes('async function runAutoRefreshBatch()'), '插件后台刷新批次');
+  assert.ok(serviceSrc.includes('function scheduleAutoRefresh()'), '插件后台计时器调度');
+  assert.ok(serviceSrc.includes('autoRefreshIntervalMsOf()'), '读取 autoRefresh 间隔');
+  assert.ok(serviceSrc.includes('autoRefreshAccountIds()'), '只刷新启用且未登录失效账号');
+  assert.ok(serviceSrc.includes("'auto refresh batch finished'"), '批次汇总日志');
+  assert.ok(serviceSrc.includes('refreshAccountInFlight'), '同账号并发刷新 single-flight');
 
   const readme = read('README.md');
   assert.ok(readme.includes('| `autoRefresh` | select | `300` |'), 'README 配置项表登记 autoRefresh');
-  assert.ok(readme.includes('升级提示（0.2.9）'), 'README 升级提示');
+  assert.ok(readme.includes('插件后台自动刷新间隔'), 'README 说明后台自动刷新');
+  assert.ok(readme.includes('页面关闭/未打开也生效'), 'README 说明页面关闭也生效');
+  assert.ok(readme.includes('升级提示（0.3.1）'), 'README 0.3.1 升级提示');
   assert.ok(readme.includes('页头「刷新」'), 'README 描述页头刷新行为');
   assert.ok(readme.includes('添加账号'), 'README 描述添加账号自动刷新');
 });

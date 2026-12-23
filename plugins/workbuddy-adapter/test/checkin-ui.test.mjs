@@ -170,16 +170,16 @@ test('CK04-07 过时文案清除：UI 与 README 不再出现「自动签到：�
   assert.doesNotMatch(read('ui/app.js'), /待接入/, 'CK04-07 既有禁用字样');
 });
 
-test('CK07-01 版本与 manifest：四处 0.3.0；dataVersion 1；权限逐键等于 0.2.3；锁文件不变；无依赖', () => {
+test('CK07-01 版本与 manifest：四处 0.3.1；dataVersion 1；权限逐键等于 0.2.3；锁文件不变；无依赖', () => {
   const manifest = json('plugin.json');
   const pkg = json('package.json');
   const constantsSrc = read('src/constants.js');
   const readme = read('README.md');
-  assert.equal(manifest.version, '0.3.0', 'CK07-01 plugin.json 版本');
-  assert.equal(pkg.version, '0.3.0', 'CK07-01 package.json 版本');
-  assert.match(constantsSrc, /PLUGIN_VERSION = '0\.3\.0';/, 'CK07-01 constants 版本');
-  need(readme, '当前 `0.3.0`', 'CK07-01 README 头部版本');
-  need(readme, '`version: 0.3.0`', 'CK07-01 README 版本与回滚');
+  assert.equal(manifest.version, '0.3.1', 'CK07-01 plugin.json 版本');
+  assert.equal(pkg.version, '0.3.1', 'CK07-01 package.json 版本');
+  assert.match(constantsSrc, /PLUGIN_VERSION = '0\.3\.1';/, 'CK07-01 constants 版本');
+  need(readme, '当前 `0.3.1`', 'CK07-01 README 头部版本');
+  need(readme, '`version: 0.3.1`', 'CK07-01 README 版本与回滚');
   assert.equal(manifest.dataVersion, 1, 'CK07-01 dataVersion 保持 1');
   assert.deepEqual(manifest.compatibility, { subdeck: '>=4.25.0' }, 'CK07-01 compatibility 不变');
   assert.deepEqual(manifest.permissions, PERMISSIONS_0_2_3, 'CK07-01 permissions 与 0.2.3 逐键相等');

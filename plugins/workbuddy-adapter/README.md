@@ -1,6 +1,6 @@
 # WorkBuddy 适配器（`workbuddy-adapter`）
 
-Subdeck L2 插件（`type: ai-adapter`，`apiVersion: host.v1`，当前 `0.3.0`）：把若干 WorkBuddy 账号池化成一个 **OpenAI 兼容网关**（`/plugin-http/workbuddy-adapter/v1`），包含账号池、登录态加密存储、OAuth/导入、Token 刷新、积分/模型同步（支持页内自动刷新）、调度/冷却/会话绑定、对外 API Key、OpenAI Chat/Models 数据面（流式与非流式，**v0.3.0 起支持图片输入**）、**每日自动签到（v0.2.4 起）**与 UI。
+Subdeck L2 插件（`type: ai-adapter`，`apiVersion: host.v1`，当前 `0.3.1`）：把若干 WorkBuddy 账号池化成一个 **OpenAI 兼容网关**（`/plugin-http/workbuddy-adapter/v1`），包含账号池、登录态加密存储、OAuth/导入、Token 刷新、积分/模型同步（支持页内自动刷新）、调度/冷却/会话绑定、对外 API Key、OpenAI Chat/Models 数据面（流式与非流式，**v0.3.0 起支持图片输入**）、**每日自动签到（v0.2.4 起）**与 UI。
 
 ## 对外使用（OpenAI 兼容网关）
 
@@ -46,7 +46,7 @@ Subdeck L2 插件（`type: ai-adapter`，`apiVersion: host.v1`，当前 `0.3.0`�
   - OAuth 链接授权（对齐 WorkBuddy 桌面端/panel）：国内版 `POST https://www.workbuddy.cn/v2/plugin/auth/state?platform=workbuddy`；国际版 `POST https://www.workbuddy.ai/v2/plugin/auth/state?platform=workbuddy-ai`；真实 `state` 只存在服务端内存；授权链接追加 `version`/`traceparent`/`loginSessionId` 等观测参数；轮询 `GET <域>/v2/plugin/auth/token?state=...`（pending 码 `11217`），成功后取账号（国内 `GET <域>/v2/plugin/account`；国际 `GET <域>/v2/plugin/login/account?state=...`，pending 码 `12151`）；授权错误码 `12005`/`11212`/`11216`/`11140`/`12153` 给出可读提示；登录态按桌面端 `.info` 形状加密入库。
   - 登录态导入：粘贴或选择桌面端 `.info` JSON；按 `domain` 识别国内/国际区服，支持覆盖同 UID 账号。
 - **Token 刷新**：调用 `/v2/plugin/auth/token/refresh`（`X-Refresh-Token`、`X-Auth-Refresh-Source: plugin`）；同账号并发请求 single-flight 合并；刷新失败标记 `auth_expired`，需要重新授权/导入。对话接口返回 HTTP 401 或流内 auth 类错误时，账号置 `authExpired:true` 并冷却（可在账号池点「重置状态」`reset-state` 解除）；**不会因 401 自动刷新 Token 重试**（见已知限制）。
-- **模型与额度**：刷新 `/v2/enterprises/{personal|enterpriseId}/models`（兼容 `models[]` 与 `agents[].models`）与 `/v2/billing/meter/get-user-resource`（credits 包 `CapacitySize` / `CycleCapacityRemain` 汇总）；单字段失败返回告警，不丢另一项成功结果。模型目录同时保留上游 `supportsImages` 布尔值到账号模型条目（`supportsImages`），供图片请求筛选账号与 `/v1/models` 能力透出。**刷新入口（v0.2.9）**：页头「刷新」逐个刷新全部账号的模型与积分（并发上限 2，单账号失败不阻塞其他账号并逐个汇总）；添加账号（OAuth 授权 / 导入登录态）成功后自动刷新该账号（失败不影响账号加入，仅提示告警）；页面打开或回到前台时若积分已超过自动刷新间隔会静默刷新，页面可见期间按「自动刷新间隔」链式自动刷新（停用与需重新授权账号跳过自动刷新）、账号行内「刷新」保持单账号同步刷新。自动刷新仅由打开的页面发起，插件进程内没有后台定时出站，无人打开页面即零请求。
+- **模型与额度**：刷新 `/v2/enterprises/{personal|enterpriseId}/models`（兼容 `models[]` 与 `agents[].models`）与 `/v2/billing/meter/get-user-resource`（credits 包 `CapacitySize` / `CycleCapacityRemain` 汇总）；单字段失败返回告警，不丢另一项成功结果。模型目录同时保留上游 `supportsImages` 布尔值到账号模型条目（`supportsImages`），供图片请求筛选账号与 `/v1/models` 能力透出。**刷新入口（v0.2.9，v0.3.1 起后台定时）**：页头「刷新」逐个刷新全部账号的模型与积分（并发上限 2，单账号失败不阻塞其他账号并逐个汇总）；添加账号（OAuth 授权 / 导入登录态）成功后自动刷新该账号（失败不影响账号加入，仅提示告警）；**插件进程内按「自动刷新间隔」后台定时刷新启用且未登录失效账号的模型与积分（页面关闭/从未打开也持续运行；账号并发上限 2，单账号失败只记告警不阻断其他账号；`off` 关闭；停用插件后停止）**；页面打开或回到前台时若数据已过期会追加一次静默刷新，页面可见期间按间隔同步后台刷新后的最新状态；账号行内「刷新」保持单账号同步刷新。
 - **上游请求头**：对齐桌面端/CLI 身份画像（`User-Agent`、`X-Product: SaaS`、`X-Client-Version/Platform/Product`、`X-Request-ID`、`X-Requested-With`、`X-User-Id`/`X-Enterprise-Id`/`X-Tenant-Id`/`X-Department-Info`/`X-Domain` 等）；不发送 `X-Machine-ID`/`X-Session-ID`；对话接口另带桌面端 IDE/agent 头与环境追踪头（均由插件派生，不读取任何客户端入站头）。
 - **账号池调度**：
   - 健康过滤：启用、未冷却、未 `auth_expired`、余额 >0、区服/模型白名单/已同步模型匹配、排除已尝试；
@@ -63,7 +63,7 @@ Subdeck L2 插件（`type: ai-adapter`，`apiVersion: host.v1`，当前 `0.3.0`�
   - 每请求一条脱敏取证日志（`requestId`、方法、路径、结果类别、状态、尝试数、上游调用数、耗时；不含 Key/账号标识/消息内容；经 `log.write` 走插件日志轮转；按「插件 + 结果类别」5 秒节流聚合，窗口内以 `suppressed` 计数）。
 - **资源同步辅助**（v0.2.1）：`GET /models-sync` 只读返回 `{known, available}`（known=所有未删除账号含停用/登录过期/冷却中的已同步模型并集；available=当前可用账号支持模型；均去重按 ID 排序）；状态卡「同步到 Subdeck 资源」折叠区展示两组清单、粘贴 Subdeck 资源当前模型行计算差异（缺失/多余/一致，只在本页比较不保存）、一键复制建议写入清单（每行一个模型 ID）；插件不读写 Subdeck 资源，权限集合不变。
 - **每日自动签到（v0.2.4）**：北京时间 08:00–10:00 窗口内每个启用的个人账号在一个随机时刻自动签到；账号间串行、相邻间隔 2–5 秒；每账号每天自动至多 2 次、不跨日；页面「立即签到」「全部签到」与自动签到开关；详见下文「每日签到」。
-- **UI**：账号池（筛选/搜索/页头刷新全部账号/行内刷新/编辑/重置状态/删除/添加账号 OAuth 与导入（成功后自动刷新模型与积分）；页面内按配置间隔自动刷新积分与模型；账号行签到状态与「立即签到」；工具栏「全部签到」）、对外 API Key（「OpenAI 兼容入口」状态卡：入口状态/可用账号数/可复制 Base URL/提示；生成/轮换/删除/查看/复制）、调度与会话（配置摘要与自动签到开关、调度规则说明、绑定列表与清空）；深浅色、390px 响应式、四态、无第二套壳层、无外部存储/token 落盘；iframe 握手按宿主契约（`load` 后带 `nonce` 的 `ready` → `init` 下发 `sessionKey` → 带 `nonce+sessionKey` 的 `token-request`）。
+- **UI**：账号池（筛选/搜索/页头刷新全部账号/行内刷新/编辑/重置状态/删除/添加账号 OAuth 与导入（成功后自动刷新模型与积分）；页面可见时按配置间隔同步后台刷新后的积分与模型；账号行签到状态与「立即签到」；工具栏「全部签到」）、对外 API Key（「OpenAI 兼容入口」状态卡：入口状态/可用账号数/可复制 Base URL/提示；生成/轮换/删除/查看/复制）、调度与会话（配置摘要与自动签到开关、调度规则说明、绑定列表与清空）；深浅色、390px 响应式、四态、无第二套壳层、无外部存储/token 落盘；iframe 握手按宿主契约（`load` 后带 `nonce` 的 `ready` → `init` 下发 `sessionKey` → 带 `nonce+sessionKey` 的 `token-request`）。
 
 ## 图片输入（v0.3.0）
 
@@ -166,7 +166,7 @@ OpenAI Chat Completions 多模态请求：`user` 消息的 `content` 可以是 `
 | `autoSwitchOn429` | boolean | `true` | 账号出错时在输出前自动换号（仅输出前生效；输出后不重放） |
 | `maxAccountsPerRequest` | number | `3` | 单请求最多尝试账号数（1–10） |
 | `defaultCooldownSeconds` | number | `300` | 额度类冷却默认秒数（10–86400） |
-| `autoRefresh` | select | `300` | 页面自动刷新间隔：`off`（关闭）/`60`/`300`/`900` 秒；仅页面可见时触发，停用与需重新授权账号跳过自动刷新 |
+| `autoRefresh` | select | `300` | 插件后台自动刷新间隔：`off`（关闭）/`60`/`300`/`900` 秒；插件进程按此间隔刷新启用且未登录失效账号的模型与积分（**页面关闭/未打开也生效**），页面侧只同步状态 |
 | `publicBaseUrlOverride` | url | 空 | 经反向代理对外暴露网关时填写完整 Base URL（如 `https://域名/前缀/workbuddy-adapter/v1`）；未填写时按页面访问地址推算，仅影响展示 |
 
 自动签到开关 `autoCheckinEnabled`（默认开启）**不是**宿主配置项：它只保存在插件数据目录的 `checkin-settings.json`，由页面「调度与会话 → 调度配置 → 自动签到」切换（唯一事实来源，即时生效、无需重启），不在上表中，也不要写进宿主配置。
@@ -228,9 +228,10 @@ npm run check
 
 ## 版本与回滚
 
-- `version: 0.3.0`，兼容 `subdeck >=4.25.0`（宿主公共路由自 4.25.0 提供；4.25.0 起的公共路由加固在后续 4.26.x 未变更，故维持 4.25.0），`dataVersion: 1`（无数据迁移；新字段带默认值读取）。
+- `version: 0.3.1`，兼容 `subdeck >=4.25.0`（宿主公共路由自 4.25.0 提供；4.25.0 起的公共路由加固在后续 4.26.x 未变更，故维持 4.25.0），`dataVersion: 1`（无数据迁移；新字段带默认值读取）。
+- **升级提示（0.3.1）**：`autoRefresh` 自动刷新改为**插件进程内后台定时执行**（页面关闭、从未打开页面也持续按间隔刷新；启用且未登录失效的账号，账号并发上限 2，单账号失败只记告警不阻断其他账号；`off` 不调度；插件停用/卸载后停止）。页面侧不再主动重复触发上游刷新，改为：进入页面/回到前台且数据过期时追加一次静默刷新，页面可见期间按间隔静默回读 `/meta` + `/accounts` 同步显示；页头「刷新」、行内刷新与添加账号后自动刷新不变。同账号并发刷新（后台 + 手动）合并为 single-flight。权限集合、`hostApi`、网络白名单、配置项、依赖、数据文件与 `dataVersion` 均不变；升级后即生效，无需重新配置。
 - **升级提示（0.3.0）**：新增图片输入支持——`/v1/chat/completions` 的 `user` 消息接受 `image_url`（`data:image` base64 或 https 公网 URL，支持字符串简写归一化；单请求 ≤8 张、单张地址 ≤2 MiB、请求体 ≤4 MiB；仅 user 消息；其他非文本段仍 400）。模型目录同步保留 `supportsImages` 布尔值，带图请求跳过明确不支持的账号，`/v1/models` 对已知视觉模型透出 `supports_images` 与 `modalities`。上游图片错误（11133 带图 / 11135 / 图片格式文案）映射为 400 `invalid_request_error` 且不换号、不冷却。UI 状态卡文案更新。权限集合、`hostApi`、网络白名单、依赖、数据文件与 `dataVersion` 均不变；**存量账号升级后点一次「刷新」即可带回模型图片能力标记**（未刷新前能力未知，按上游错误兜底）。
-- **升级提示（0.2.9）**：修复刷新体验——页头「刷新」改为逐个刷新全部账号的模型与积分（并发上限 2，单账号告警或失败逐个汇总，不再只是重读本地缓存）；添加账号（OAuth 授权 / 导入登录态）成功后自动刷新该账号模型与积分（刷新失败不影响账号加入，仅提示告警）；页面打开或回到前台时若积分已超过自动刷新间隔会静默刷新，页面可见期间按间隔链式自动刷新（停用与需重新授权账号跳过）；账号行内「刷新」行为不变。新增可选配置项 `autoRefresh`（`off`/`60`/`300`/`900` 秒，默认 `300`，`GET /meta` 新增 `config.autoRefresh` / `config.autoRefreshSec`）；权限集合、`hostApi`、网络白名单、依赖、数据文件与 `dataVersion` 均不变。
+- **升级提示（0.2.9）**：修复刷新体验——页头「刷新」改为逐个刷新全部账号的模型与积分（并发上限 2，单账号告警或失败逐个汇总，不再只是重读本地缓存）；添加账号（OAuth 授权 / 导入登录态）成功后自动刷新该账号模型与积分（刷新失败不影响账号加入，仅提示告警）；页面打开或回到前台时若积分已超过自动刷新间隔会静默刷新，页面可见期间按间隔链式自动刷新（停用与需重新授权账号跳过）；账号行内「刷新」行为不变。新增可选配置项 `autoRefresh`（`off`/`60`/`300`/`900` 秒，默认 `300`，`GET /meta` 新增 `config.autoRefresh` / `config.autoRefreshSec`）；权限集合、`hostApi`、网络白名单、依赖、数据文件与 `dataVersion` 均不变（**0.3.1 起改为插件后台定时刷新，页面侧只同步状态**）。
 - **升级提示（0.2.8）**：修复上游文本回复末尾空壳 `tool_calls`（`{index:0,type:"function",function:{name:""}}`，无 id/函数名/参数）被透传为幽灵工具调用的缺陷——流式下转发为 `delta.tool_calls`，Anthropic 客户端会收到 `name:""` 的 `tool_use` 块并反复调用不存在的工具，下一轮历史带上空名工具调用后上游又会返回 400（`invalid_request_error`）。现于工具调用累积器忽略空壳项，流式帧过滤后保留 `finish_reason` / `usage`；非流式同样不聚合幽灵调用。权限集合、`hostApi`、网络白名单、`configSchema`、依赖与数据文件均不变。
 - **升级提示（0.2.7）**：修复客户端系统提示词指纹剥离对多块 system 失效——Claude Code 2.1.346 sdk-cli 的 system 依次为 `x-anthropic-billing-header: ...; cc_entrypoint=sdk-cli;`、`You are a Claude agent, built on Anthropic's Claude Agent SDK.` 与行为指引三段，Anthropic→OpenAI 转换后拼接为一条字符串，首段不再是 `You are Claude Code`，旧规则未命中导致整条发往上游并触发业务码 `11128`（渠道校验，对外 400 `content_policy_violation`）。现改为按 `\n\n` 分块匹配已知指纹前缀，任一块命中即整条移除并回退默认系统提示词。仅影响 system/developer 消息处理，不碰 user 内容；权限集合、`hostApi`、网络白名单、`configSchema`、依赖与数据文件均不变。
 - **升级提示（0.2.6）**：UI 账号池表格排版收敛——7 列并为 5 列（区服/域并入首列「账号 / 今日签到」，状态与统计合并为「状态 / 统计」），表格最小宽度 1197→968px，宿主内容框典型宽度（约 1000–1200px）不再横向滚动、行内操作按钮始终可见；数据面、权限集合、`hostApi`、网络白名单、`configSchema`、依赖与数据文件均不变。

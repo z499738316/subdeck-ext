@@ -410,7 +410,7 @@ async function runAction(key, fn) {
   }
 }
 
-// ---------- 积分/模型刷新（v0.2.9）：页头刷新全部、添加账号后自动刷新、页面内定时自动刷新 ----------
+// ---------- 积分/模型刷新：页头刷新全部、添加账号后自动刷新、页面同步（v0.3.1 起后台插件定时刷新，页面只同步状态） ----------
 
 function autoRefreshIntervalMs() {
   const sec = state.meta?.config?.autoRefreshSec;
@@ -440,18 +440,30 @@ function clearAutoRefreshTimer() {
   }
 }
 
-/** 链式调度：上次自动刷新结束后再排下一次；页面不可见或弹窗打开时跳过本轮。 */
+/** 页面内静默同步：只回读 /meta + /accounts 并局部更新（后台插件按 autoRefresh 定时刷新上游，页面不重复触发）。 */
+async function syncStateSilently() {
+  try {
+    const [meta, accounts] = await Promise.all([api('GET', '/meta'), api('GET', '/accounts')]);
+    state.meta = meta;
+    state.accounts = accounts.items || [];
+  } catch {
+    return; // 静默同步失败时保留现有数据
+  }
+  renderStats();
+  if (!state.modal) renderContent();
+}
+
+/** 链式调度：页面可见期间按 autoRefresh 间隔同步后台刷新后的最新状态；页面不可见或弹窗打开时跳过本轮。 */
 function scheduleAutoRefresh() {
   clearAutoRefreshTimer();
   const intervalMs = autoRefreshIntervalMs();
   if (!intervalMs || document.hidden) return;
-  autoRefreshTimer = setTimeout(() => {
+  autoRefreshTimer = setTimeout(async () => {
     autoRefreshTimer = null;
     if (!document.hidden && !state.modal && !refreshAllPromise) {
-      void refreshAllAccounts({ reason: 'auto' });
-    } else {
-      scheduleAutoRefresh();
+      await syncStateSilently();
     }
+    scheduleAutoRefresh();
   }, intervalMs);
 }
 
@@ -492,7 +504,7 @@ function refreshOneAccount(accountId) {
 
 /**
  * 刷新账号：manual = 页头「刷新」全量刷新（含停用账号，失败逐个汇总）；
- * auto = 页面定时/进入页面静默刷新（仅启用且未登录失效账号，不弹 toast，完成后静默回读 /meta + /accounts）。
+ * auto = 进入页面/回到前台时若数据已过期则追加一次静默刷新（仅启用且未登录失效账号；后台插件本身也会按间隔刷新）。
  */
 function refreshAllAccounts({ reason = 'manual' } = {}) {
   if (refreshAllPromise) return refreshAllPromise;
@@ -551,15 +563,7 @@ function refreshAllAccounts({ reason = 'manual' } = {}) {
         }
         await loadAll({ silent: true });
       } else {
-        try {
-          const [meta, accounts] = await Promise.all([api('GET', '/meta'), api('GET', '/accounts')]);
-          state.meta = meta;
-          state.accounts = accounts.items || [];
-        } catch {
-          /* 静默自动刷新：回读失败时保留现有数据 */
-        }
-        renderStats();
-        if (!state.modal) renderContent();
+        await syncStateSilently();
       }
     } finally {
       state.refreshingAll = false;
