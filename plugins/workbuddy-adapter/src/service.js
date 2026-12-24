@@ -448,10 +448,13 @@ export function createService({
     return account;
   }
 
-  function applyImportedDoc(account, doc, { label, note, priority, overwrite }) {
+  function applyImportedDoc(account, doc, { label, note, priority, overwrite, preserveMeta = false }) {
     applyAuthDoc(account, doc);
+    // v0.3.10：覆盖更新（重新授权）时空值不再清空既有元数据——重新授权的语义是「更新登录态」，
+    // 用户没填的字段（备注/优先级）保留原值，避免 OAuth 弹窗空备注框把「这个号是谁的」抹掉。
     if (label && (overwrite || !account.label)) account.label = label;
-    if (note !== undefined) account.note = note;
+    if (note !== undefined && note !== '') account.note = note;
+    else if (preserveMeta) account.note = account.note;
     if (priority !== undefined) account.priority = priority;
     account.enabled = true;
     account.authExpired = false;
@@ -500,7 +503,8 @@ export function createService({
               label: existing.label,
             });
           }
-          applyImportedDoc(existing, doc, { label, note, priority, overwrite: true });
+          // v0.3.10：覆盖更新 = 重新授权语义，preserveMeta 保住旧备注/旧优先级
+          applyImportedDoc(existing, doc, { label, note, priority, overwrite: true, preserveMeta: true });
           return { changed: true, value: { account: existing, updated: true } };
         }
         assertAccountCapacity(Object.keys(accounts));

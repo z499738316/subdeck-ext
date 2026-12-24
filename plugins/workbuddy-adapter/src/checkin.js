@@ -1032,7 +1032,9 @@ export function createCheckinManager(deps) {
     const dayKey = dayKeyOf(now());
     if (activityReportedAt.get(account.id) === dayKey) return;
     try {
-      const conversationId = `wbx-${now().toString(36)}-${cryptoRandomInt(0, 2 ** 48).toString(36)}`;
+      // 官方客户端 conversationId 是 32 位 hex（UUID 去横线）；照此生成（v0.3.9 首版
+      // 用 wbx-<36进制> 前缀串，超上游 32 字符限制报 ERR_OUT_OF_RANGE）
+      const conversationId = randomHex(16);
       await upstream.reportChatActivity({
         account,
         auth,
