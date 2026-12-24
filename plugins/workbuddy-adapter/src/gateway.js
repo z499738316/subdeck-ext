@@ -7,6 +7,7 @@ import { randomUUID } from 'node:crypto';
 import {
   DEFAULT_SYSTEM_PROMPT,
   GATEWAY_ERROR_TYPES,
+  IP_BREAKER_WINDOW_MS,
   GATEWAY_SPEC,
   MAX_CHAT_BODY_BYTES,
   MAX_IMAGES_PER_REQUEST,
@@ -22,6 +23,7 @@ import {
 import { sha256Hex, safeCompareHex } from './crypto.js';
 import { ApiError } from './errors.js';
 import { accountModelImageSupport, selectAccount } from './scheduler.js';
+import { createIpBreaker } from './ip-breaker.js';
 import {
   buildDownstreamChunk,
   createAggregateState,
@@ -431,8 +433,12 @@ export function createGatewayHandler(deps) {
     unsealAccount,
     refreshAuth,
     runtime,
+    ipBreaker,
+    schedulerRandom,
   } = deps;
   if (typeof upstream?.streamChat !== 'function') throw new Error('upstream.streamChat is required');
+  // v0.3.9：IP 级熔断状态机（进程内，重启清零；可注入用于测试）
+  const breaker = ipBreaker || createIpBreaker({ now });
 
   // P1-9 / 决策 02-③：取证日志按「插件 + 结果类别」节流聚合（同一类别窗口内只落一条，附抑制计数）
   const LOG_THROTTLE_MS = 5_000;
@@ -549,6 +555,12 @@ export function createGatewayHandler(deps) {
 
       for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
         state.attempts = attempt;
+        // v0.3.9：IP 级熔断激活中 → fail-fast（换号只会把请求放大打向同一个被拦的出口 IP）
+        if (breaker.isActive()) {
+          log('warn', 'ip breaker active, abort rotation', { remainingMs: breaker.remainingMs() });
+          await endJson(response, openAiError('service_unavailable'));
+          return summarize(state, 'service_unavailable', 503, startedAt, requestId);
+        }
         let selection;
         try {
           selection = selectAccount({
@@ -568,6 +580,8 @@ export function createGatewayHandler(deps) {
               sessionAffinity: config.sessionAffinity !== false,
               defaultCooldownSeconds: config.defaultCooldownSeconds,
               needsImages: validated.hasImages === true,
+              // v0.3.9：top-K 抽签随机源（可注入用于测试；缺省 Math.random）
+              ...(schedulerRandom ? { random: schedulerRandom } : {}),
             },
           });
         } catch (error) {
@@ -698,8 +712,20 @@ export function createGatewayHandler(deps) {
               headers: upstreamResponse.headers,
               nowMs: now(),
               // D-3（06-decision-03）：上游 401 / auth 类错误 → authExpired:true + 冷却（reset-state 解除）
+              // v0.3.9：authExpired 只在业务码 auth（401）时置位；裸 403（waf）不再误杀
               authExpired: outcome === 'auth' ? true : undefined,
             });
+            // v0.3.9：网关层拒绝（waf/auth）喂 IP 级熔断状态机；多号短窗连中 → fail-fast
+            if (outcome === 'waf' || outcome === 'auth') {
+              const tripped = breaker.record(account.id, outcome);
+              if (tripped) {
+                log('warn', 'ip breaker tripped', {
+                  distinctAccounts: 2,
+                  kind: outcome,
+                  windowMs: IP_BREAKER_WINDOW_MS,
+                });
+              }
+            }
             if (outcome === 'transport') transportRetries += 1;
             if (!isRetryableOutcome(outcome, autoSwitch, transportRetries)) break;
             triedIds.add(account.id);
@@ -727,6 +753,11 @@ export function createGatewayHandler(deps) {
               parseMessage: message,
               authExpired: outcome === 'auth' ? true : undefined,
             });
+            // v0.3.9：网关层拒绝（waf/auth）喂 IP 级熔断状态机（与 HTTP 层错误同口径）
+            if (outcome === 'waf' || outcome === 'auth') {
+              const tripped = breaker.record(account.id, outcome);
+              if (tripped) log('warn', 'ip breaker tripped', { kind: outcome, windowMs: IP_BREAKER_WINDOW_MS });
+            }
             if (!isRetryableOutcome(outcome, autoSwitch, transportRetries)) break;
             triedIds.add(account.id);
             continue;

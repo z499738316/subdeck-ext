@@ -465,6 +465,7 @@ export function createCheckinManager(deps) {
   const L = CHECKIN_LIMITS;
   let stopped = true; // start() 之前与 stop() 之后都不发请求
   let records = emptyRecords();
+  const activityReportedAt = new Map(); // accountId -> dayKey（v0.3.9 活跃上报当日去重，进程内）
   let recordsCorrupt = false;
   let activeFlow = null; // { accountId, trigger, startedAt, requests, attempt } —— 全池至多 1 个
   let lastFlowEndAt = 0; // 最近一个流程（任意账号、任意触发）结束时间：相邻流程间隔基准
@@ -984,6 +985,73 @@ export function createCheckinManager(deps) {
     }
   }
 
+  // ----- 官方补偿领取（v0.3.9）+ 对话活跃上报（v0.3.9）：签到成功后的顺带动作 -----
+
+  /**
+   * 补偿活动领取（先查状态再决定）：active && !claimed && credit>0 才发领取请求。
+   * active=false 是正常返回（无活动），静默；真实失败记 warn（不阻断主流程）。
+   * 仅个人号（企业号 claim-compensation 400「企业账号不支持」——零收益异常流量）。
+   */
+  async function claimCompensationQuiet(account, auth, flow) {
+    if (isEnterprise(account)) return;
+    try {
+      const res = await upstream.fetchCompensationStatus({ account, auth, config: checkinConfig() });
+      if (stopped) return;
+      const env = res?.json;
+      const data = env?.data && typeof env.data === 'object' ? env.data : {};
+      const status = {
+        active: data.active === true,
+        claimed: data.claimed === true,
+        creditNum: Number(data.credit_num) || 0,
+      };
+      if (!status.active || status.claimed || status.creditNum <= 0) return;
+      const claimRes = await upstream.claimCompensation({ account, auth, config: checkinConfig() });
+      if (stopped) return;
+      const claimEnv = claimRes?.json;
+      const claimData = claimEnv?.data && typeof claimEnv.data === 'object' ? claimEnv.data : {};
+      const credit = Number(claimData.credit) || 0;
+      log('info', 'checkin compensation claimed', { accountId: account.id, credit });
+    } catch (error) {
+      // 查询/领取失败只记日志：补偿可选，不因它影响签到结果与记录
+      log('warn', 'checkin compensation failed', {
+        accountId: account.id,
+        step: 'compensation',
+        category: String(error?.code || 'upstream_error'),
+      });
+    }
+  }
+
+  /**
+   * 对话活跃上报（v0.3.9）：每号每天至多 1 次（进程内当日去重；重启丢失最多多报一次，
+   * 上报本身幂等无害），点亮 growth 连登记录。
+   * 仅个人号（企业号 growth 体系 403，report 也会被静默丢弃——零收益）。事件字段照抄官方
+   * 客户端形状（见 upstream.buildChatReportEvent）；conversationId 本地生成（服务端不校验）。
+   */
+  async function reportActivityQuiet(account, auth, flow) {
+    if (isEnterprise(account)) return;
+    const dayKey = dayKeyOf(now());
+    if (activityReportedAt.get(account.id) === dayKey) return;
+    try {
+      const conversationId = `wbx-${now().toString(36)}-${cryptoRandomInt(0, 2 ** 48).toString(36)}`;
+      await upstream.reportChatActivity({
+        account,
+        auth,
+        config: checkinConfig(),
+        conversationId,
+        requestId: conversationId,
+      });
+      if (stopped) return;
+      activityReportedAt.set(account.id, dayKey);
+      log('info', 'checkin activity reported', { accountId: account.id });
+    } catch (error) {
+      log('warn', 'checkin activity report failed', {
+        accountId: account.id,
+        step: 'activity',
+        category: String(error?.code || 'upstream_error'),
+      });
+    }
+  }
+
   /**
    * 单账号签到流程主体（已占锁、已落账）。返回结果 outcome（类别等）或 null（已停止）。
    * 不在此处计算视图：此时仍持锁，viewFor 会判为 running；视图由调用方在 release() 之后计算。
@@ -1080,7 +1148,13 @@ export function createCheckinManager(deps) {
     log(quietKinds.has(outcome.kind) ? 'info' : 'warn', 'checkin flow finished', meta);
     if (outcome.kind === CHECKIN_KINDS.SUCCESS) {
       const latest = store.getAccount(accountId);
-      if (latest) await syncBalance(latest, doc.auth, flow);
+      if (latest) {
+        await syncBalance(latest, doc.auth, flow);
+        // v0.3.9：签到成功后顺带——官方补偿领取（待领才领）+ 对话活跃上报（每号每日 1 次）。
+        // 两者失败只记日志，绝不影响签到结果；企业号在各自函数内门控跳过。
+        await claimCompensationQuiet(latest, doc.auth, flow);
+        await reportActivityQuiet(latest, doc.auth, flow);
+      }
     }
     return outcome;
   }

@@ -39,6 +39,8 @@ export async function setupGateway(t, { config = {}, accountCount = 1, scripts =
     httpRequest: (req) => backend.httpRequest(req),
     httpStream: streamHandler || null,
     now: clock.now,
+    // v0.3.9：选号 top-K 抽签随机源固定为 0 → 恒取排序第 1 名，恢复确定性调度语义
+    schedulerRandom: () => 0,
   });
   await service.activate();
   const imported = [];

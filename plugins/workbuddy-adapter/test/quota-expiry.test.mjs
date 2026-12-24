@@ -99,7 +99,7 @@ test('EXP-03 UI：顶部最近到期积分卡片 + 账号行仅显示最近到�
   const css = fs.readFileSync(path.join(root, 'ui/styles.css'), 'utf8');
   const readme = fs.readFileSync(path.join(root, 'README.md'), 'utf8');
   const manifest = JSON.parse(fs.readFileSync(path.join(root, 'plugin.json'), 'utf8'));
-  assert.equal(manifest.version, '0.3.8');
+  assert.equal(manifest.version, '0.3.9');
   assert.ok(js.includes('function quotaExpiryGroups(quota)'), '按到期日归组函数');
   assert.ok(js.includes('function quotaExpirySummary(quota)'), '账号行到期摘要函数');
   assert.ok(js.includes('function poolExpirySummary(accounts)'), '全池到期汇总函数');

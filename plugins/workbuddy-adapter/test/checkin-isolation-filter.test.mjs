@@ -77,6 +77,7 @@ function pickAccount(ctx) {
     tenantScope: 'ck-tenant',
     nowMs: ctx.vc.now(),
     bindingState: store.readBindings(),
+    options: { random: () => 0 }, // v0.3.9 top-K 抽签：固定随机源恢复确定性排序语义
   });
   return { id: result.account?.id || null, reason: result.selectionReason };
 }

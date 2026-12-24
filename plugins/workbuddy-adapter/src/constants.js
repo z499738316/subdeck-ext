@@ -1,6 +1,6 @@
 /* WorkBuddy 适配器常量与平台能力占位。 */
 export const PLUGIN_ID = 'workbuddy-adapter';
-export const PLUGIN_VERSION = '0.3.8';
+export const PLUGIN_VERSION = '0.3.9';
 
 export const REALMS = Object.freeze(['cn', 'global']);
 export const REALM_LABELS = Object.freeze({ cn: '国内版', global: '国际版' });
@@ -115,6 +115,9 @@ export const UPSTREAM = Object.freeze({
   balancePath: '/v2/billing/meter/get-user-resource',
   checkinStatusPath: '/v2/billing/meter/checkin-activity-status',
   checkinClaimPath: '/v2/billing/meter/daily-checkin',
+  compensationStatusPath: '/v2/billing/meter/compensation-status',
+  claimCompensationPath: '/v2/billing/meter/claim-compensation',
+  reportPath: '/v2/report',
 });
 
 /** WorkBuddy 对外网关规格（v0.2.0 起可用）：宿主公共路由 `/plugin-http/<id>/*` + handleHttp + host.http.stream。 */
@@ -179,12 +182,28 @@ export const OUTCOMES = Object.freeze({
   QUOTA_WINDOW: 'quota_window',
   RESTRICTED: 'restricted',
   AUTH: 'auth',
+  /** v0.3.9：裸 403（WAF/IP/指纹维度频控，无业务码）——短冷却，与 11140 受限分域。 */
+  WAF: 'waf',
   TEMPORARY: 'temporary',
   ERROR: 'error',
   MODERATION: 'moderation',
   CLIENT_ERROR: 'client_error',
   TRANSPORT: 'transport',
 });
+
+/**
+ * WAF（裸 403）账号级短冷却秒数（v0.3.9）：
+ * 403 拦的是出口 IP/指纹而非账号本身，长冷却只会白白闲置健康号；
+ * 参考 WAF 频控窗口取 10 分钟，连续命中由 IP 级熔断兜底。
+ */
+export const WAF_COOLDOWN_SECONDS = 600;
+
+/**
+ * IP 级熔断参数（v0.3.9）：滑动窗内不同账号命中同类网关层拒绝达阈值 → fail-fast。
+ * 60s 窗 / 阈值 2（两个不同号 60s 内接连被拦已是 IP 级证据，更早止损少放大一次轮转）。
+ */
+export const IP_BREAKER_WINDOW_MS = 60 * 1000;
+export const IP_BREAKER_THRESHOLD = 2;
 
 /** 每日自动签到（v0.2.4）：数据文件名（固定常量；路径不含任何用户输入）。阈值常量集中在 src/checkin.js。 */
 export const CHECKIN_RECORDS_FILE = 'checkin-records.json';
@@ -195,6 +214,7 @@ export const RETRYABLE_OUTCOMES = Object.freeze([
   OUTCOMES.QUOTA_WINDOW,
   OUTCOMES.RESTRICTED,
   OUTCOMES.AUTH,
+  OUTCOMES.WAF,
   OUTCOMES.TEMPORARY,
   OUTCOMES.ERROR,
   OUTCOMES.TRANSPORT,

@@ -199,7 +199,7 @@ test('selectAccount：健康过滤、优先级/额度/LRU、防撞号、会话�
     model: 'deepseek-v4-pro',
     realm: 'cn',
     nowMs,
-    options: { sessionAffinity: true },
+    options: { sessionAffinity: true, random: () => 0 },
   });
   // 优先级 50 的 allowlist 账号优于优先级 1 的账号
   assert.equal(result.account.id, 'acc_0000000000000010');
@@ -210,25 +210,25 @@ test('selectAccount：健康过滤、优先级/额度/LRU、防撞号、会话�
     makeAccount('acc_0000000000000001', { priority: 1, quota: { remain: 100 }, lastUsedAt: 500 }),
     makeAccount('acc_0000000000000002', { priority: 1, quota: { remain: 200 }, lastUsedAt: 900 }),
   ];
-  assert.equal(selectAccount({ accounts: samePriority, model: 'deepseek-v4-pro', realm: 'cn', nowMs }).account.id, 'acc_0000000000000002');
+  assert.equal(selectAccount({ accounts: samePriority, model: 'deepseek-v4-pro', realm: 'cn', nowMs, options: { random: () => 0 } }).account.id, 'acc_0000000000000002');
   const sameQuota = [
     makeAccount('acc_0000000000000001', { priority: 1, quota: { remain: 100 }, lastUsedAt: 900 }),
     makeAccount('acc_0000000000000002', { priority: 1, quota: { remain: 100 }, lastUsedAt: 100 }),
   ];
-  assert.equal(selectAccount({ accounts: sameQuota, model: 'deepseek-v4-pro', realm: 'cn', nowMs }).account.id, 'acc_0000000000000002');
+  assert.equal(selectAccount({ accounts: sameQuota, model: 'deepseek-v4-pro', realm: 'cn', nowMs, options: { random: () => 0 } }).account.id, 'acc_0000000000000002');
 
   // 防撞号：最近 100ms 内被选过的账号在存在其他候选时跳过
   const anti = [
     makeAccount('acc_0000000000000001', { priority: 5, lastPickedAt: nowMs - 10 }),
     makeAccount('acc_0000000000000002', { priority: 1, lastPickedAt: nowMs - 500 }),
   ];
-  assert.equal(selectAccount({ accounts: anti, model: 'deepseek-v4-pro', realm: 'cn', nowMs }).account.id, 'acc_0000000000000002');
+  assert.equal(selectAccount({ accounts: anti, model: 'deepseek-v4-pro', realm: 'cn', nowMs, options: { random: () => 0 } }).account.id, 'acc_0000000000000002');
   // 若全部刚被选过则兜底
   const allRecent = [
     makeAccount('acc_0000000000000001', { priority: 5, lastPickedAt: nowMs - 10 }),
     makeAccount('acc_0000000000000002', { priority: 1, lastPickedAt: nowMs - 20 }),
   ];
-  assert.equal(selectAccount({ accounts: allRecent, model: 'deepseek-v4-pro', realm: 'cn', nowMs }).account.id, 'acc_0000000000000001');
+  assert.equal(selectAccount({ accounts: allRecent, model: 'deepseek-v4-pro', realm: 'cn', nowMs, options: { random: () => 0 } }).account.id, 'acc_0000000000000001');
 
   // triedIds 排除
   const tried = new Set(['acc_0000000000000001']);
@@ -246,6 +246,7 @@ test('selectAccount：健康过滤、优先级/额度/LRU、防撞号、会话�
     sessionKey: 'sess-1',
     tenantScope: 'key-1',
     nowMs,
+    options: { random: () => 0 },
   });
   assert.equal(first.account.id, 'acc_0000000000000002');
   assert.equal(first.selectionReason, 'initial');
@@ -257,6 +258,7 @@ test('selectAccount：健康过滤、优先级/额度/LRU、防撞号、会话�
     tenantScope: 'key-1',
     nowMs: nowMs + 1000,
     bindingState: first.bindingState,
+    options: { random: () => 0 },
   });
   assert.equal(second.account.id, 'acc_0000000000000002');
   assert.equal(second.selectionReason, 'session_binding');
@@ -330,33 +332,33 @@ test('selectAccount：FEFO 临期积分优先（v0.3.5）', () => {
       },
     }),
   ];
-  assert.equal(selectAccount({ accounts: fefo, model: 'deepseek-v4-pro', realm: 'cn', nowMs }).account.id, 'acc_0000000000000002');
+  assert.equal(selectAccount({ accounts: fefo, model: 'deepseek-v4-pro', realm: 'cn', nowMs, options: { random: () => 0 } }).account.id, 'acc_0000000000000002');
 
   // 临期窗口（7 天）外的积分不计入
   const outsideWindow = [
     makeAccount('acc_0000000000000001', { quota: { remain: 4000, packages: [{ name: 'far', total: 900, remain: 900, expiresAt: new Date(nowMs + 8 * day).toISOString() }] } }),
     makeAccount('acc_0000000000000002', { quota: { remain: 2200, packages: [{ name: 'near', total: 100, remain: 100, expiresAt: new Date(nowMs + 6 * day).toISOString() }] } }),
   ];
-  assert.equal(selectAccount({ accounts: outsideWindow, model: 'deepseek-v4-pro', realm: 'cn', nowMs }).account.id, 'acc_0000000000000002');
+  assert.equal(selectAccount({ accounts: outsideWindow, model: 'deepseek-v4-pro', realm: 'cn', nowMs, options: { random: () => 0 } }).account.id, 'acc_0000000000000002');
 
   // 已过期积分包不参与
   const expired = [
     makeAccount('acc_0000000000000001', { quota: { remain: 4000, packages: [{ name: 'old', total: 500, remain: 500, expiresAt: new Date(nowMs - day).toISOString() }] } }),
     makeAccount('acc_0000000000000002', { quota: { remain: 100, packages: [{ name: 'near', total: 10, remain: 10, expiresAt: new Date(nowMs + day).toISOString() }] } }),
   ];
-  assert.equal(selectAccount({ accounts: expired, model: 'deepseek-v4-pro', realm: 'cn', nowMs }).account.id, 'acc_0000000000000002');
+  assert.equal(selectAccount({ accounts: expired, model: 'deepseek-v4-pro', realm: 'cn', nowMs, options: { random: () => 0 } }).account.id, 'acc_0000000000000002');
 
   // 无临期积分时回落到余额排序（两号都无临期）
   const fallback = [
     makeAccount('acc_0000000000000001', { quota: { remain: 4000, packages: [] } }),
     makeAccount('acc_0000000000000002', { quota: { remain: 100, packages: [] } }),
   ];
-  assert.equal(selectAccount({ accounts: fallback, model: 'deepseek-v4-pro', realm: 'cn', nowMs }).account.id, 'acc_0000000000000001');
+  assert.equal(selectAccount({ accounts: fallback, model: 'deepseek-v4-pro', realm: 'cn', nowMs, options: { random: () => 0 } }).account.id, 'acc_0000000000000001');
 
   // 优先级仍高于 FEFO
   const priorityFirst = [
     makeAccount('acc_0000000000000001', { priority: 10, quota: { remain: 100, packages: [] } }),
     makeAccount('acc_0000000000000002', { priority: 0, quota: { remain: 100, packages: [{ name: 'near', total: 900, remain: 900, expiresAt: new Date(nowMs + day).toISOString() }] } }),
   ];
-  assert.equal(selectAccount({ accounts: priorityFirst, model: 'deepseek-v4-pro', realm: 'cn', nowMs }).account.id, 'acc_0000000000000001');
+  assert.equal(selectAccount({ accounts: priorityFirst, model: 'deepseek-v4-pro', realm: 'cn', nowMs, options: { random: () => 0 } }).account.id, 'acc_0000000000000001');
 });

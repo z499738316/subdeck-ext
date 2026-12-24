@@ -264,13 +264,13 @@ test('AUTO-09 新档位 1800/3600 生效；默认配置 900（15 分钟）', asy
   assertJitteredDelay(ctx.timers.pending()[0].delayMs, 3600, '1 小时档位生效');
 });
 
-test('AUTO-10 登录失效账号超过复活间隔后被探测：models 可达即复活（authExpired 清零 + lastError 清空）', async (t) => {
+test('AUTO-10 登录失效账号超过复活间隔（含 ±20% 稳定抖动上限）后被探测：models 可达即复活（authExpired 清零 + lastError 清空）', async (t) => {
   const ctx = await setup(t, { config: { autoRefresh: '60' } });
   const b = await ctx.importAccount('uid-revive-1', '可复活号');
   await ctx.service._internals.store.mutateAccounts((all) => {
     all[b.id].authExpired = true;
-    // 失败时刻回拨到 7h 前（> AUTH_REVIVE_RETRY_MS 6h）→ 本轮允许探测
-    all[b.id].lastError = { kind: 'auth', message: 'upstream 401', at: Date.now() - 7 * 3600 * 1000 };
+    // 失败时刻回拨到 9h 前（> AUTH_REVIVE_RETRY_MS 6h × 1.2 抖动上限 7.2h）→ 本轮必允许探测
+    all[b.id].lastError = { kind: 'auth', message: 'upstream 401', at: Date.now() - 9 * 3600 * 1000 };
     return { changed: true, value: null };
   });
   ctx.timers.fireNext();

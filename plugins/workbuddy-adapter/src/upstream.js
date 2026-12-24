@@ -607,6 +607,107 @@ export function createUpstream({ httpRequest, httpStream = null, now = () => Dat
         timeoutMs: timeoutMs(config),
       });
     },
+
+    /**
+     * 官方补偿活动状态查询（v0.3.9）：POST /v2/billing/meter/compensation-status。
+     * active=false 是「当前无补偿活动」的正常 200 返回，不是错误。
+     * 返回原始 {status, headers, json, parseOk}，语义判定在 checkin.js。
+     */
+    async fetchCompensationStatus({ account, auth, config }) {
+      const backend = account.backend || backendForRealm(account.realm, config);
+      return sendJson(httpRequest, {
+        url: `${backend}${UPSTREAM.compensationStatusPath}`,
+        method: 'POST',
+        headers: buildUpstreamHeaders(account, auth, config, now(), { mode: 'billing' }),
+        body: '{}',
+        timeoutMs: timeoutMs(config),
+      });
+    },
+
+    /** 官方补偿活动领取（v0.3.9）：POST /v2/billing/meter/claim-compensation，返回 credit。 */
+    async claimCompensation({ account, auth, config }) {
+      const backend = account.backend || backendForRealm(account.realm, config);
+      return sendJson(httpRequest, {
+        url: `${backend}${UPSTREAM.claimCompensationPath}`,
+        method: 'POST',
+        headers: buildUpstreamHeaders(account, auth, config, now(), { mode: 'billing' }),
+        body: '{}',
+        timeoutMs: timeoutMs(config),
+      });
+    },
+
+    /**
+     * 对话活跃上报（v0.3.9）：POST /v2/report，body 为单元素事件数组（照抄官方客户端
+     * chat_request_send 事件全量字段形状——上游按字段形状识别，缺字段可能被静默丢弃）。
+     * conversationId / requestId 由调用方生成（无需真实会话，服务端不校验一致性）。
+     * 企业号不调用（growth 体系 403，发了就是零收益异常流量——门控在 checkin.js）。
+     */
+    async reportChatActivity({ account, auth, config, conversationId, requestId, modelId, modelName }) {
+      const backend = account.backend || backendForRealm(account.realm, config);
+      const event = buildChatReportEvent({
+        uid: String(account.uid || ''),
+        conversationId: String(conversationId || ''),
+        requestId: String(requestId || conversationId || ''),
+        modelId: modelId || 'deepseek-v4-flash',
+        modelName: modelName || modelId || 'deepseek-v4-flash',
+      });
+      return sendJson(httpRequest, {
+        url: `${backend}${UPSTREAM.reportPath}`,
+        method: 'POST',
+        headers: buildUpstreamHeaders(account, auth, config, now(), { mode: 'billing' }),
+        body: JSON.stringify([event]),
+        timeoutMs: timeoutMs(config),
+      });
+    },
+  };
+}
+
+/**
+ * chat_request_send 事件构造（v0.3.9）：字段名/形状/默认值照抄官方客户端抓包口径
+ * （参考社区逆向实现实测），一个不缺——userId 缺失时服务端 200 但静默丢弃。
+ */
+export function buildChatReportEvent({ uid, conversationId, requestId, modelId, modelName, timestamp }) {
+  const nowMs = Number.isFinite(timestamp) ? timestamp : Date.now();
+  const effectiveRequestId = String(requestId || conversationId || '');
+  const effectiveModelId = modelId || 'deepseek-v4-flash';
+  const effectiveModelName = modelName || effectiveModelId;
+  return {
+    eventCode: 'chat_request_send',
+    timestamp: nowMs,
+    reportDelay: 0,
+    mode: 'craft',
+    conversationId,
+    requestId: effectiveRequestId,
+    inputLength: 12,
+    requestModelId: effectiveModelId,
+    requestModelName: effectiveModelName,
+    isPlan: false,
+    isAutoExecuteTerminal: false,
+    isAutoModify: false,
+    codebaseEnable: false,
+    maxToken: 0,
+    maxSteps: 0,
+    temperature: 0,
+    maxRetries: 0,
+    mentionContexts: [],
+    knowledgeId: [],
+    knowledgeName: [],
+    codebaseId: '',
+    mentionContextCount: 0,
+    command: '',
+    expertId: '',
+    recommendId: '',
+    skillId: '',
+    skillCount: 0,
+    totalCount: 0,
+    fileUri: '',
+    presentAt: nowMs,
+    traceId: '',
+    rootRequestId: effectiveRequestId,
+    parentConversationId: conversationId,
+    agentName: 'default',
+    agentType: 'conversation',
+    userId: uid,
   };
 }
 

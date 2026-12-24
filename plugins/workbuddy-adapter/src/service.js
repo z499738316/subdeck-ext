@@ -174,6 +174,7 @@ export function createService({
   timers,
   autoRefreshTimers,
   autoRefreshRng,
+  schedulerRandom,
 }) {
   if (!host) throw new Error('host is required');
   if (!dataDir) throw new Error('dataDir is required');
@@ -298,13 +299,19 @@ export function createService({
 
   /**
    * 登录失效账号的复活探测节流（v0.3.8）：距上次失败不足 AUTH_REVIVE_RETRY_MS 不重复探测。
+   * v0.3.9：阈值按 accountId 稳定派生 ±20% 抖动（确定性——同一账号的探测周期恒定，
+   * 不同账号互相错开），探测时刻不可预测且批次内天然分散。
    * 用 lastError.at 作为失败时刻（无记录视为可立即探测）。
    */
   function authReviveDue(account) {
     if (account.authExpired !== true) return true;
     const failedAt = Number(account.lastError?.at);
     if (!Number.isFinite(failedAt) || failedAt <= 0) return true;
-    return now() - failedAt >= AUTH_REVIVE_RETRY_MS;
+    let hash = 0;
+    const id = String(account.id || '');
+    for (let index = 0; index < id.length; index += 1) hash = (hash * 31 + id.charCodeAt(index)) >>> 0;
+    const jitterRatio = 0.8 + ((hash % 41) / 100); // 0.80 ~ 1.20
+    return now() - failedAt >= AUTH_REVIVE_RETRY_MS * jitterRatio;
   }
 
   function clearAutoRefreshTimer() {
@@ -1179,6 +1186,9 @@ export function createService({
       return { auth: refreshed.doc.auth };
     },
     runtime: gatewayRuntime,
+    // v0.3.9：选号抽签随机源（测试注入确定性 rng；缺省 Math.random）。
+    // 注意不复用签到 rng：那是 rng(min,max) 整数签名，抽签需要 () => [0,1) 无参签名。
+    schedulerRandom: typeof schedulerRandom === 'function' ? schedulerRandom : undefined,
   });
 
   /** 公共路由入口：可并发重入，每请求状态全在 gateway.handleHttp 闭包内。 */

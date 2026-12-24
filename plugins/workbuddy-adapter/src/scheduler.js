@@ -11,6 +11,7 @@ import {
   OUTCOMES,
   RETRYABLE_OUTCOMES,
   SWITCH_WINDOW_MS,
+  WAF_COOLDOWN_SECONDS,
 } from './constants.js';
 import { ApiError } from './errors.js';
 
@@ -61,10 +62,15 @@ export function classifyError({ status = 0, code = '', message = '', transport =
   if (QUOTA_CODES.has(codeText) || (status === 402 || status === 412) || QUOTA_WORDS.some((word) => text.includes(word))) {
     return OUTCOMES.QUOTA;
   }
-  if (RESTRICTED_CODES.has(codeText) || (status === 403 && RESTRICTED_WORDS.some((word) => text.includes(word)))) {
+  if (RESTRICTED_CODES.has(codeText) || RESTRICTED_WORDS.some((word) => text.includes(word))) {
     return OUTCOMES.RESTRICTED;
   }
+  // v0.3.9：裸 403（无业务码、无受限措辞——上游 WAF 网关层 HTML 页）是 IP/指纹维度频控信号，
+  // 不是账号该杀的证据：短冷却（WAF_COOLDOWN_SECONDS），与 11140 受限（长冷却）分域。
+  // 教训（参考社区实现 wafip 口径）：2026-12-24 事故即网关层 HTML 401/403 无业务码，当时全按 auth 处理。
+  if (status === 403) return OUTCOMES.WAF;
   if (status === 401 || AUTH_WORDS.some((word) => text.includes(word))) return OUTCOMES.AUTH;
+  if (status === 403) return OUTCOMES.WAF;
   if (status === 429) return OUTCOMES.TEMPORARY;
   if (status >= 500) return OUTCOMES.ERROR;
   if (transport || status === 0) return OUTCOMES.TRANSPORT;
@@ -114,6 +120,7 @@ export function cooldownSecondsFor(
     return Math.max(1, Math.min(7 * 86400, Math.round(seconds)));
   }
   if (outcome === OUTCOMES.RESTRICTED) return 86400;
+  if (outcome === OUTCOMES.WAF) return WAF_COOLDOWN_SECONDS;
   if (outcome === OUTCOMES.AUTH) return 300;
   if (outcome === OUTCOMES.TEMPORARY) {
     const seconds = retryAfter ?? 10;
@@ -294,6 +301,7 @@ export function selectAccount({
   const maxSessionSwitches = options.maxSessionSwitches ?? MAX_SESSION_SWITCHES;
   const activeWindowMs = options.activeWindowMs ?? ACTIVE_BINDING_WINDOW_MS;
   const needsImages = options.needsImages === true;
+  const random = typeof options.random === 'function' ? options.random : Math.random;
   const state = pruneBindingState(bindingState, nowMs);
   const eligible = accounts.filter((account) =>
     isAccountEligible(account, { model, realm, nowMs, triedIds, needsImages }),
@@ -385,7 +393,23 @@ export function selectAccount({
     if (loadDiff !== 0) return loadDiff;
     return String(a.id).localeCompare(String(b.id));
   });
-  const chosen = ranked[0];
+  // v0.3.9：选号加权随机（top-K 抽签）——排序保留 FEFO 优先级语义（头部都是「该用的号」），
+  // 但从确定性的 ranked[0] 改为头部 K 名中按 8:4:1 偏好随机抽一个，消除「永远精确命中同一个号」
+  // 的可预测流量模式（风控特征；参考社区实现加权随机选号口径）。K=3 且池不足 K 名时全池抽签。
+  let chosen = ranked[0];
+  if (ranked.length > 1) {
+    const topK = ranked.slice(0, Math.min(3, ranked.length));
+    const weights = topK.map((_, index) => (index === 0 ? 8 : index === 1 ? 4 : 1));
+    const totalWeight = weights.reduce((sum, w) => sum + w, 0);
+    let roll = random() * totalWeight;
+    for (let index = 0; index < topK.length; index += 1) {
+      roll -= weights[index];
+      if (roll < 0) {
+        chosen = topK[index];
+        break;
+      }
+    }
+  }
   if (bindingKey) {
     state.bindings[bindingKey] = {
       accountId: chosen.id,
