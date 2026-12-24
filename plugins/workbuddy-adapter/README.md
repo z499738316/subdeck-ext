@@ -1,6 +1,6 @@
 # WorkBuddy 适配器（`workbuddy-adapter`）
 
-Subdeck L2 插件（`type: ai-adapter`，`apiVersion: host.v1`，当前 `0.3.7`）：把若干 WorkBuddy 账号池化成一个 **OpenAI 兼容网关**（`/plugin-http/workbuddy-adapter/v1`），包含账号池、登录态加密存储、OAuth/导入、Token 刷新、积分/模型同步（后台自动刷新与积分到期明细）、调度/冷却/会话绑定、对外 API Key、OpenAI Chat/Models 数据面（流式与非流式，**v0.3.0 起支持图片输入**）、**每日自动签到（v0.2.4 起）**与 UI。
+Subdeck L2 插件（`type: ai-adapter`，`apiVersion: host.v1`，当前 `0.3.8`）：把若干 WorkBuddy 账号池化成一个 **OpenAI 兼容网关**（`/plugin-http/workbuddy-adapter/v1`），包含账号池、登录态加密存储、OAuth/导入、Token 刷新、积分/模型同步（后台自动刷新与积分到期明细）、调度/冷却/会话绑定、对外 API Key、OpenAI Chat/Models 数据面（流式与非流式，**v0.3.0 起支持图片输入**）、**每日自动签到（v0.2.4 起）**与 UI。
 
 ## 对外使用（OpenAI 兼容网关）
 
@@ -228,7 +228,8 @@ npm run check
 
 ## 版本与回滚
 
-- `version: 0.3.7`，兼容 `subdeck >=4.25.0`（宿主公共路由自 4.25.0 提供；4.25.0 起的公共路由加固在后续 4.26.x 未变更，故维持 4.25.0），`dataVersion: 1`（无数据迁移；新字段带默认值读取）。
+- `version: 0.3.8`，兼容 `subdeck >=4.25.0`（宿主公共路由自 4.25.0 提供；4.25.0 起的公共路由加固在后续 4.26.x 未变更，故维持 4.25.0），`dataVersion: 1`（无数据迁移；新字段带默认值读取）。
+- **升级提示（0.3.8）**：管理面出站头对齐官方桌面端——`models`/`balance`/`checkin`/`refresh` 全部补 `x-codebuddy-request: 1`（官方客户端风控闸门头）、`Origin`/`Referer`（cn=codebuddy.cn、global=workbuddy.ai）、`Accept-Language`（zh-CN/en-US）、`x-machine-id`/`x-session-id`（按 uid 稳定派生的设备指纹，跨重启恒定、账号间互异）；个人账号显式 `x-no-enterprise-id: 1`；billing 域（balance/checkin）UA 改单段 `WorkBuddy/<ver>`、不发 `x-product`；chat 归因 `x-product` 由 `SaaS` 改 `WorkBuddy`（消除与 `x-ide-*` 并发的矛盾指纹）。背景：2026-12-24 管理面全 401（网关层无业务码拒绝）而 chat 画像对齐路径未受影响的对照结论。**另修复**：登录失效账号不再被永久逐出自动刷新——按 `AUTH_REVIVE_RETRY_MS`（6 小时）节流探测复活，任一上游查询成功即清失效标记（修复原 no-op 写法导致可自愈账号永不恢复）。权限集合、`hostApi`、网络白名单、依赖、数据文件与 `dataVersion` 均不变。
 - **升级提示（0.3.7）**：自动刷新降频防风控——默认间隔 `300` → `900`（15 分钟），新增 `1800`/`3600` 档位；轮间隔加 ±20% 随机抖动、批次账号顺序随机化（Fisher–Yates），打散「整点 × 固定间隔 × 全账号齐发」的机器心跳特征。背景：2026-12-24 上游对账号池 8 个登录态分批集中作废（网关层 401），判定为上游侧风控/会话批量处置。已显式配置过 `autoRefresh` 的实例升级后**保留原值**，需在插件配置里手动改到 15 分钟及以上。刷新触发的登录态续期逻辑不变（仅临期才调 refresh 端点）；权限集合、`hostApi`、网络白名单、依赖、数据文件与 `dataVersion` 均不变。
 - **升级提示（0.3.6）**：请求校验放宽——单请求 `messages` 条数上限由 1000 提高到 4000。Claude Code 等长会话 agent 一轮工具调用会产生多条消息，单会话很容易超过 1000 条而被误拒 400（请求体通常仍远小于 4 MiB）；4 MiB 请求体上限、其余校验（tools ≤64、图片 ≤8、嵌套深度、会话标识等）与有界读取均不变。权限集合、`hostApi`、网络白名单、配置项、依赖、数据文件与 `dataVersion` 均不变。
 - **升级提示（0.3.5）**：账号调度排序新增 FEFO（先到期先用）——同优先级下「7 天内到期的剩余积分」多的账号优先，无临期积分再按原「剩余额度 → LRU → 压力」排序；临期数据来自后台刷新已写入的 `quota.packages[]`（0.3.2 起），过期包不计入。会话亲和、冷却、错误分类、权限集合、`hostApi`、网络白名单、配置项、依赖与 `dataVersion` 均不变。

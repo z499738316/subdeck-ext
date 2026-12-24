@@ -1,6 +1,6 @@
 /* WorkBuddy 适配器常量与平台能力占位。 */
 export const PLUGIN_ID = 'workbuddy-adapter';
-export const PLUGIN_VERSION = '0.3.7';
+export const PLUGIN_VERSION = '0.3.8';
 
 export const REALMS = Object.freeze(['cn', 'global']);
 export const REALM_LABELS = Object.freeze({ cn: '国内版', global: '国际版' });
@@ -25,6 +25,29 @@ export const CLI_USER_AGENTS = Object.freeze({
 export const DEPLOYMENT_TYPE = 'SaaS';
 export const DEVICE_OS_PLATFORM = 'macos';
 export const LOGIN_DEVICE_NAME = 'MacBook Pro';
+
+/**
+ * 管理面出站 Origin/Referer/Accept-Language（v0.3.8，对齐官方桌面端）：
+ * cn realm 官方客户端 Origin/Referer 用 codebuddy.cn 域（社区逆向实测口径），Accept-Language zh-CN；
+ * global 用 workbuddy.ai + en-US。
+ */
+export const ORIGIN_REFERER_ORIGIN = Object.freeze({
+  cn: 'https://www.codebuddy.cn',
+  global: 'https://www.workbuddy.ai',
+});
+export const ORIGIN_REFERER_REFERER = Object.freeze({
+  cn: 'https://www.codebuddy.cn',
+  global: 'https://www.workbuddy.ai',
+});
+export const ACCEPT_LANGUAGE = Object.freeze({ cn: 'zh-CN', global: 'en-US' });
+
+/**
+ * 登录失效（authExpired）账号的复活探测间隔（v0.3.8）：
+ * 失效账号不再被永久逐出自动刷新——每超过该间隔就随批次探测一次（models 可达即复活并清计数）。
+ * 教训（参考社区实现 同类口径）：网关规则变化 / 临时抖动会造成一次性 401，「一次失败即判死」
+ * 会导致可自愈账号永远无法恢复（其记录显示曾出现 13 个号全部误判的历史）。
+ */
+export const AUTH_REVIVE_RETRY_MS = 6 * 3600 * 1000;
 export const OAUTH_PENDING_TOKEN_CODE = 11217;
 export const OAUTH_PENDING_ACCOUNT_CODE = 12151;
 export const OAUTH_ERROR_LABELS = Object.freeze({

@@ -193,10 +193,25 @@ export function createCheckinBackend({ baseOptions = {} } = {}) {
     requestIds.add(requestId);
     if (headerOf(headers, 'x-client-platform') !== 'macos') problems.push('x-client-platform');
     if (!headerOf(headers, 'x-client-version')) problems.push('x-client-version');
-    if (headerOf(headers, 'x-product') !== 'SaaS') problems.push('x-product');
-    if (headers['x-machine-id'] || headers['x-session-id']) problems.push('machine-or-session-id');
+    // v0.3.8 billing 档：单段 UA、无 x-product；闸门头必带；设备指纹 36 hex；cn origin/referer。
+    if (headers['x-product'] !== undefined) problems.push('x-product-present');
+    const ua = headerOf(headers, 'user-agent');
+    if (step === 'refresh') {
+      if (!(ua.startsWith('WorkBuddy/') && ua.includes('CLI/'))) problems.push('refresh-ua');
+    } else if (!/^WorkBuddy\/5\.(13\.1|12\.5)$/.test(ua)) problems.push('billing-ua');
+    if (headerOf(headers, 'x-codebuddy-request') !== '1') problems.push('x-codebuddy-request');
+    for (const name of ['x-machine-id', 'x-session-id']) {
+      const value = headerOf(headers, name);
+      if (value && !/^[a-f0-9]{36}$/.test(value)) problems.push('machine-or-session-id-format');
+    }
+    if (Boolean(headers['x-enterprise-id']) === Boolean(headerOf(headers, 'x-no-enterprise-id'))) problems.push('enterprise-head-xor');
     if (headers['x-device-token'] || headers['X-Device-Token']) problems.push('device-token');
-    if (headers.origin || headers.referer) problems.push('origin-or-referer');
+    // v0.3.8 origin/referer 按 realm：cn=codebuddy.cn、global=workbuddy.ai（两者其一且成对）
+    const origin = String(headers.origin || '');
+    const referer = String(headers.referer || '');
+    const originOk = origin.startsWith('https://www.codebuddy.cn') || origin.startsWith('https://www.workbuddy.ai');
+    const refererOk = referer.startsWith('https://www.codebuddy.cn/') || referer.startsWith('https://www.workbuddy.ai/');
+    if (!originOk || !refererOk || !referer.startsWith(origin)) problems.push('origin-or-referer');
     if (step !== 'refresh' && !headerOf(headers, 'x-domain')) problems.push('x-domain');
     if (step === 'refresh' && headers['x-auth-refresh-source'] !== 'plugin') problems.push('refresh-source');
     return problems;
@@ -318,7 +333,8 @@ export function createCheckinBackend({ baseOptions = {} } = {}) {
       return jsonResponse(400, { code: 400, msg: `headers invalid: ${problems.join(',')}` });
     }
     if (step === 'balance') {
-      if (headerOf(req.headers, 'accept-language') !== (realmOfToken.get(token) === 'global' ? 'en' : 'zh')) {
+      // v0.3.8 统一 accept-language：zh-CN / en-US（与 buildUpstreamHeaders 对齐）
+      if (headerOf(req.headers, 'accept-language') !== (realmOfToken.get(token) === 'global' ? 'en-US' : 'zh-CN')) {
         headerProblems.push({ step, token, problems: ['accept-language'] });
       }
       const balanceScript = perToken.get(token).balance;

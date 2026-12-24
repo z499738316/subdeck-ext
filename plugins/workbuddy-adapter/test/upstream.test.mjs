@@ -53,15 +53,20 @@ test('上游后端与请求头：WorkBuddy 桌面端身份画像、无旧设备�
   assert.equal(cnHeaders['x-tenant-id'], 'e-1');
   assert.equal(cnHeaders['x-department-info'], '研发部');
   assert.equal(cnHeaders['x-domain'], 'www.workbuddy.cn');
-  assert.equal(cnHeaders['x-product'], 'SaaS');
+  // v0.3.8：管理面不发 x-product；闸门头/来源域/语言/设备指纹按 uid 稳定派生
+  assert.equal(cnHeaders['x-product'], undefined);
+  assert.equal(cnHeaders['x-codebuddy-request'], '1');
+  assert.equal(cnHeaders['origin'], 'https://www.codebuddy.cn');
+  assert.equal(cnHeaders['referer'], 'https://www.codebuddy.cn/');
+  assert.equal(cnHeaders['accept-language'], 'zh-CN');
+  assert.match(cnHeaders['x-machine-id'], /^[a-f0-9]{36}$/);
+  assert.match(cnHeaders['x-session-id'], /^[a-f0-9]{36}$/);
   assert.equal(cnHeaders['x-requested-with'], 'XMLHttpRequest');
   assert.equal(cnHeaders['x-client-version'], '5.13.1');
   assert.equal(cnHeaders['x-client-platform'], 'macos');
   assert.equal(cnHeaders['x-client-product'], 'WorkBuddy');
   assert.equal(cnHeaders['user-agent'], 'WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0');
   assert.match(cnHeaders['x-request-id'], /^[a-f0-9]{32}$/);
-  assert.equal(cnHeaders['x-machine-id'], undefined);
-  assert.equal(cnHeaders['x-session-id'], undefined);
   const another = buildUpstreamHeaders(
     cnAccount,
     { accessToken: 'tok', domain: 'www.workbuddy.cn' },
@@ -69,6 +74,9 @@ test('上游后端与请求头：WorkBuddy 桌面端身份画像、无旧设备�
     1_700_000_000_000,
   );
   assert.notEqual(another['x-request-id'], cnHeaders['x-request-id']);
+  // 设备指纹跨调用恒定（uid 派生），仅 request-id 每次新
+  assert.equal(another['x-machine-id'], cnHeaders['x-machine-id']);
+  assert.equal(another['x-session-id'], cnHeaders['x-session-id']);
 
   const globalHeaders = buildUpstreamHeaders(
     { realm: 'global', uid: 'u-g', enterpriseId: '', domain: 'www.workbuddy.ai' },
@@ -82,6 +90,10 @@ test('上游后端与请求头：WorkBuddy 桌面端身份画像、无旧设备�
   assert.equal(globalHeaders['user-agent'], 'WorkBuddy/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0');
   assert.equal(globalHeaders['x-enterprise-id'], undefined);
   assert.equal(globalHeaders['x-department-info'], undefined);
+  // 个人号显式声明无企业；global 来源域与语言对齐国际客户端
+  assert.equal(globalHeaders['x-no-enterprise-id'], '1');
+  assert.equal(globalHeaders['origin'], 'https://www.workbuddy.ai');
+  assert.equal(globalHeaders['accept-language'], 'en-US');
 
   assert.equal(shouldRefreshAuth({ expiresAt: 1_700_000_100_000 }, 1_700_000_000_000), false);
   assert.equal(shouldRefreshAuth({ expiresAt: 1_700_000_030_000 }, 1_700_000_000_000), true);
@@ -288,7 +300,11 @@ test('模型列表与积分额度：请求头、两种模型结构、credits 汇
     packages: [{ name: '', total: 1000, remain: 750, expiresAt: null }],
   });
   const balanceCall = backend.calls.find((item) => item.url.endsWith('/v2/billing/meter/get-user-resource'));
-  assert.equal(headerOfRequest(balanceCall, 'accept-language'), 'zh');
+  // v0.3.8 billing 档：统一 accept-language zh-CN、单段 UA、无 x-product
+  assert.equal(headerOfRequest(balanceCall, 'accept-language'), 'zh-CN');
+  assert.equal(headerOfRequest(balanceCall, 'user-agent'), 'WorkBuddy/5.13.1');
+  assert.equal(headerOfRequest(balanceCall, 'x-product'), '');
+  assert.equal(headerOfRequest(balanceCall, 'x-codebuddy-request'), '1');
 
   backend.setBalanceAccounts([{ CapacityUnit: 'tokens', CapacitySize: 5 }]);
   const unknown = await upstream.fetchBalance({ account, auth, config });

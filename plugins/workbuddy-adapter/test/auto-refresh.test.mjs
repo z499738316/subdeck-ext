@@ -137,14 +137,16 @@ test('AUTO-01 激活即按 autoRefresh 排期；到点由插件进程后台刷�
   await waitFor(() => ctx.timers.count() === 1);
 });
 
-test('AUTO-02 停用 / 需重新授权账号跳过；单账号失败只告警不阻断其他账号', async (t) => {
+test('AUTO-02 停用账号跳过；登录失效账号按复活间隔节流（新鲜失败不重复探测）；单账号失败只告警不阻断', async (t) => {
   const ctx = await setup(t, { config: { autoRefresh: '60' } });
   const a = await ctx.importAccount('uid-skip-1', '停用号');
   const b = await ctx.importAccount('uid-skip-2', '失效号');
   const c = await ctx.importAccount('uid-skip-3', '正常号');
   await ctx.service._internals.store.mutateAccounts((all) => {
     all[a.id].enabled = false;
+    // v0.3.8：失效账号不逐出轮询，但新鲜失败（6h 内）被复活间隔节流跳过
     all[b.id].authExpired = true;
+    all[b.id].lastError = { kind: 'auth', message: 'upstream 401', at: Date.now() };
     return { changed: true, value: null };
   });
   ctx.timers.fireNext();
@@ -153,7 +155,7 @@ test('AUTO-02 停用 / 需重新授权账号跳过；单账号失败只告警不
     return sc?.quota?.remain === 750;
   });
   await waitFor(() => ctx.timers.count() === 1);
-  assert.deepEqual(ctx.upstreamCounts(), { models: 1, balance: 1 }, '只刷新启用且未登录失效账号');
+  assert.deepEqual(ctx.upstreamCounts(), { models: 1, balance: 1 }, '停用号跳过；失效号被复活间隔节流');
   assert.equal(ctx.service._internals.store.getAccount(a.id).quota.updatedAt, null);
   assert.equal(ctx.service._internals.store.getAccount(b.id).quota.updatedAt, null);
 
@@ -260,4 +262,37 @@ test('AUTO-09 新档位 1800/3600 生效；默认配置 900（15 分钟）', asy
   ctx.fake.state.config.autoRefresh = '3600';
   await ctx.service.configChanged(ctx.fake.host);
   assertJitteredDelay(ctx.timers.pending()[0].delayMs, 3600, '1 小时档位生效');
+});
+
+test('AUTO-10 登录失效账号超过复活间隔后被探测：models 可达即复活（authExpired 清零 + lastError 清空）', async (t) => {
+  const ctx = await setup(t, { config: { autoRefresh: '60' } });
+  const b = await ctx.importAccount('uid-revive-1', '可复活号');
+  await ctx.service._internals.store.mutateAccounts((all) => {
+    all[b.id].authExpired = true;
+    // 失败时刻回拨到 7h 前（> AUTH_REVIVE_RETRY_MS 6h）→ 本轮允许探测
+    all[b.id].lastError = { kind: 'auth', message: 'upstream 401', at: Date.now() - 7 * 3600 * 1000 };
+    return { changed: true, value: null };
+  });
+  ctx.timers.fireNext();
+  await waitFor(() => {
+    const acc = ctx.service._internals.store.getAccount(b.id);
+    return acc?.authExpired === false && acc?.quota?.remain === 750;
+  }, 2000);
+  const acc = ctx.service._internals.store.getAccount(b.id);
+  assert.equal(acc.authExpired, false, 'models 可达即复活并清失效标记');
+  assert.equal(acc.lastError, null, '复活后清空最后错误');
+});
+
+test('AUTO-11 复活 no-op 回归：先前已被判失效的账号刷新成功后 authExpired 必须翻回 false', async (t) => {
+  const ctx = await setup(t, { config: { autoRefresh: 'off' } });
+  const b = await ctx.importAccount('uid-revive-2', '手动复活号');
+  await ctx.service._internals.store.mutateAccounts((all) => {
+    all[b.id].authExpired = true;
+    all[b.id].lastError = { kind: 'auth', message: 'upstream 401', at: Date.now() - 3600 * 1000 };
+    return { changed: true, value: null };
+  });
+  const res = await apiCall(ctx.service, 'POST', `/accounts/${b.id}/refresh`, {});
+  assert.equal(res.status, 200, JSON.stringify(res.data));
+  const acc = ctx.service._internals.store.getAccount(b.id);
+  assert.equal(acc.authExpired, false, '手动刷新成功后失效标记翻回 false（原 no-op 写法的回归守卫）');
 });

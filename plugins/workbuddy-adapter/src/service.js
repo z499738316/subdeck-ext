@@ -1,6 +1,7 @@
 /* WorkBuddy 适配器业务层：账号池、OAuth/导入、刷新额度与模型、对外 Key、绑定与 API。 */
 import {
   ACCOUNT_STATUS,
+  AUTH_REVIVE_RETRY_MS,
   AUTO_REFRESH_MS,
   BINDING_TTL_MS,
   DEFAULT_BACKENDS,
@@ -291,8 +292,19 @@ export function createService({
   function autoRefreshAccountIds() {
     return store
       .listAccounts()
-      .filter((account) => account.enabled !== false && account.authExpired !== true)
+      .filter((account) => account.enabled !== false)
       .map((account) => account.id);
+  }
+
+  /**
+   * 登录失效账号的复活探测节流（v0.3.8）：距上次失败不足 AUTH_REVIVE_RETRY_MS 不重复探测。
+   * 用 lastError.at 作为失败时刻（无记录视为可立即探测）。
+   */
+  function authReviveDue(account) {
+    if (account.authExpired !== true) return true;
+    const failedAt = Number(account.lastError?.at);
+    if (!Number.isFinite(failedAt) || failedAt <= 0) return true;
+    return now() - failedAt >= AUTH_REVIVE_RETRY_MS;
   }
 
   function clearAutoRefreshTimer() {
@@ -348,7 +360,9 @@ export function createService({
           const id = ids[cursor];
           cursor += 1;
           const current = store.getAccount(id);
-          if (!current || current.enabled === false || current.authExpired === true) continue;
+          if (!current || current.enabled === false) continue;
+          // v0.3.8：登录失效账号按 AUTH_REVIVE_RETRY_MS 节流探测（models 可达即复活），不再永久逐出
+          if (!authReviveDue(current)) continue;
           try {
             await refreshAccount(id);
             refreshed += 1;
@@ -595,7 +609,9 @@ export function createService({
       }
       if (modelsUpdated || quotaUpdated) {
         updated.lastError = null;
-        if (!updated.authExpired) updated.authExpired = false;
+        // v0.3.8：任一上游查询成功即证明登录态可用，复活并清失效标记（原写法对已置 true 的账号是 no-op，
+        // 导致可自愈账号一旦被标记就永远无法恢复——社区同类项目曾因此误杀 13 个号）
+        updated.authExpired = false;
       } else if (errors.length > 0) {
         updated.lastError = {
           kind: errors[0].code,

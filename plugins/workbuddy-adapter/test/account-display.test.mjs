@@ -12,7 +12,7 @@ test('DISP-01 账号名内联备注：有备注显示「名称（备注）」，
   const css = read('ui/styles.css');
   const readme = read('README.md');
   const manifest = JSON.parse(read('plugin.json'));
-  assert.equal(manifest.version, '0.3.7');
+  assert.equal(manifest.version, '0.3.8');
   assert.ok(js.includes('function accountDisplayName(account)'), '显示名函数');
   assert.ok(js.includes("const note = String(account?.note || '').trim();"), '备注去首尾空白');
   assert.ok(js.includes('return note ? `${label}（${note}）` : label;'), '有备注加全角括号，无备注不加');

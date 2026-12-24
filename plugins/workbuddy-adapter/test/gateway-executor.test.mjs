@@ -485,9 +485,13 @@ test('P1-4 出站头与缓存标识完全由插件派生：客户端头不进上
   assert.equal(headers.authorization, `Bearer ${ctx.tokens[0]}`, '出站 Authorization 只来自所选账号 AccessToken，不是入站 Key');
   assert.notEqual(headers['user-agent'], 'client-ua/1.0');
   assert.match(headers['user-agent'], /WorkBuddy/);
-  for (const name of ['openai-organization', 'openai-project', 'anthropic-version', 'accept-language', 'x-session-id', 'x-device-token']) {
+  for (const name of ['openai-organization', 'openai-project', 'anthropic-version', 'x-device-token']) {
     assert.equal(headers[name], undefined, `入站头 ${name} 不得进入上游请求`);
   }
+  // v0.3.8：accept-language / x-session-id 由插件主动派生标准值，不透传入站值（fr-FR / sess-raw-123）
+  assert.equal(headers['accept-language'], 'zh-CN', '上游 accept-language 为插件标准值，非入站 fr-FR');
+  assert.match(headers['x-session-id'], /^[a-f0-9]{36}$/, '上游 x-session-id 为插件按 uid 派生的设备指纹');
+  assert.notEqual(headers['x-session-id'], 'sess-raw-123');
   assert.match(headers['x-conversation-id'], /^[a-f0-9]{32}$/);
   assert.match(headers['x-conversation-request-id'], /^[a-f0-9]{32}$/);
   assert.equal(headers['x-conversation-message-id'], headers['x-conversation-request-id']);

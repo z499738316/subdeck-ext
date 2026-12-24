@@ -4,6 +4,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import {
+  ACCEPT_LANGUAGE,
   CHAT_COMPLETIONS_PATH,
   CLIENT_VERSIONS,
   CLI_USER_AGENTS,
@@ -18,6 +19,8 @@ import {
   OAUTH_ERROR_LABELS,
   OAUTH_PENDING_ACCOUNT_CODE,
   OAUTH_PENDING_TOKEN_CODE,
+  ORIGIN_REFERER_ORIGIN,
+  ORIGIN_REFERER_REFERER,
   PRODUCT_NAMES,
   UPSTREAM,
 } from './constants.js';
@@ -177,6 +180,13 @@ function loginHeaders({ kind, realm, backend, trace, token = {}, cookie = '' }) 
     headers.authorization = `Bearer ${token.accessToken || ''}`;
     headers['x-domain'] = token.domain || host;
     if (realm === 'global') Object.assign(headers, NO_IDENTITY_HEADERS);
+    else headers['x-no-enterprise-id'] = 'true';
+    // v0.3.8：account 调用属管理面，对齐官方桌面端通用头（闸门头/来源域/语言；
+    // uid 尚未取得，设备指纹头不发）
+    headers['x-codebuddy-request'] = '1';
+    headers.origin = ORIGIN_REFERER_ORIGIN[realm] || ORIGIN_REFERER_ORIGIN.cn;
+    headers.referer = `${ORIGIN_REFERER_REFERER[realm] || ORIGIN_REFERER_REFERER.cn}/`;
+    headers['accept-language'] = ACCEPT_LANGUAGE[realm] || ACCEPT_LANGUAGE.cn;
   }
   return headers;
 }
@@ -294,6 +304,9 @@ export function buildChatRequestHeaders(account, auth, { conversationId, request
   const headers = {
     ...buildUpstreamHeaders(account, auth, null, Date.now(), { mode: 'daemon' }),
     accept: 'text/event-stream',
+    // v0.3.8：用量归因对齐桌面端——x-product 与 X-IDE-* 必须同形态（SaaS + X-IDE-* 的混搭是矛盾指纹）
+    'x-product': 'WorkBuddy',
+    'x-agent-purpose': 'conversation',
     'x-ide-type': 'WorkBuddy',
     'x-ide-name': 'WorkBuddy',
     'x-ide-version': CLI_VERSIONS[realm],
@@ -526,10 +539,8 @@ export function createUpstream({ httpRequest, httpStream = null, now = () => Dat
     async fetchBalance({ account, auth, config }) {
       const backend = account.backend || backendForRealm(account.realm, config);
       const url = `${backend}${UPSTREAM.balancePath}`;
-      const headers = {
-        ...buildUpstreamHeaders(account, auth, config, now(), { mode: 'daemon' }),
-        'accept-language': account.realm === 'global' ? 'en' : 'zh',
-      };
+      // v0.3.8：billing 域对齐官方白名单类形态——单段 UA、无 x-product、标准 accept-language
+      const headers = buildUpstreamHeaders(account, auth, config, now(), { mode: 'billing' });
       const res = await call({ url, method: 'POST', headers, body: '{}' }, config);
       const { env } = throwForEnvelope(res, 'balance');
       const accounts = env?.data?.Response?.Data?.Accounts;
@@ -580,7 +591,7 @@ export function createUpstream({ httpRequest, httpStream = null, now = () => Dat
       return sendJson(httpRequest, {
         url: `${backend}${UPSTREAM.checkinStatusPath}`,
         method: 'POST',
-        headers: buildUpstreamHeaders(account, auth, config, now(), { mode: 'daemon' }),
+        headers: buildUpstreamHeaders(account, auth, config, now(), { mode: 'billing' }),
         body: '{}',
         timeoutMs: timeoutMs(config),
       });
@@ -591,7 +602,7 @@ export function createUpstream({ httpRequest, httpStream = null, now = () => Dat
       return sendJson(httpRequest, {
         url: `${backend}${UPSTREAM.checkinClaimPath}`,
         method: 'POST',
-        headers: buildUpstreamHeaders(account, auth, config, now(), { mode: 'daemon' }),
+        headers: buildUpstreamHeaders(account, auth, config, now(), { mode: 'billing' }),
         body: '{}',
         timeoutMs: timeoutMs(config),
       });
@@ -600,27 +611,61 @@ export function createUpstream({ httpRequest, httpStream = null, now = () => Dat
 }
 
 /** 构造上游请求头（对齐官方桌面端/CLI 身份画像；不含 X-Machine-ID/X-Session-ID）。 */
+/**
+ * 账号级稳定设备指纹（v0.3.8）：按 uid + 用途盐派生 36 hex，跨重启恒定、账号间互异。
+ * 官方桌面端每台设备有稳定标识；多账号共用一台宿主时若缺失/漂移会被上游按设备指纹关联风控。
+ * 盐用插件自有前缀（不与账号数据耦合）；uid 为空不派生。
+ */
+export function deriveAccountStableID(uid, purpose) {
+  return sha256Hex(`wbx-adapter:${purpose}:${String(uid || '')}`).slice(0, 36);
+}
+
+/**
+ * 上游管理面通用请求头（models / balance / checkin / refresh 共用）。
+ * v0.3.8 对齐官方桌面端管理面指纹（2026-12-24 管理面全 401、chat 画像对齐路径未受影响的对照结论；
+ * 参考社区逆向实现 workbuddy2api-panel 的实测口径）：
+ * - `x-codebuddy-request: 1`：官方客户端风控闸门头，所有 API 请求必带；
+ * - `origin` / `referer` / `accept-language`：按 realm 对齐官方客户端；
+ * - `x-machine-id` / `x-session-id`：账号级稳定设备指纹（uid 派生，uid 空不发）；
+ * - 个人账号（无企业 ID）显式 `x-no-enterprise-id: 1`，避免按缺省判定；
+ * - billing 域（balance / checkin）UA 用单段 `WorkBuddy/<ver>`（官方白名单类形态），且不发 `x-product`。
+ */
 export function buildUpstreamHeaders(account, auth, config, nowMs = Date.now(), options = {}) {
   const realm = account.realm === 'global' ? 'global' : 'cn';
-  const mode = options.mode === 'cli' ? 'cli' : 'daemon';
+  const mode = options.mode === 'cli' ? 'cli' : options.mode === 'billing' ? 'billing' : 'daemon';
   const version = CLIENT_VERSIONS[realm];
+  const origin = ORIGIN_REFERER_ORIGIN[realm];
   const headers = {
     'content-type': 'application/json',
     accept: 'application/json',
     authorization: `Bearer ${auth?.accessToken || ''}`,
     'x-requested-with': 'XMLHttpRequest',
     'x-request-id': randomHex(16),
-    'x-product': DEPLOYMENT_TYPE,
+    origin,
+    referer: `${ORIGIN_REFERER_REFERER[realm]}/`,
+    'accept-language': ACCEPT_LANGUAGE[realm],
+    'x-codebuddy-request': '1',
     'user-agent': (mode === 'cli' ? CLI_USER_AGENTS : DAEMON_USER_AGENTS)[realm],
     'x-client-version': version,
     'x-client-platform': DEVICE_OS_PLATFORM,
     'x-client-product': PRODUCT_NAMES[realm],
     'x-domain': String(auth?.domain || DEFAULT_DOMAIN[realm]),
   };
-  if (account.uid) headers['x-user-id'] = String(account.uid);
+  // v0.3.8：管理面（models / balance / checkin / refresh）不发 x-product——官方桌面端仅 chat 归因发
+  // （社区逆向口径）；billing 域 UA 用单段 WorkBuddy/<ver>，models/refresh 保持三段式。
+  if (mode === 'billing') {
+    headers['user-agent'] = `WorkBuddy/${version}`;
+  }
+  if (account.uid) {
+    headers['x-user-id'] = String(account.uid);
+    headers['x-machine-id'] = deriveAccountStableID(account.uid, 'machine');
+    headers['x-session-id'] = deriveAccountStableID(account.uid, 'session');
+  }
   if (account.enterpriseId) {
     headers['x-enterprise-id'] = String(account.enterpriseId);
     headers['x-tenant-id'] = String(account.enterpriseId);
+  } else {
+    headers['x-no-enterprise-id'] = '1';
   }
   if (account.departmentFullName) headers['x-department-info'] = String(account.departmentFullName);
   return headers;

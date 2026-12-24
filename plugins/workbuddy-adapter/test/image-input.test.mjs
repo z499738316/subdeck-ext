@@ -263,10 +263,10 @@ test('IMG-06 文档与 UI 文案同步：版本 0.3.7、README 图片输入说�
   const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
   const readme = fs.readFileSync(path.join(root, 'README.md'), 'utf8');
   const ui = fs.readFileSync(path.join(root, 'ui/app.js'), 'utf8');
-  assert.equal(manifest.version, '0.3.7');
-  assert.equal(pkg.version, '0.3.7');
-  assert.ok(readme.includes('当前 `0.3.7`'));
-  assert.ok(readme.includes('`version: 0.3.7`'));
+  assert.equal(manifest.version, '0.3.8');
+  assert.equal(pkg.version, '0.3.8');
+  assert.ok(readme.includes('当前 `0.3.8`'));
+  assert.ok(readme.includes('`version: 0.3.8`'));
   assert.ok(readme.includes('升级提示（0.3.0）'));
   assert.ok(readme.includes('升级提示（0.3.1）'));
   assert.ok(readme.includes('图片输入（v0.3.0）'));

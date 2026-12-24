@@ -150,7 +150,20 @@ export function createFakeWorkbuddyBackend({
     if (!headerOf(headers, 'x-client-version')) return false;
     if (headerOf(headers, 'x-client-platform') !== 'macos') return false;
     if (!/^[a-f0-9]{32}$/.test(headerOf(headers, 'x-request-id'))) return false;
-    if (headers['x-machine-id'] || headers['x-session-id']) return false;
+    // v0.3.8 管理面对齐官方桌面端：闸门头必带；设备指纹头存在时必须是 36 hex；
+    // 个人账号显式 x-no-enterprise-id: 1；origin/referer 按 realm（cn=codebuddy.cn）。
+    if (headerOf(headers, 'x-codebuddy-request') !== '1') return false;
+    for (const name of ['x-machine-id', 'x-session-id']) {
+      const value = headerOf(headers, name);
+      if (value && !/^[a-f0-9]{36}$/.test(value)) return false;
+    }
+    // 企业头与 x-no-enterprise-id 恰好二选一（个人号显式声明无企业，企业号发企业/租户头）
+    const hasEnterprise = Boolean(headers['x-enterprise-id']);
+    if (hasEnterprise === Boolean(headerOf(headers, 'x-no-enterprise-id'))) return false;
+    const referer = headerOf(headers, 'referer');
+    if (!referer.startsWith('https://www.codebuddy.cn/') && !referer.startsWith('https://www.workbuddy.ai/')) return false;
+    const lang = headerOf(headers, 'accept-language');
+    if (lang !== 'zh-CN' && lang !== 'en-US') return false;
     if (requireCli && !headerOf(headers, 'user-agent').includes('WorkBuddy/') && !headerOf(headers, 'user-agent').startsWith('WorkBuddy/')) {
       return false;
     }
@@ -275,7 +288,7 @@ export function createFakeWorkbuddyBackend({
     if (path === '/v2/billing/meter/get-user-resource' && method === 'POST') {
       if (!verifyAuthHeaders(req)) return json(401, { code: 401, msg: 'invalid headers' });
       if (headers.authorization !== `Bearer ${auth.accessToken}`) return json(401, { code: 401, msg: 'invalid token' });
-      if (headers['accept-language'] !== (realm === 'global' ? 'en' : 'zh')) {
+      if (headers['accept-language'] !== (realm === 'global' ? 'en-US' : 'zh-CN')) {
         return json(400, { code: 400, msg: 'accept-language' });
       }
       if (balanceShouldFail) return json(500, { code: 500, msg: 'billing unavailable' });
